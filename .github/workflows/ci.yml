@@ -1,0 +1,15 @@
+name: CPU build
+
+on: [push, pull_request]
+
+jobs:
+  cpu:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset cpu-release
+      - run: cmake --build --preset cpu-release
+      - run: ctest --preset cpu-release

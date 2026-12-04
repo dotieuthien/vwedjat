@@ -1,0 +1,37 @@
+{
+  "version": 3,
+  "configurePresets": [
+    { "name": "base",    "hidden": true, "binaryDir": "${sourceDir}/build/${presetName}" },
+    { "name": "debug",   "hidden": true, "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" } },
+    { "name": "release", "hidden": true, "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" } },
+
+    { "name": "cpu",    "hidden": true, "cacheVariables": { "GGML_METAL": "OFF" } },
+    { "name": "cuda",   "hidden": true, "cacheVariables": { "GGML_CUDA": "ON" } },
+    { "name": "metal",  "hidden": true, "cacheVariables": { "GGML_METAL": "ON" } },
+    { "name": "vulkan", "hidden": true, "cacheVariables": { "GGML_VULKAN": "ON" } },
+    { "name": "hip",    "hidden": true, "cacheVariables": { "GGML_HIP": "ON" } },
+
+    { "name": "cpu-debug",      "inherits": [ "base", "cpu", "debug" ] },
+    { "name": "cpu-release",    "inherits": [ "base", "cpu", "release" ] },
+    { "name": "cuda-release",   "inherits": [ "base", "cuda", "release" ] },
+    { "name": "metal-release",  "inherits": [ "base", "metal", "release" ] },
+    { "name": "vulkan-release", "inherits": [ "base", "vulkan", "release" ] },
+    { "name": "hip-release",    "inherits": [ "base", "hip", "release" ] }
+  ],
+  "buildPresets": [
+    { "name": "cpu-debug",      "configurePreset": "cpu-debug",      "configuration": "Debug" },
+    { "name": "cpu-release",    "configurePreset": "cpu-release",    "configuration": "Release" },
+    { "name": "cuda-release",   "configurePreset": "cuda-release",   "configuration": "Release" },
+    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release" },
+    { "name": "vulkan-release", "configurePreset": "vulkan-release", "configuration": "Release" },
+    { "name": "hip-release",    "configurePreset": "hip-release",    "configuration": "Release" }
+  ],
+  "testPresets": [
+    { "name": "cpu-debug",      "configurePreset": "cpu-debug",      "configuration": "Debug",   "output": { "outputOnFailure": true } },
+    { "name": "cpu-release",    "configurePreset": "cpu-release",    "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "cuda-release",   "configurePreset": "cuda-release",   "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "metal-release",  "configurePreset": "metal-release",  "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "vulkan-release", "configurePreset": "vulkan-release", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "hip-release",    "configurePreset": "hip-release",    "configuration": "Release", "output": { "outputOnFailure": true } }
+  ]
+}

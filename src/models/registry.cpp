@@ -1,0 +1,43 @@
+// Supported models. Each model is a folder, src/models/<name>/:
+//   <name>.cpp  hparams, pipeline (stages + schedulers), stage runners, load_<name>()
+//   <name>.hpp  Params and the model's networks, shared by the folder
+//   one .cpp per network (encoder.cpp, llm.cpp, ...)
+//
+// To add one: create the folder, declare load_<name>() below, add it to kModels,
+// and list the .cpp files in src/CMakeLists.txt.
+
+#include <vwedjat/model.hpp>
+
+#include "core/model_file.hpp"
+
+#include <stdexcept>
+
+namespace vwedjat {
+
+// nullptr when the checkpoint is not this model
+std::unique_ptr<Model> load_nemotron_asr(const ModelFile & file);
+std::unique_ptr<Model> load_cosyvoice3  (const ModelFile & file);
+
+namespace {
+
+using Loader = std::unique_ptr<Model> (*)(const ModelFile &);
+
+const Loader kModels[] = {
+    load_nemotron_asr,
+    load_cosyvoice3,
+};
+
+} // namespace
+
+std::unique_ptr<Model> load_model(const std::string & path) {
+    const auto file = open_model_file(path);
+    for (Loader load : kModels) {
+        if (auto model = load(*file)) {
+            return model;
+        }
+    }
+    throw std::runtime_error(std::string("no model matches this ") + to_string(file->format()) +
+                             " checkpoint: " + path);
+}
+
+} // namespace vwedjat
