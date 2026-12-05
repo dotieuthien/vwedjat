@@ -259,7 +259,7 @@ include/vwedjat/            public API
   client.hpp                  Client
   serve.hpp                   ServerArgs, launch_server()
 src/
-  core/                       ModelLoader (GGUF / safetensors + config.json), ggml devices
+  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices
   scheduling/                 one file per scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV)   (library vwedjat_serve)
@@ -338,7 +338,7 @@ To check correctness, compare the tokens from our build with theirs on the same 
 
 In dependency order:
 
-1. **Weight loading.** Done: `WeightLoader` (`src/core/weights.hpp`) puts the tensors a model
+1. **Weight loading.** Done: `ModelLoader` (`src/core/model_loader.hpp`) puts the tensors a model
    declares on one device and checks names, shapes and sizes. Next: a per-slot state pool in each network.
 2. **Nemotron ASR.**
    - Add `first_chunk` support to `SessionScheduler`.

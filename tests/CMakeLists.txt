@@ -8,7 +8,7 @@ vwedjat_test(test_scheduler)
 vwedjat_test(test_pipeline)
 vwedjat_test(test_models "${CMAKE_CURRENT_BINARY_DIR}")
 vwedjat_test(test_weights "${CMAKE_CURRENT_BINARY_DIR}")
-target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/weights.hpp
+target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)

@@ -17,12 +17,12 @@ namespace vwedjat {
 
 // nullptr when the checkpoint is not this model. With a device, the model loads
 // its weights onto it; with nullptr, hparams only.
-std::unique_ptr<Model> load_nemotron_asr(const ModelLoader & file, ggml_backend_dev_t device);
-std::unique_ptr<Model> load_cosyvoice3  (const ModelLoader & file, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_nemotron_asr(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_cosyvoice3  (ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
 
-using Loader = std::unique_ptr<Model> (*)(const ModelLoader &, ggml_backend_dev_t);
+using Loader = std::unique_ptr<Model> (*)(ModelLoader &, ggml_backend_dev_t);
 
 const Loader kModels[] = {
     load_nemotron_asr,
@@ -36,14 +36,14 @@ const char * to_string(Task task) {
 }
 
 std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts) {
-    const auto file = ModelLoader::open(path);
+    const auto ml = ModelLoader::open(path);
     ggml_backend_dev_t device = opts.weights ? find_device(opts.device) : nullptr;
     for (Loader load : kModels) {
-        if (auto model = load(*file, device)) {
+        if (auto model = load(*ml, device)) {
             return model;
         }
     }
-    throw std::runtime_error(std::string("no model matches this ") + to_string(file->format()) +
+    throw std::runtime_error(std::string("no model matches this ") + to_string(ml->format()) +
                              " checkpoint: " + path);
 }
 

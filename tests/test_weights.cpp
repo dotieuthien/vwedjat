@@ -1,4 +1,4 @@
-// WeightLoader: tiny GGUF and safetensors checkpoints written here, loaded on the CPU.
+// ModelLoader weights: tiny GGUF and safetensors checkpoints written here, loaded on the CPU.
 // With VWEDJAT_TEST_NEMOTRON=<path to the official .gguf>, also loads every
 // Nemotron weight from it.
 
@@ -6,7 +6,6 @@
 
 #include "core/backend.hpp"
 #include "core/model_loader.hpp"
-#include "core/weights.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -126,70 +125,69 @@ static std::string write_safetensors(const fs::path & dir) {
 //
 
 static void test_gguf(const std::string & path, ggml_backend_dev_t cpu) {
-    const auto file = ModelLoader::open(path);
-    CHECK(file->find_tensor("c.q8_0")->type == GGML_TYPE_Q8_0);
-    CHECK((file->find_tensor("a.f32")->shape == std::vector<int64_t>{3, 2}));
+    const auto ml = ModelLoader::open(path);
+    CHECK(ml->find_tensor("c.q8_0")->type == GGML_TYPE_Q8_0);
+    CHECK((ml->find_tensor("a.f32")->shape == std::vector<int64_t>{3, 2}));
 
-    WeightLoader ld(*file, cpu);
-    ggml_tensor * a = ld.require("a.f32", {3, 2});
-    ggml_tensor * b = ld.require("b.f16", {-1});        // any length
-    ggml_tensor * c = ld.require("c.q8_0", {32, 2});
-    CHECK(ld.optional("not.there", {1}) == nullptr);
-    ld.ignore_prefix("extra.");
-    const auto w = ld.load();
+    ggml_tensor * a = ml->require("a.f32", {3, 2});
+    ggml_tensor * b = ml->require("b.f16", {-1});        // any length
+    ggml_tensor * c = ml->require("c.q8_0", {32, 2});
+    CHECK(ml->optional("not.there", {1}) == nullptr);
+    ml->ignore_prefix("extra.");
+    const auto w = ml->load(cpu);
 
-    CHECK(w->count() == 3 && w->bytes() > 0 && w->get("a.f32") == a);
+    CHECK(w->count() == 3 && w->bytes() > 0 && w->device() == cpu);
     CHECK(c->type == GGML_TYPE_Q8_0 && ggml_nbytes(c) == 2 * 34); // two blocks of 32: f16 scale + 32 int8
     const auto av = to_floats(a), bv = to_floats(b), cv = to_floats(c);
     for (int i = 0; i < 6; ++i) CHECK(av[size_t(i)] == float(i));
     for (int i = 0; i < 4; ++i) CHECK(bv[size_t(i)] == 0.5f * float(i));
     for (int i = 0; i < 64; ++i) CHECK(std::fabs(cv[size_t(i)] - std::sin(float(i))) < 0.01f);
+    CHECK_THROWS("load() called twice", ml->load(cpu));
 }
 
 static void test_gguf_errors(const std::string & path, ggml_backend_dev_t cpu) {
-    const auto file = ModelLoader::open(path);
-    auto fresh = [&] { return std::make_unique<WeightLoader>(*file, cpu); };
+    // each case starts from a freshly opened checkpoint
+    auto fresh = [&] { return ModelLoader::open(path); };
 
     CHECK_THROWS("missing tensor 'nope'", fresh()->require("nope", {1}));
     CHECK_THROWS("expected shape [2, 3], file has [3, 2]", fresh()->require("a.f32", {2, 3}));
     CHECK_THROWS("expected shape [3], file has [3, 2]", fresh()->require("a.f32", {3}));
-    CHECK_THROWS("declared twice", { auto ld = fresh(); ld->require("a.f32", {3, 2}); ld->require("a.f32", {3, 2}); });
+    CHECK_THROWS("declared twice", { auto ml = fresh(); ml->require("a.f32", {3, 2}); ml->require("a.f32", {3, 2}); });
+    CHECK_THROWS("no device", fresh()->load(nullptr));
 
     // every tensor of the file must be used
     CHECK_THROWS("not used by the model: extra.x", {
-        auto ld = fresh();
-        ld->require("a.f32", {3, 2}); ld->require("b.f16", {4}); ld->require("c.q8_0", {32, 2});
-        ld->load();
+        auto ml = fresh();
+        ml->require("a.f32", {3, 2}); ml->require("b.f16", {4}); ml->require("c.q8_0", {32, 2});
+        ml->load(cpu);
     });
-    CHECK_THROWS("4 tensor(s) not used", fresh()->load());
+    CHECK_THROWS("4 tensor(s) not used", fresh()->load(cpu));
 
     // a cut-off file is caught before anything is allocated
     const fs::path cut = fs::path(path).parent_path() / "cut.gguf";
     fs::copy_file(path, cut, fs::copy_options::overwrite_existing);
-    const uint64_t c_offset = file->find_tensor("c.q8_0")->offset;
+    const uint64_t c_offset = fresh()->find_tensor("c.q8_0")->offset;
     fs::resize_file(cut, c_offset + 10); // into the data of c.q8_0
-    const auto cut_file = ModelLoader::open(cut.string()); // the header is intact
     CHECK_THROWS("truncated", {
-        WeightLoader ld(*cut_file, cpu);
-        ld.require("a.f32", {3, 2}); ld.require("b.f16", {4}); ld.require("c.q8_0", {32, 2});
-        ld.ignore_prefix("extra.");
-        ld.load();
+        const auto ml = ModelLoader::open(cut.string()); // the header is intact
+        ml->require("a.f32", {3, 2}); ml->require("b.f16", {4}); ml->require("c.q8_0", {32, 2});
+        ml->ignore_prefix("extra.");
+        ml->load(cpu);
     });
 }
 
 static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
-    const auto file = ModelLoader::open(dir);
-    // PyTorch [2, 3] is ggml {3, 2}; the bytes are the same
-    CHECK((file->find_tensor("w")->shape == std::vector<int64_t>{3, 2}));
-    CHECK(file->find_tensor("h")->type == GGML_TYPE_BF16);
-    CHECK(file->find_tensor("step")->type == GGML_TYPE_COUNT);
-
     {
-        WeightLoader ld(*file, cpu);
-        ggml_tensor * w = ld.require("w", {3, 2});
-        const auto h = ld.read_host("h", {2});
-        ld.ignore_prefix("step");
-        const auto loaded = ld.load();
+        const auto ml = ModelLoader::open(dir);
+        // PyTorch [2, 3] is ggml {3, 2}; the bytes are the same
+        CHECK((ml->find_tensor("w")->shape == std::vector<int64_t>{3, 2}));
+        CHECK(ml->find_tensor("h")->type == GGML_TYPE_BF16);
+        CHECK(ml->find_tensor("step")->type == GGML_TYPE_COUNT);
+
+        ggml_tensor * w = ml->require("w", {3, 2});
+        const auto h = ml->read_host("h", {2});
+        ml->ignore_prefix("step");
+        const auto loaded = ml->load(cpu);
         const auto wv = to_floats(w);
         for (int i = 0; i < 6; ++i) CHECK(wv[size_t(i)] == float(i)); // row 1, column 0 of [2, 3] is element 3
         CHECK(w->ne[0] == 3 && w->ne[1] == 2);
@@ -197,11 +195,11 @@ static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
         CHECK(loaded->count() == 1); // read_host tensors stay on the host
     }
 
-    CHECK_THROWS("type I64, which ggml cannot load", WeightLoader(*file, cpu).require("step", {1}));
+    CHECK_THROWS("type I64, which ggml cannot load", ModelLoader::open(dir)->require("step", {1}));
     CHECK_THROWS("not used by the model: step", {
-        WeightLoader ld(*file, cpu);
-        ld.require("w", {3, 2}); ld.require("h", {2});
-        ld.load();
+        const auto ml = ModelLoader::open(dir);
+        ml->require("w", {3, 2}); ml->require("h", {2});
+        ml->load(cpu);
     });
 }
 

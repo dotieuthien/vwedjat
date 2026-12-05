@@ -15,7 +15,7 @@
 
 namespace vwedjat {
 
-class WeightLoader;
+class ModelLoader;
 
 namespace nemotron_asr {
 
@@ -81,7 +81,7 @@ struct EncoderWeights {
     ggml_tensor * pos_emb   = nullptr;                                // [n_embd, 2 * pos_emb_max - 1]
     std::vector<ConformerLayer> layers;
 
-    static EncoderWeights declare(WeightLoader & ld, const Params & p);
+    static EncoderWeights declare(ModelLoader & ml, const Params & p);
 };
 
 struct DecoderWeights {
@@ -93,7 +93,7 @@ struct DecoderWeights {
     ggml_tensor * joint_out_w = nullptr, * joint_out_b = nullptr;     // joint -> vocab logits
     ggml_tensor * prompt_w[2] = {}, * prompt_b[2] = {};               // language prompt fusion MLP
 
-    static DecoderWeights declare(WeightLoader & ld, const Params & p);
+    static DecoderWeights declare(ModelLoader & ml, const Params & p);
 };
 
 // Everything the runners share, owned by the model.

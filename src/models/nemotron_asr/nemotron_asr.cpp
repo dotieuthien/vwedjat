@@ -14,7 +14,6 @@
 #include <vwedjat/model.hpp>
 
 #include "core/model_loader.hpp"
-#include "core/weights.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -64,50 +63,50 @@ const Key kPrompts     {"asr.rnnt.num_prompts",                     "num_prompts
 const Key kPromptDict  {"asr.rnnt.prompt_dictionary",               nullptr};
 const Key kTokVocab    {"asr.tokenizer.vocab",                      nullptr};
 
-bool matches(const ModelLoader & file) {
-    if (file.format() == Format::GGUF) {
-        return file.get_str(kArch, "") == "asr" && file.get_str(kHead, "") == "rnnt";
+bool matches(const ModelLoader & ml) {
+    if (ml.format() == Format::GGUF) {
+        return ml.get_str(kArch, "") == "asr" && ml.get_str(kHead, "") == "rnnt";
     }
     // NeMo config: target = "nemo.collections.asr.models.EncDecRNNTBPEModel" (or a subclass)
-    return file.get_str(kArch, "").find("RNNT") != std::string::npos;
+    return ml.get_str(kArch, "").find("RNNT") != std::string::npos;
 }
 
 // What the pipeline needs. The hparams that only shape the weights are optional
 // here (0 when absent) and checked by load_weights().
-Params load_params(const ModelLoader & file) {
+Params load_params(const ModelLoader & ml) {
     Params p;
-    p.sample_rate   = file.get_u32(kSampleRate);
-    p.n_mels        = file.get_u32(kMels);
-    p.n_fft         = file.get_u32(kFft, 0);
-    p.hop_length    = uint32_t(std::lround(file.get_f32(kWinStride, 0.01f) * float(p.sample_rate)));
-    p.win_length    = uint32_t(std::lround(file.get_f32(kWinSize, 0.025f) * float(p.sample_rate)));
-    p.preemph       = file.get_f32(kPreemph, 0.0f);
-    p.dither        = file.get_f32(kDither, 0.0f);
+    p.sample_rate   = ml.get_u32(kSampleRate);
+    p.n_mels        = ml.get_u32(kMels);
+    p.n_fft         = ml.get_u32(kFft, 0);
+    p.hop_length    = uint32_t(std::lround(ml.get_f32(kWinStride, 0.01f) * float(p.sample_rate)));
+    p.win_length    = uint32_t(std::lround(ml.get_f32(kWinSize, 0.025f) * float(p.sample_rate)));
+    p.preemph       = ml.get_f32(kPreemph, 0.0f);
+    p.dither        = ml.get_f32(kDither, 0.0f);
 
-    p.n_layer       = file.get_u32(kLayers);
-    p.n_embd        = file.get_u32(kEmbd);
-    p.n_head        = file.get_u32(kHeads, 0);
-    p.n_ff          = file.get_u32(kFf, 0);
-    p.conv_kernel   = file.get_u32(kConvKernel, 0);
-    p.subsampling   = file.get_u32(kSubsampling);
-    p.sub_channels  = file.get_u32(kSubChannels, 0);
-    p.pos_emb_max   = file.get_u32(kPosEmbMax, 0);
-    p.left_context  = file.get_u32(kLeftCtx, 0);
-    p.right_context = file.get_u32(kRightCtx, 0);
+    p.n_layer       = ml.get_u32(kLayers);
+    p.n_embd        = ml.get_u32(kEmbd);
+    p.n_head        = ml.get_u32(kHeads, 0);
+    p.n_ff          = ml.get_u32(kFf, 0);
+    p.conv_kernel   = ml.get_u32(kConvKernel, 0);
+    p.subsampling   = ml.get_u32(kSubsampling);
+    p.sub_channels  = ml.get_u32(kSubChannels, 0);
+    p.pos_emb_max   = ml.get_u32(kPosEmbMax, 0);
+    p.left_context  = ml.get_u32(kLeftCtx, 0);
+    p.right_context = ml.get_u32(kRightCtx, 0);
 
-    p.vocab_size    = file.get_u32(kVocab);
-    p.blank_id      = file.get_u32(kBlank, p.vocab_size > 0 ? p.vocab_size - 1 : 0);
-    p.pred_embd     = file.get_u32(kPredEmbd, 0);
-    p.pred_hidden   = file.get_u32(kPredHidden, 0);
-    p.pred_layers   = file.get_u32(kPredLayers, 0);
-    p.joint_dim     = file.get_u32(kJointDim, 0);
-    p.max_symbols   = file.get_u32(kMaxSymbols, 10);
-    p.n_prompts     = file.get_u32(kPrompts, 0);
+    p.vocab_size    = ml.get_u32(kVocab);
+    p.blank_id      = ml.get_u32(kBlank, p.vocab_size > 0 ? p.vocab_size - 1 : 0);
+    p.pred_embd     = ml.get_u32(kPredEmbd, 0);
+    p.pred_hidden   = ml.get_u32(kPredHidden, 0);
+    p.pred_layers   = ml.get_u32(kPredLayers, 0);
+    p.joint_dim     = ml.get_u32(kJointDim, 0);
+    p.max_symbols   = ml.get_u32(kMaxSymbols, 10);
+    p.n_prompts     = ml.get_u32(kPrompts, 0);
 
     // the one hparam spelled differently in the two formats
-    const bool streaming = file.format() == Format::GGUF
-        ? file.get_bool(kCache, false)
-        : file.get_str(kAttStyle, "") == "chunked_limited";
+    const bool streaming = ml.format() == Format::GGUF
+        ? ml.get_bool(kCache, false)
+        : ml.get_str(kAttStyle, "") == "chunked_limited";
 
     if (!streaming) {
         throw std::runtime_error("nemotron-asr: expected a cache-aware (streaming) checkpoint");
@@ -120,21 +119,21 @@ Params load_params(const ModelLoader & file) {
 
 // Variants of the architecture this code does not implement. Each would load
 // without error and compute garbage, so refuse them here.
-void check_supported(const ModelLoader & file, const Params & p) {
+void check_supported(const ModelLoader & ml, const Params & p) {
     auto refuse = [&](const std::string & why) {
-        throw std::runtime_error("nemotron-asr: " + file.path() + ": " + why);
+        throw std::runtime_error("nemotron-asr: " + ml.path() + ": " + why);
     };
-    if (file.format() != Format::GGUF) {
+    if (ml.format() != Format::GGUF) {
         refuse("weights load from GGUF only for now (use NVIDIA's .gguf)");
     }
     // NeMo-Speech.cpp can store encoder Q8_0 tensors in a "planar" layout for its CUDA
     // kernels: same type tag, different bytes. Only ggml's own block layout works here.
     for (const Key & key : {kQ8Layout, kQkvQ8Layout}) {
-        const std::string layout = file.get_str(key, "block_q8_0");
+        const std::string layout = ml.get_str(key, "block_q8_0");
         if (layout != "block_q8_0") refuse(std::string(key.gguf) + " = " + layout + "; convert with --q8-layout block");
     }
-    if (file.get_bool(kUseBias, false)) refuse("encoder linear biases (use_bias) are not supported");
-    if (file.get_str(kConvNorm, "layer_norm") != "layer_norm") refuse("only conv_norm = layer_norm is supported");
+    if (ml.get_bool(kUseBias, false)) refuse("encoder linear biases (use_bias) are not supported");
+    if (ml.get_str(kConvNorm, "layer_norm") != "layer_norm") refuse("only conv_norm = layer_norm is supported");
     if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
 
     const std::pair<const char *, uint32_t> needed[] = {
@@ -152,25 +151,24 @@ void check_supported(const ModelLoader & file, const Params & p) {
 }
 
 // Everything the runners share: hparams, weights, filterbank, vocab.
-void load_weights(const ModelLoader & file, ggml_backend_dev_t device, Shared & s,
+void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
                   std::unique_ptr<Weights> & weights) {
-    check_supported(file, s.p);
+    check_supported(ml, s.p);
 
-    s.vocab = file.get_str_array(kTokVocab);
+    s.vocab = ml.get_str_array(kTokVocab);
     if (s.vocab.size() + 1 != s.p.vocab_size || s.p.blank_id != s.vocab.size()) {
         throw std::runtime_error("nemotron-asr: tokenizer has " + std::to_string(s.vocab.size()) +
                                  " pieces, expected vocab_size - 1 = " + std::to_string(s.p.vocab_size - 1) +
                                  " with blank last");
     }
     if (s.p.n_prompts > 0) {
-        s.prompts = file.get_str_array(kPromptDict);
+        s.prompts = ml.get_str_array(kPromptDict);
     }
 
-    WeightLoader ld(file, device);
-    s.mel_fb = ld.read_host("preprocessor.fb", {s.p.n_fft / 2 + 1, s.p.n_mels});
-    s.enc    = EncoderWeights::declare(ld, s.p);
-    s.dec    = DecoderWeights::declare(ld, s.p);
-    weights  = ld.load();
+    s.mel_fb = ml.read_host("preprocessor.fb", {s.p.n_fft / 2 + 1, s.p.n_mels});
+    s.enc    = EncoderWeights::declare(ml, s.p);
+    s.dec    = DecoderWeights::declare(ml, s.p);
+    weights  = ml.load(device);
 }
 
 //
@@ -214,10 +212,10 @@ private:
 
 class NemotronAsr : public Model {
 public:
-    NemotronAsr(const ModelLoader & file, ggml_backend_dev_t device) : n_tensors_(file.tensors().size()) {
-        s_.p = load_params(file);
+    NemotronAsr(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
+        s_.p = load_params(ml);
         if (device) {
-            load_weights(file, device, s_, weights_);
+            load_weights(ml, device, s_, weights_);
         }
     }
 
@@ -265,8 +263,8 @@ private:
 } // namespace
 } // namespace nemotron_asr
 
-std::unique_ptr<Model> load_nemotron_asr(const ModelLoader & file, ggml_backend_dev_t device) {
-    return nemotron_asr::matches(file) ? std::make_unique<nemotron_asr::NemotronAsr>(file, device) : nullptr;
+std::unique_ptr<Model> load_nemotron_asr(ModelLoader & ml, ggml_backend_dev_t device) {
+    return nemotron_asr::matches(ml) ? std::make_unique<nemotron_asr::NemotronAsr>(ml, device) : nullptr;
 }
 
 } // namespace vwedjat

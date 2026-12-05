@@ -34,17 +34,17 @@ const Key kEmbd        {"cosyvoice3.llm.n_embd",              "llm.n_embd"};
 const Key kSpeechVocab {"cosyvoice3.llm.speech_vocab_size",   "llm.speech_vocab_size"};
 const Key kTokenRate   {"cosyvoice3.token_rate",              "token_rate"};
 
-bool matches(const ModelLoader & file) {
-    return file.get_str(kArch, "") == "cosyvoice3";
+bool matches(const ModelLoader & ml) {
+    return ml.get_str(kArch, "") == "cosyvoice3";
 }
 
-Params load_params(const ModelLoader & file) {
+Params load_params(const ModelLoader & ml) {
     Params p;
-    p.sample_rate       = file.get_u32(kSampleRate);
-    p.n_layer           = file.get_u32(kLayers);
-    p.n_embd            = file.get_u32(kEmbd);
-    p.speech_vocab_size = file.get_u32(kSpeechVocab);
-    p.token_rate        = file.get_u32(kTokenRate);
+    p.sample_rate       = ml.get_u32(kSampleRate);
+    p.n_layer           = ml.get_u32(kLayers);
+    p.n_embd            = ml.get_u32(kEmbd);
+    p.speech_vocab_size = ml.get_u32(kSpeechVocab);
+    p.token_rate        = ml.get_u32(kTokenRate);
     if (p.sample_rate == 0 || p.token_rate == 0) {
         throw std::runtime_error("cosyvoice3: invalid audio hparams");
     }
@@ -139,8 +139,8 @@ private:
 
 class CosyVoice3 : public Model {
 public:
-    explicit CosyVoice3(const ModelLoader & file)
-        : p_(load_params(file)), n_tensors_(file.tensors().size()) {}
+    explicit CosyVoice3(const ModelLoader & ml)
+        : p_(load_params(ml)), n_tensors_(ml.tensors().size()) {}
 
     const char * arch() const override { return "cosyvoice3"; }
     Task         task() const override { return Task::TTS; }
@@ -186,15 +186,15 @@ private:
 } // namespace
 } // namespace cosyvoice3
 
-std::unique_ptr<Model> load_cosyvoice3(const ModelLoader & file, ggml_backend_dev_t device) {
-    if (!cosyvoice3::matches(file)) {
+std::unique_ptr<Model> load_cosyvoice3(ModelLoader & ml, ggml_backend_dev_t device) {
+    if (!cosyvoice3::matches(ml)) {
         return nullptr;
     }
     if (device) {
         // TODO: tensor names, once the converter and its format are defined
         throw std::logic_error("cosyvoice3: weight loading is not implemented yet (load with weights = false)");
     }
-    return std::make_unique<cosyvoice3::CosyVoice3>(file);
+    return std::make_unique<cosyvoice3::CosyVoice3>(ml);
 }
 
 } // namespace vwedjat

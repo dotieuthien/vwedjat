@@ -10,7 +10,7 @@
 
 #include "models/nemotron_asr/nemotron_asr.hpp"
 
-#include "core/weights.hpp"
+#include "core/model_loader.hpp"
 
 #include <stdexcept>
 
@@ -25,7 +25,7 @@ int64_t Params::sub_bins() const {
 }
 
 // Tensor names are the NeMo module paths, as NeMo-Speech.cpp's converter writes them.
-EncoderWeights EncoderWeights::declare(WeightLoader & ld, const Params & p) {
+EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t d = p.n_embd, ff = p.n_ff, c = p.sub_channels;
     EncoderWeights w;
 
@@ -34,17 +34,17 @@ EncoderWeights EncoderWeights::declare(WeightLoader & ld, const Params & p) {
     const int64_t shape[5][4] = {{3, 3, 1, c}, {3, 3, 1, c}, {1, 1, c, c}, {3, 3, 1, c}, {1, 1, c, c}};
     for (int i = 0; i < 5; ++i) {
         const std::string pre = std::string("encoder.pre_encode.conv.") + ids[i];
-        w.sub_conv_w[i] = ld.require(pre + ".weight", {shape[i][0], shape[i][1], shape[i][2], shape[i][3]});
-        w.sub_conv_b[i] = ld.require(pre + ".bias", {c});
+        w.sub_conv_w[i] = ml.require(pre + ".weight", {shape[i][0], shape[i][1], shape[i][2], shape[i][3]});
+        w.sub_conv_b[i] = ml.require(pre + ".bias", {c});
     }
-    w.sub_out_w = ld.require("encoder.pre_encode.out.weight", {c * p.sub_bins(), d});
-    w.sub_out_b = ld.require("encoder.pre_encode.out.bias", {d});
-    w.pos_emb   = ld.require("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) - 1});
+    w.sub_out_w = ml.require("encoder.pre_encode.out.weight", {c * p.sub_bins(), d});
+    w.sub_out_b = ml.require("encoder.pre_encode.out.bias", {d});
+    w.pos_emb   = ml.require("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) - 1});
 
     const int64_t head_dim = d / p.n_head;
     for (uint32_t i = 0; i < p.n_layer; ++i) {
         const std::string pre = "encoder.layers." + std::to_string(i) + ".";
-        auto req = [&](const char * name, std::vector<int64_t> shape) { return ld.require(pre + name, shape); };
+        auto req = [&](const char * name, std::vector<int64_t> shape) { return ml.require(pre + name, shape); };
         ConformerLayer L;
         L.ff1_norm_w  = req("norm_feed_forward1.weight", {d});
         L.ff1_norm_b  = req("norm_feed_forward1.bias", {d});
