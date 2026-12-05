@@ -20,8 +20,9 @@ GgufFile::GgufFile(const std::string & path) : path_(path) {
         const ggml_tensor *  t    = ggml_get_tensor(meta_, name);
         TensorInfo info;
         info.name   = name;
-        info.dtype  = ggml_type_name(gguf_get_tensor_type(gguf_, i));
-        info.shape.assign(t->ne, t->ne + ggml_n_dims(t));
+        info.type   = gguf_get_tensor_type(gguf_, i);
+        info.dtype  = ggml_type_name(info.type);
+        info.shape.assign(t->ne, t->ne + ggml_n_dims(t)); // GGUF is already in ggml order
         info.file   = path;
         info.offset = data_offset + gguf_get_tensor_offset(gguf_, i);
         info.size   = gguf_get_tensor_size(gguf_, i);
@@ -72,6 +73,20 @@ std::optional<bool> GgufFile::find_bool(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_BOOL);
     if (id < 0) return std::nullopt;
     return gguf_get_val_bool(gguf_, id);
+}
+
+std::optional<std::vector<std::string>> GgufFile::find_str_array(const std::string & key) const {
+    const int64_t id = find_typed(gguf_, key, GGUF_TYPE_ARRAY);
+    if (id < 0) return std::nullopt;
+    if (gguf_get_arr_type(gguf_, id) != GGUF_TYPE_STRING) {
+        throw std::runtime_error("GGUF key " + key + " is an array of " +
+                                 gguf_type_name(gguf_get_arr_type(gguf_, id)) + ", expected strings");
+    }
+    std::vector<std::string> out(gguf_get_arr_n(gguf_, id));
+    for (size_t i = 0; i < out.size(); ++i) {
+        out[i] = gguf_get_arr_str(gguf_, id, i);
+    }
+    return out;
 }
 
 } // namespace vwedjat

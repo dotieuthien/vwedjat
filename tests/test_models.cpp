@@ -68,8 +68,12 @@ static void check_nemotron(const Model & m) {
 int main(int argc, char ** argv) {
     const fs::path dir = argc > 1 ? argv[1] : ".";
 
+    // the fake checkpoints have hparams but no tensors
+    LoadOptions header_only;
+    header_only.weights = false;
+
     // Nemotron, GGUF
-    check_nemotron(*load_model(write_nemotron_gguf(dir)));
+    check_nemotron(*load_model(write_nemotron_gguf(dir), header_only));
 
     // Nemotron, safetensors + NeMo config
     check_nemotron(*load_model(write_safetensors_dir(dir / "nemotron_st", R"({
@@ -78,13 +82,13 @@ int main(int argc, char ** argv) {
         "encoder": {"n_layers": 24, "d_model": 1024, "subsampling_factor": 8,
                     "att_context_style": "chunked_limited", "att_context_size": [70, 1]},
         "decoder": {"vocab_size": 1024}
-    })")));
+    })"), header_only));
 
     // CosyVoice3, safetensors
     auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", R"({
         "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25,
         "llm": {"n_layer": 24, "n_embd": 896, "speech_vocab_size": 6561}
-    })"));
+    })"), header_only);
     CHECK(std::string(tts->arch()) == "cosyvoice3");
     CHECK(tts->task() == Task::TTS);
     CHECK(tts->sample_rate() == 24000);
@@ -97,7 +101,7 @@ int main(int argc, char ** argv) {
 
     // unknown format
     bool threw = false;
-    try { load_model((dir / "model.bin").string()); } catch (const std::exception &) { threw = true; }
+    try { load_model((dir / "model.bin").string(), header_only); } catch (const std::exception &) { threw = true; }
     CHECK(threw);
     return 0;
 }

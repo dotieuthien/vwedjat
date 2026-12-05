@@ -8,19 +8,21 @@
 
 #include <vwedjat/model.hpp>
 
+#include "core/backend.hpp"
 #include "core/model_file.hpp"
 
 #include <stdexcept>
 
 namespace vwedjat {
 
-// nullptr when the checkpoint is not this model
-std::unique_ptr<Model> load_nemotron_asr(const ModelFile & file);
-std::unique_ptr<Model> load_cosyvoice3  (const ModelFile & file);
+// nullptr when the checkpoint is not this model. With a device, the model loads
+// its weights onto it; with nullptr, hparams only.
+std::unique_ptr<Model> load_nemotron_asr(const ModelFile & file, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_cosyvoice3  (const ModelFile & file, ggml_backend_dev_t device);
 
 namespace {
 
-using Loader = std::unique_ptr<Model> (*)(const ModelFile &);
+using Loader = std::unique_ptr<Model> (*)(const ModelFile &, ggml_backend_dev_t);
 
 const Loader kModels[] = {
     load_nemotron_asr,
@@ -33,10 +35,11 @@ const char * to_string(Task task) {
     return task == Task::ASR ? "asr" : "tts";
 }
 
-std::unique_ptr<Model> load_model(const std::string & path) {
+std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts) {
     const auto file = open_model_file(path);
+    ggml_backend_dev_t device = opts.weights ? find_device(opts.device) : nullptr;
     for (Loader load : kModels) {
-        if (auto model = load(*file)) {
+        if (auto model = load(*file, device)) {
             return model;
         }
     }

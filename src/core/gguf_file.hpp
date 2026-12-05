@@ -25,6 +25,7 @@ protected:
     std::optional<uint32_t>    find_u32 (const std::string & key) const override;
     std::optional<float>       find_f32 (const std::string & key) const override;
     std::optional<bool>        find_bool(const std::string & key) const override;
+    std::optional<std::vector<std::string>> find_str_array(const std::string & key) const override;
 
 private:
     std::string             path_;
