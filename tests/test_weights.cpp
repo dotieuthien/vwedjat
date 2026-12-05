@@ -218,8 +218,9 @@ static void test_nemotron(const std::string & path) {
     const auto model = load_model(path, opts);
     const std::string d = model->describe();
     std::printf("nemotron: %s\n", d.c_str());
-    CHECK(d.find("657 tensors") != std::string::npos);
-    CHECK(d.find("MiB on CPU") != std::string::npos);
+    CHECK(d.find("657 tensors") != std::string::npos);                // in the file
+    CHECK(d.find("weights: 656 tensors, ") != std::string::npos);     // on the device: all but the
+    CHECK(d.find("MiB on CPU") != std::string::npos);                 // host-side preprocessor.fb
 }
 
 int main(int argc, char ** argv) {

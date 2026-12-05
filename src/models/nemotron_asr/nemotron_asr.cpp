@@ -234,7 +234,8 @@ public:
                std::to_string(p.n_prompts) + " language prompts, " +
                std::to_string(n_tensors_) + " tensors";
         if (weights_) {
-            out += "; weights: " + std::to_string(weights_->bytes() >> 20) + " MiB on " +
+            out += "; weights: " + std::to_string(weights_->count()) + " tensors, " +
+                   std::to_string(weights_->bytes() >> 20) + " MiB on " +
                    ggml_backend_dev_name(weights_->device());
         }
         return out;
