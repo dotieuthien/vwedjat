@@ -12,6 +12,7 @@ struct ServerArgs {
     std::string              host      = "127.0.0.1";
     int                      port      = 8080;
     int                      n_threads = 16;    // HTTP threads; each open request holds one
+    std::string              device;            // where the weights go; empty = first GPU, else CPU
 };
 
 // Loads the models, starts their pipelines and serves until SIGINT / SIGTERM.

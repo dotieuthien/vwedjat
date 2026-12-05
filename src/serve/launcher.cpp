@@ -26,7 +26,9 @@ int launch_server(const ServerArgs & args) {
         init_backends();
         for (const std::string & path : args.model_paths) {
             serve::ServedModel m;
-            m.model  = load_model(path);
+            LoadOptions opts;
+            opts.device = args.device;
+            m.model  = load_model(path, opts);
             m.runner = std::make_unique<PipelineRunner>(*m.model);
             m.runner->start();
             m.client = std::make_unique<Client>(*m.runner);

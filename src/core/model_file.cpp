@@ -57,6 +57,11 @@ bool ModelFile::get_bool(Key key) const {
     return require(k ? find_bool(k) : std::nullopt, k);
 }
 
+std::vector<std::string> ModelFile::get_str_array(Key key) const {
+    const char * k = name_of(key);
+    return require(k ? find_str_array(k) : std::nullopt, k);
+}
+
 std::string ModelFile::get_str(Key key, const std::string & fallback) const {
     const char * k = name_of(key);
     return (k ? find_str(k) : std::nullopt).value_or(fallback);
@@ -67,9 +72,23 @@ uint32_t ModelFile::get_u32(Key key, uint32_t fallback) const {
     return (k ? find_u32(k) : std::nullopt).value_or(fallback);
 }
 
+float ModelFile::get_f32(Key key, float fallback) const {
+    const char * k = name_of(key);
+    return (k ? find_f32(k) : std::nullopt).value_or(fallback);
+}
+
 bool ModelFile::get_bool(Key key, bool fallback) const {
     const char * k = name_of(key);
     return (k ? find_bool(k) : std::nullopt).value_or(fallback);
+}
+
+const TensorInfo * ModelFile::find_tensor(const std::string & name) const {
+    for (const TensorInfo & t : tensors()) {
+        if (t.name == name) {
+            return &t;
+        }
+    }
+    return nullptr;
 }
 
 } // namespace vwedjat
