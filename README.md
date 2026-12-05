@@ -1,30 +1,35 @@
 # vwedjat
 
-C++17 / [ggml](https://github.com/ggml-org/ggml) runtime for on-device voice models.
+C++17 / [ggml](https://github.com/ggml-org/ggml) runtime for on-device voice models,
+with an OpenAI-compatible server for ASR and TTS.
 
-- **Serving model:** like [sglang-omni](https://github.com/sgl-project/sglang-omni).
-  A model is a pipeline of stages, and each stage runs behind a scheduler that
-  fits its workload (streaming chunks, continuous batching, ...).
-- **Build:** like [llama.cpp](https://github.com/ggml-org/llama.cpp). Devices are
-  ggml options, with one CMake preset per device.
+```sh
+vwedjat serve -m nemotron-asr.gguf -m cosyvoice3.gguf --port 8080
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav
+```
+
+- **Runtime:** follows [sglang-omni](https://github.com/sgl-project/sglang-omni). A model is a
+  pipeline of stages. Each stage runs its own scheduler loop on its own thread, and a
+  Coordinator routes requests. The names follow sglang-omni: `Coordinator`, `Stage`,
+  `ModelRunner`, `StagePayload`, `PipelineConfig`, `SimpleScheduler`, `OmniScheduler`, and so on.
+- **Build:** follows [llama.cpp](https://github.com/ggml-org/llama.cpp). Devices are ggml
+  options, with one CMake preset per device.
 - **Checkpoints:** GGUF, or safetensors + `config.json`, through the same loading code.
 
 ## Status
 
-The repo is a skeleton. Infrastructure works; model compute is still TODO.
+The repo is a skeleton. The infrastructure works; model compute is still TODO.
 
 | Part | State |
 |---|---|
 | Build, CMake presets, CI (Linux / macOS / Windows, CPU) | done |
 | Checkpoint reading: GGUF and safetensors headers, hparams | done |
-| Schedulers: `fifo`, `stream`, `continuous`, `vocoder_stream` | done, tested |
-| Pipeline: sessions flowing through stages | done, tested (unit counts only) |
-| Model detection + pipeline layout for Nemotron ASR, CosyVoice3 | done |
-| Payloads between stages (PCM, mel, tokens, text) | **TODO** |
+| Schedulers: `simple`, `session`, `omni`, `streaming_vocoder` | done, tested |
+| Pipeline runtime: Coordinator, one thread per Stage, payloads, abort, errors | done, tested (also with ThreadSanitizer) |
+| `Client` and OpenAI-compatible server (`vwedjat serve`) | done; model requests return 501 until the models run |
+| Nemotron ASR, CosyVoice3: detection, pipeline config, model runners | done |
 | Weight loading onto a ggml backend | **TODO** |
-| Network compute (every `forward`) | **TODO** |
-
-See [Roadmap](#roadmap) for the order of work.
+| Network compute (every `forward`, tokenizers) | **TODO** |
 
 ## Build
 
@@ -35,7 +40,7 @@ Requirements:
 - the device's SDK when building for a GPU (CUDA, Vulkan, ROCm)
 
 ```sh
-cmake --preset cpu-release          # configure, ggml is fetched on first run
+cmake --preset cpu-release          # configure; ggml, nlohmann_json and cpp-httplib are fetched on the first run
 cmake --build --preset cpu-release  # build
 ctest --preset cpu-release          # run the tests
 ```
@@ -53,24 +58,23 @@ The output goes to `build/<preset>/`. Binaries are in `build/<preset>/bin/`.
 | `vulkan-release` | Vulkan GPU | needs the Vulkan SDK |
 | `hip-release` | AMD | needs ROCm |
 
-You can add ggml options on top of any preset, for example:
+You can add options on top of a preset, for example
+`cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=89`. Put personal presets in
+`CMakeUserPresets.json`; it is git-ignored.
 
-```sh
-cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=89
-```
+| Option | Default | |
+|---|---|---|
+| `VWEDJAT_BUILD_SERVER` | `ON` | `vwedjat serve`; pulls in cpp-httplib |
+| `VWEDJAT_BUILD_TOOLS` | `ON` | the `vwedjat` command |
+| `VWEDJAT_BUILD_TESTS` | `ON` | |
+| `VWEDJAT_GGML_SOURCE_DIR` | | a local ggml checkout |
+| `VWEDJAT_USE_SYSTEM_GGML` | `OFF` | an installed libggml |
 
-Put personal presets in `CMakeUserPresets.json`. It is git-ignored.
-
-### Where ggml comes from
-
-Checked in this order:
-
-1. `-DVWEDJAT_USE_SYSTEM_GGML=ON`: an installed libggml
-2. `-DVWEDJAT_GGML_SOURCE_DIR=/path/to/ggml`: a local checkout
-3. `./ggml`: a vendored copy or submodule
-4. otherwise: fetched from GitHub at `VWEDJAT_GGML_GIT_TAG` (default `v1.2.0`)
-
-nlohmann_json is found on the system or fetched the same way.
+ggml is looked up in this order:
+1. an installed copy (`VWEDJAT_USE_SYSTEM_GGML`);
+2. `VWEDJAT_GGML_SOURCE_DIR`;
+3. `./ggml`;
+4. fetched at `VWEDJAT_GGML_GIT_TAG` (default `v1.2.0`).
 
 ### Troubleshooting
 
@@ -79,12 +83,66 @@ nlohmann_json is found on the system or fetched the same way.
 - **Fetching fails behind a proxy, or you build offline.** Clone ggml once and pass
   `-DVWEDJAT_GGML_SOURCE_DIR`.
 
-## Run
+## Server
 
 ```sh
-./build/cpu-release/bin/vwedjat-cli devices
-./build/cpu-release/bin/vwedjat-cli inspect model.gguf
-./build/cpu-release/bin/vwedjat-cli inspect model_dir/        # config.json + *.safetensors
+./build/cpu-release/bin/vwedjat serve -m nemotron-asr.gguf -m cosyvoice3.gguf --host 0.0.0.0 --port 8080
+```
+
+| Option | Default | |
+|---|---|---|
+| `-m, --model PATH` | (required) | `.gguf`, `.safetensors` or a model folder. Repeat it to serve several models; each gets its own pipeline. |
+| `--host` | `127.0.0.1` | Use `0.0.0.0` to accept other machines. |
+| `--port` | `8080` | |
+| `--threads` | `16` | HTTP threads. Each open request holds one, so this caps concurrent requests. |
+
+### Endpoints
+
+| Endpoint | Request | Response |
+|---|---|---|
+| `GET /health` | | `{"status":"ok"}` |
+| `GET /v1/models` | | Served models. The id is the arch: `nemotron-asr`, `cosyvoice3`. |
+| `GET /model_info` | | Every model's task, sample rate and pipeline stages |
+| `POST /v1/audio/transcriptions` | multipart: `file` (WAV, 16-bit or float, at the model's rate), `model`, `language`, `response_format` (`json` or `text`), `stream` | `{"text": ...}`. With `stream=true`: SSE `transcript.text.delta` events, then `transcript.text.done`. |
+| `POST /v1/audio/speech` | JSON: `input`, `model`, `voice`, `response_format` (`wav` or `pcm`), `stream` | WAV or raw PCM. With `stream: true`: raw 16-bit PCM chunks while they are generated. |
+
+A request goes to the model named in `model`. When no served model has that name, it
+goes to the first model for the task, so `whisper-1` and `tts-1` also work. Errors use
+the OpenAI format: 400 for bad input, 500 when the model fails, and 501 for model
+code that is still TODO.
+
+```sh
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F model=nemotron-asr
+curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true
+curl localhost:8080/v1/audio/speech -H 'Content-Type: application/json' \
+     -d '{"model":"cosyvoice3","input":"Xin chào","voice":"default"}' -o out.wav
+```
+
+You can also use the OpenAI SDK:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8080/v1", api_key="none")
+
+print(client.audio.transcriptions.create(model="nemotron-asr", file=open("speech.wav", "rb")).text)
+
+with client.audio.speech.with_streaming_response.create(
+        model="cosyvoice3", voice="default", input="Xin chào", response_format="wav") as r:
+    r.stream_to_file("out.wav")
+```
+
+Not supported yet:
+- resampling: the WAV must already be at the model's rate (16 kHz for Nemotron);
+- mp3 and other codecs;
+- `voice` prompts and `language`;
+- the WebSocket APIs (`/v1/realtime`, `/v1/audio/speech/stream`).
+
+## Other commands
+
+```sh
+vwedjat inspect model.gguf     # or model_dir/ with config.json + *.safetensors
+vwedjat devices
 ```
 
 Example output of `inspect`:
@@ -94,79 +152,122 @@ arch:        cosyvoice3
 task:        tts
 sample_rate: 24000
 pipeline:
-  preprocessing [fifo] -> llm
-  llm [continuous] -> vocoder
-  vocoder [vocoder_stream]
+  preprocessing [simple] -> tts_engine
+  tts_engine [omni] -> vocoder
+  vocoder [streaming_vocoder]
 ```
 
 ## How it works
 
+The runtime follows sglang-omni's roles. sglang-omni runs stages in separate processes
+connected by ZMQ. vwedjat runs them in one process, one thread per stage, and a stage
+hands its output straight to the next stage's inbox (sglang-omni's same-process path).
+
 ```
-user audio/text
-      │  Pipeline::append(session, ...)
-      ▼
-┌─────────────── Stage ───────────────┐     ┌─────── Stage ───────┐
-│ Scheduler ── next_batch() ──► Batch │ ──► │ Scheduler           │ ──► ... ──► user
-│      ▲                          │   │     │ StageRunner         │
-│   commit()    StageRunner::run()◄┘   │     └─────────────────────┘
-└─────────────────────────────────────┘
+HTTP threads (serve/openai_api)
+   │  Client::submit / open_session / append_session / recv
+   ▼
+Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts_engine] ──► Stage[vocoder] ──┐
+   ▲                          inbox + thread           inbox + thread        inbox + thread    │
+   └──────────────────────────── StreamMessage / CompleteMessage ◄─────────────────────────────┘
 ```
 
-- **Session:** one user request. It flows through every stage of the pipeline.
-- **Stage:** a scheduler plus a `StageRunner` (the model code). Each `Pipeline::step()`
-  runs one batch per stage. What a stage outputs is the next stage's input.
-- **Scheduler:** decides which requests run together. It counts work in *units*,
-  whose meaning depends on the stage (samples, mel frames, text tokens or speech tokens).
-- **Slot:** each request owns a slot, the index of its cache/state (KV cache, conv cache,
-  LSTM state). The runner resets that state when it sees `item.pos == 0`.
+| vwedjat | sglang-omni | Role |
+|---|---|---|
+| `PipelineRunner` (`pipeline/runner.cpp`) | `MultiProcessPipelineRunner` | Builds the stages from `PipelineConfig`, starts and stops their threads |
+| `Coordinator` (`pipeline/coordinator.cpp`) | `Coordinator` | Request ids and state (pending → running → completed / failed / aborted); sends input to the entry stage; collects `StreamMessage` / `CompleteMessage`; broadcasts aborts |
+| `Stage` (`pipeline/stage.cpp`) | `Stage` | Inbox + scheduler + `ModelRunner` + event-loop thread; routes output to the next stage or the Coordinator |
+| `Scheduler` (`scheduling/`) | `SimpleScheduler`, `OmniScheduler`, ... | Picks which requests run together; owns slots and phases |
+| `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
+| `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
+| `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+
+Each stage thread runs this loop:
+
+```
+while (running) {
+    messages = inbox.get_all(block = idle)     // sleeps only when there is nothing to do
+    process_input_requests(messages)           // new requests, input chunks, aborts
+    if (scheduler.next_batch(batch)) {
+        outputs = model_runner.run_batch(batch, inputs)
+        route(outputs)                         // next stage's inbox, or the Coordinator
+        scheduler.commit(batch)
+    }
+}
+```
+
+The loop never waits on IO. Other threads only put messages into its inbox, and
+routing is a direct put. When there is no work, the thread sleeps on a condition
+variable and wakes within microseconds of a new message, so an idle server uses no CPU.
+
+Terms:
+- **Request:** one client request. It flows through every stage. Each stage's output is
+  a `StagePayload` (PCM, tokens or text), which becomes the next stage's input.
+- **Slot:** a request owns a slot in each stage, which is the index of its state
+  (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
+  it sees `item.pos == 0`.
+- **Units:** what schedulers count. These are PCM samples, tokens or text bytes,
+  depending on the stage.
+- **Errors:** if a model runner throws, only the requests in that batch fail. The
+  Coordinator aborts them in every stage, and the other requests keep running.
 
 ### Schedulers
 
-| Kind | Used for | What it picks |
+| Scheduler | Used for | What it picks |
 |---|---|---|
-| `fifo` | Preprocessing | Whole closed requests, in arrival order |
-| `stream` | Cache-aware streaming encoders | One fixed chunk per stream per step, round-robin; only same-length chunks share a batch |
-| `continuous` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget |
-| `vocoder_stream` | Tokens → audio | A small first chunk for low latency, bigger chunks after, round-robin |
+| `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order |
+| `SessionScheduler` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; only same-length chunks share a batch |
+| `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget |
+| `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after, round-robin |
 
 ### Models
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-asr`) | `asr` [stream] | `encoder.cpp`, `decoder.cpp` |
-| CosyVoice3 (`cosyvoice3`) | `preprocessing` [fifo] → `llm` [continuous] → `vocoder` [vocoder_stream] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-asr`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
+| CosyVoice3 (`cosyvoice3`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+
+The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
 
 Checkpoints:
 - **Nemotron, GGUF:** produced by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) `convert_model.py`.
-- **Nemotron, safetensors:** needs an export script (TODO). NVIDIA ships `.nemo` files, not safetensors.
+- **Nemotron, safetensors:** needs an export script (TODO). NVIDIA ships `.nemo` files.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice3.cpp` define what our converter must write.
 
 ## Layout
 
 ```
-include/vwedjat/          public API
-  model.hpp                 Model, load_model(), make_pipeline(), devices
-  pipeline.hpp              Pipeline, StageSpec, StageRunner
-  scheduler.hpp             Scheduler, Request, Batch, SchedulerParams
-  audio.hpp                 write_wav()
+include/vwedjat/            public API
+  proto.hpp                   StagePayload, OmniRequest, RequestState, StreamItem
+  config.hpp                  PipelineConfig, StageConfig
+  scheduler.hpp               Scheduler, Request, ScheduleBatch, SchedulerKind, SchedulerParams
+  model_runner.hpp            ModelRunner, ModelRunnerOutput
+  model.hpp                   Model, load_model(), devices
+  pipeline.hpp                PipelineRunner
+  client.hpp                  Client
+  serve.hpp                   ServerArgs, launch_server()
 src/
-  core/                     ModelFile (GGUF / safetensors + config.json), ggml devices
-  scheduling/               one file per scheduler kind
-  pipeline/                 Pipeline, Stage
+  core/                       ModelFile (GGUF / safetensors + config.json), ggml devices
+  scheduling/                 one file per scheduler
+  pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
+  serve/                      launcher, openai_api, protocol, audio (WAV)   (library vwedjat_serve)
   models/
-    registry.cpp            list of supported models
+    registry.cpp              list of supported models
     <name>/
-      <name>.cpp            hparams, pipeline(), stage runners, load_<name>()
-      <name>.hpp            Params + network classes, shared inside the folder
-      <network>.cpp         one file per network
-  audio/                    WAV output
-tools/cli/                  vwedjat-cli
-tests/                      scheduler, pipeline and model loading tests
-cmake/                      ggml, nlohmann_json
+      <name>.cpp              hparams, pipeline_config(), one ModelRunner per stage, load_<name>()
+      <name>.hpp              Params + network classes, shared inside the folder
+      <network>.cpp           one file per network
+tools/cli/                    the vwedjat command: serve, inspect, devices
+tests/                        scheduler, pipeline (threaded), model loading, WAV
+cmake/                        ggml, nlohmann_json, cpp-httplib
 ```
 
-Only `include/vwedjat/` is public. Code in `src/` includes it as
-`<vwedjat/...>`, and includes internal headers as `"core/..."` or `"models/..."`.
+The engine (library `vwedjat`) takes and returns mono float PCM. File formats (WAV) and
+HTTP live in `serve/` (library `vwedjat_serve`), so an app that embeds the engine
+does not pull them in.
+
+Only `include/vwedjat/` is public. Code in `src/` includes it as `<vwedjat/...>`, and
+includes internal headers as `"pipeline/..."` or `"models/..."`.
 
 ## Development
 
@@ -178,14 +279,16 @@ Only `include/vwedjat/` is public. Code in `src/` includes it as
    - `<name>.cpp`:
      - hparams declared as `Key{"gguf.key", "config.json.path"}`, so both formats load through one path;
      - `matches()`;
-     - one `StageRunner` per stage;
-     - the `Model` class, whose `pipeline()` lists the stages and their schedulers;
+     - one `ModelRunner` per stage;
+     - the `Model` class, whose `pipeline_config()` lists the stages and their schedulers and
+       whose `create_model_runner()` builds the runners;
      - `load_<name>()` at the end.
 2. In `src/models/registry.cpp`, declare `load_<name>` and add it to `kModels`.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.
 
 When two models share a block (attention, conformer, conv), move it to `src/layers/`.
+The pipeline, Client and server need no change for a new model.
 
 ### Add a scheduler
 
@@ -196,12 +299,11 @@ When two models share a block (attention, conformer, conv), move it to `src/laye
 
 ### Port code from another project
 
-Many networks already exist in other ggml projects. Rewrite them as plain ggml
-graph code in this layout; don't vendor another project's runtime. Keep the
-original license header on every ported file.
+Rewrite networks as plain ggml graph code in this layout; don't vendor another
+project's runtime. Keep the original license header on every ported file.
 
-Nemotron ASR comes from NeMo-Speech.cpp (Apache-2.0). Port only its stock-ggml
-path, skipping the `NEMO_SPEECH_CUDA_FAST_PATHS` code:
+Nemotron ASR comes from NeMo-Speech.cpp (Apache-2.0). Port only its stock-ggml path,
+skipping the `NEMO_SPEECH_CUDA_FAST_PATHS` code:
 
 | vwedjat | NeMo-Speech.cpp |
 |---|---|
@@ -213,6 +315,7 @@ To check correctness, compare the tokens from our build with theirs on the same 
 
 ### Conventions
 
+- Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
 - Errors: throw `std::runtime_error` for bad input and checkpoints, and `std::logic_error`
   for code that is not implemented yet.
@@ -223,17 +326,22 @@ To check correctness, compare the tokens from our build with theirs on the same 
 
 In dependency order:
 
-1. **Payloads in the pipeline.** Carry PCM, mel, tokens and text in `Batch` /
-   `StageOutput`, next to the unit counts. Every runner needs this.
-2. **Weight loading.** Load `ModelFile` tensors into a ggml backend buffer (`ModelFile` TODO)
+1. **Weight loading.** Load `ModelFile` tensors into a ggml backend buffer (`ModelFile` TODO)
    and add `Model::load_weights(device)`. Add a per-slot state pool in each network.
-3. **Nemotron ASR.**
-   - Add `first_chunk` to `StreamScheduler`.
+2. **Nemotron ASR.**
+   - Add `first_chunk` support to `SessionScheduler`.
    - Port the log-mel features, encoder and RNNT decoder (see the table above).
    - Detokenize with `asr.tokenizer.vocab`.
-   - Add a `vwedjat-cli transcribe` command.
-4. **CosyVoice3.**
+   - After this, `/v1/audio/transcriptions` works.
+3. **CosyVoice3.**
    - Write a converter script (GGUF + safetensors).
    - Implement frontend, LLM (KV cache), flow and HiFT.
-   - Add a `vwedjat-cli synthesize` command.
-5. **Serving.** One thread per stage, and an HTTP / streaming API.
+   - After this, `/v1/audio/speech` works.
+4. **Server.**
+   - Resampling, then mp3/opus output.
+   - Voices.
+   - WebSocket `/v1/realtime` for live microphone ASR, which maps onto `open_session` /
+     `append_session`.
+5. **Runtime.**
+   - Overlap scheduling: build the next batch while the current one runs.
+   - Optionally, stages in separate processes, as in sglang-omni.

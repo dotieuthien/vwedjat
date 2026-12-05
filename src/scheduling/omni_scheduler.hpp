@@ -10,14 +10,14 @@ namespace vwedjat {
 // - the remaining budget goes to prefill (text prompts), at most prefill_chunk
 //   tokens per request per step, so a long prompt cannot stall decoding
 // - a request decodes until the model calls finish() (end-of-speech token)
-class ContinuousScheduler : public Scheduler {
+class OmniScheduler : public Scheduler {
 public:
     using Scheduler::Scheduler;
 
-    SchedulerKind kind() const override { return SchedulerKind::Continuous; }
+    SchedulerKind kind() const override { return SchedulerKind::Omni; }
 
 protected:
-    void select(const std::vector<const Request *> & candidates, Batch & out) const override;
+    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
     bool generates() const override { return true; }
 };
 

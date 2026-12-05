@@ -12,10 +12,16 @@ namespace vwedjat::nemotron_asr {
 
 Decoder::Decoder(const Params & p) : p_(p) {}
 
-std::vector<std::vector<int32_t>> Decoder::greedy(const Batch & batch) {
+std::vector<std::vector<int32_t>> Decoder::greedy(const ScheduleBatch & batch) {
     (void) batch;
     // TODO: predictor state of item.slot, joint over the item's encoder frames
     throw std::logic_error("nemotron-asr: Decoder::greedy not implemented");
+}
+
+std::string Decoder::detokenize(const std::vector<int32_t> & tokens) const {
+    (void) tokens;
+    // TODO: join vocab pieces, "\xE2\x96\x81" (▁) -> space; drop the leading space of a stream
+    throw std::logic_error("nemotron-asr: Decoder::detokenize not implemented");
 }
 
 void Decoder::reset_slot(int slot) {

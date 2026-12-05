@@ -1,10 +1,10 @@
-#include "scheduling/continuous_scheduler.hpp"
+#include "scheduling/omni_scheduler.hpp"
 
 #include <algorithm>
 
 namespace vwedjat {
 
-void ContinuousScheduler::select(const std::vector<const Request *> & candidates, Batch & out) const {
+void OmniScheduler::select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const {
     int64_t budget = params_.max_batch_units;
     auto full = [&] { return budget <= 0 || int(out.items.size()) >= params_.max_batch_seqs; };
 

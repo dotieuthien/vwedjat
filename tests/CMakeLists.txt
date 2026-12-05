@@ -8,4 +8,13 @@ vwedjat_test(test_scheduler)
 vwedjat_test(test_pipeline)
 vwedjat_test(test_models "${CMAKE_CURRENT_BINARY_DIR}")
 
-add_test(NAME cli_devices COMMAND vwedjat-cli devices)
+if (TARGET vwedjat_serve) # server-side code: WAV
+    add_executable(test_audio test_audio.cpp)
+    target_link_libraries(test_audio PRIVATE vwedjat_serve) # carries vwedjat
+    target_include_directories(test_audio PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_audio COMMAND test_audio)
+endif()
+
+if (TARGET vwedjat-bin)
+    add_test(NAME cli_devices COMMAND vwedjat-bin devices)
+endif()

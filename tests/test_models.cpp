@@ -1,6 +1,7 @@
 // Writes tiny checkpoints in both formats and checks that each loads into the right model.
 
 #include <vwedjat/model.hpp>
+#include <vwedjat/pipeline.hpp>
 
 #include <gguf.h>
 
@@ -57,11 +58,11 @@ static void check_nemotron(const Model & m) {
     CHECK(std::string(m.arch()) == "nemotron-asr");
     CHECK(m.task() == Task::ASR);
     CHECK(m.sample_rate() == 16000);
-    const PipelineSpec spec = m.pipeline();
-    CHECK(spec.stages.size() == 1);
-    CHECK(spec.stages[0].name == "asr" && spec.stages[0].scheduler == SchedulerKind::Stream);
-    CHECK(spec.stages[0].params.chunk == 16); // (1 + 1) * 8
-    CHECK(make_pipeline(m) != nullptr);
+    const PipelineConfig config = m.pipeline_config();
+    CHECK(config.stages.size() == 1);
+    CHECK(config.stages[0].name == "asr" && config.stages[0].scheduler == SchedulerKind::Session);
+    CHECK(config.stages[0].params.chunk == 16 * 160); // (1 + 1) * 8 mel frames of 160 samples
+    PipelineRunner runner(m);                         // every stage gets a model runner
 }
 
 int main(int argc, char ** argv) {
@@ -87,12 +88,12 @@ int main(int argc, char ** argv) {
     CHECK(std::string(tts->arch()) == "cosyvoice3");
     CHECK(tts->task() == Task::TTS);
     CHECK(tts->sample_rate() == 24000);
-    const PipelineSpec spec = tts->pipeline();
-    CHECK(spec.stages.size() == 3);
-    CHECK(spec.stages[0].scheduler == SchedulerKind::Fifo          && spec.stages[0].next == "llm");
-    CHECK(spec.stages[1].scheduler == SchedulerKind::Continuous    && spec.stages[1].next == "vocoder");
-    CHECK(spec.stages[2].scheduler == SchedulerKind::VocoderStream && spec.stages[2].next.empty());
-    CHECK(make_pipeline(*tts) != nullptr);
+    const PipelineConfig config = tts->pipeline_config();
+    CHECK(config.stages.size() == 3);
+    CHECK(config.stages[0].scheduler == SchedulerKind::Simple           && config.stages[0].next == "tts_engine");
+    CHECK(config.stages[1].scheduler == SchedulerKind::Omni             && config.stages[1].next == "vocoder");
+    CHECK(config.stages[2].scheduler == SchedulerKind::StreamingVocoder && config.stages[2].next.empty());
+    PipelineRunner runner(*tts);
 
     // unknown format
     bool threw = false;

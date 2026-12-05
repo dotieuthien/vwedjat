@@ -7,7 +7,7 @@
 //   flow.cpp        flow matching: speech tokens -> mel
 //   hift.cpp        HiFi-GAN vocoder: mel -> PCM
 
-#include <vwedjat/scheduler.hpp>
+#include <vwedjat/model_runner.hpp>
 
 #include <cstdint>
 #include <string>
@@ -39,8 +39,9 @@ class Llm {
 public:
     explicit Llm(const Params & p);
 
-    // one forward pass; a sampled speech token per decode item, -1 for prefill items
-    std::vector<int32_t> forward(const Batch & batch);
+    // one forward pass; inputs[i].tokens are the text tokens of prefill item i.
+    // Returns a sampled speech token per decode item, -1 for prefill items.
+    std::vector<int32_t> forward(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs);
 
     bool is_end_of_speech(int32_t token) const;
     void reset_slot(int slot);

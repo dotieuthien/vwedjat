@@ -9,8 +9,9 @@ namespace vwedjat::cosyvoice3 {
 
 Llm::Llm(const Params & p) : p_(p) {}
 
-std::vector<int32_t> Llm::forward(const Batch & batch) {
+std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) {
     (void) batch;
+    (void) inputs;
     // TODO: one ggml graph for the batch; KV cache of item.slot at item.pos; sample decode items
     throw std::logic_error("cosyvoice3: Llm::forward not implemented");
 }

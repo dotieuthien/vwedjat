@@ -2,10 +2,10 @@
 
 #include <vwedjat/scheduler.hpp>
 
-#include "scheduling/continuous_scheduler.hpp"
-#include "scheduling/fifo_scheduler.hpp"
-#include "scheduling/stream_scheduler.hpp"
-#include "scheduling/vocoder_stream_scheduler.hpp"
+#include "scheduling/omni_scheduler.hpp"
+#include "scheduling/simple_scheduler.hpp"
+#include "scheduling/session_scheduler.hpp"
+#include "scheduling/streaming_vocoder_scheduler.hpp"
 
 #include <stdexcept>
 
@@ -13,25 +13,25 @@ namespace vwedjat {
 
 const char * to_string(SchedulerKind kind) {
     switch (kind) {
-        case SchedulerKind::Fifo:          return "fifo";
-        case SchedulerKind::Stream:        return "stream";
-        case SchedulerKind::Continuous:    return "continuous";
-        case SchedulerKind::VocoderStream: return "vocoder_stream";
+        case SchedulerKind::Simple:           return "simple";
+        case SchedulerKind::Session:          return "session";
+        case SchedulerKind::Omni:             return "omni";
+        case SchedulerKind::StreamingVocoder: return "streaming_vocoder";
     }
     return "unknown";
 }
 
 std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, const SchedulerParams & params) {
     switch (kind) {
-        case SchedulerKind::Fifo:          return std::make_unique<FifoScheduler>(params);
-        case SchedulerKind::Stream:        return std::make_unique<StreamScheduler>(params);
-        case SchedulerKind::Continuous:    return std::make_unique<ContinuousScheduler>(params);
-        case SchedulerKind::VocoderStream: return std::make_unique<VocoderStreamScheduler>(params);
+        case SchedulerKind::Simple:           return std::make_unique<SimpleScheduler>(params);
+        case SchedulerKind::Session:          return std::make_unique<SessionScheduler>(params);
+        case SchedulerKind::Omni:             return std::make_unique<OmniScheduler>(params);
+        case SchedulerKind::StreamingVocoder: return std::make_unique<StreamingVocoderScheduler>(params);
     }
     throw std::invalid_argument("unknown scheduler kind");
 }
 
-int64_t Batch::n_units() const {
+int64_t ScheduleBatch::n_units() const {
     int64_t n = 0;
     for (const auto & item : items) {
         n += item.n_units;
@@ -98,7 +98,7 @@ bool Scheduler::cancel(RequestId id) {
     return true;
 }
 
-bool Scheduler::next_batch(Batch & out) {
+bool Scheduler::next_batch(ScheduleBatch & out) {
     out.items.clear();
 
     std::vector<const Request *> candidates;
@@ -118,7 +118,7 @@ bool Scheduler::next_batch(Batch & out) {
     return !out.empty();
 }
 
-void Scheduler::commit(const Batch & batch) {
+void Scheduler::commit(const ScheduleBatch & batch) {
     for (const auto & item : batch.items) {
         auto it = requests_.find(item.id);
         if (it == requests_.end() || !it->second.busy) {

@@ -1,6 +1,6 @@
 // Nemotron 3.5 ASR Streaming 0.6B: cache-aware FastConformer encoder + RNNT head.
 //
-// Pipeline:  [asr: Stream]  mel chunk -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text tokens
+// Pipeline:  asr [session]  PCM chunk -> Encoder (cache per slot) -> Decoder (RNNT greedy) -> text
 //
 // Checkpoints:
 //   - GGUF from NeMo-Speech.cpp: https://github.com/NVIDIA/NeMo-Speech.cpp/blob/main/conversion/asr.py
@@ -54,6 +54,7 @@ Params load_params(const ModelFile & file) {
     p.right_context = file.get_u32(kRightCtx, 0);
     p.vocab_size    = file.get_u32(kVocab);
     p.n_prompts     = file.get_u32(kPrompts, 0);
+    p.hop_length    = p.sample_rate / 100; // TODO: read the window stride (10 ms in every Nemotron config)
 
     // the one hparam spelled differently in the two formats
     const bool streaming = file.format() == Format::GGUF
@@ -73,12 +74,13 @@ Params load_params(const ModelFile & file) {
 // stage runner
 //
 
-// Each item is one chunk of one stream; item.slot picks that stream's caches.
-class AsrRunner : public StageRunner {
+// Each item is one PCM chunk of one stream; item.slot picks that stream's caches.
+// Output: the text decoded from that chunk.
+class AsrModelRunner : public ModelRunner {
 public:
-    explicit AsrRunner(const Params & p) : encoder_(p), decoder_(p) {}
+    explicit AsrModelRunner(const Params & p) : encoder_(p), decoder_(p) {}
 
-    std::vector<StageOutput> run(const Batch & batch) override {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         for (const auto & item : batch.items) {
             if (item.pos == 0) { // first chunk of a new stream in this slot
                 encoder_.reset_slot(item.slot);
@@ -86,12 +88,14 @@ public:
             }
         }
 
-        encoder_.forward(batch); // TODO: mel chunks in, encoder frames out
+        encoder_.forward(batch, inputs);
         const auto tokens = decoder_.greedy(batch);
 
-        std::vector<StageOutput> out;
+        std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
-            out.push_back({batch.items[i].id, int64_t(tokens[i].size()), false});
+            StagePayload text;
+            text.text = decoder_.detokenize(tokens[i]);
+            out.push_back({batch.items[i].id, std::move(text), false});
         }
         return out;
     }
@@ -117,24 +121,25 @@ public:
     std::string describe() const override {
         return std::to_string(p_.n_layer) + " layers, d_model " + std::to_string(p_.n_embd) +
                ", vocab " + std::to_string(p_.vocab_size) +
-               ", chunk " + std::to_string(p_.chunk_frames()) + " mel frames, " +
+               ", chunk " + std::to_string(p_.chunk_frames()) + " mel frames (" +
+               std::to_string(p_.chunk_samples()) + " samples), " +
                std::to_string(p_.n_prompts) + " language prompts, " +
                std::to_string(n_tensors_) + " tensors";
     }
 
-    PipelineSpec pipeline() const override {
-        SchedulerParams asr; // units: mel frames in, text tokens out
-        asr.chunk = p_.chunk_frames();
+    PipelineConfig pipeline_config() const override {
+        SchedulerParams asr; // units: PCM samples in, text bytes out
+        asr.chunk = p_.chunk_samples();
         // TODO: the first chunk is 1 + subsampling * right_context mel frames;
         // needs first_chunk support in StreamScheduler
         return {{
-            {"asr", SchedulerKind::Stream, asr, ""},
+            {"asr", SchedulerKind::Session, asr, ""},
         }};
     }
 
-    std::unique_ptr<StageRunner> create_runner(const std::string & stage) const override {
-        if (stage == "asr") return std::make_unique<AsrRunner>(p_);
-        throw std::invalid_argument("nemotron-asr has no stage " + stage);
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
+        if (stage.name == "asr") return std::make_unique<AsrModelRunner>(p_);
+        throw std::invalid_argument("nemotron-asr has no stage " + stage.name);
     }
 
 private:

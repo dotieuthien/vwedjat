@@ -10,15 +10,15 @@ namespace vwedjat {
 //   later chunks are bigger (chunk) for throughput
 // - a request is ready once its next chunk is buffered, or its closed tail is
 // - one chunk per request per step: the vocoder keeps causal state between chunks
-// - round-robin across requests, like Stream; lengths may differ (TODO: pad or group)
-class VocoderStreamScheduler : public Scheduler {
+// - round-robin across requests, like Session; lengths may differ (TODO: pad or group)
+class StreamingVocoderScheduler : public Scheduler {
 public:
     using Scheduler::Scheduler;
 
-    SchedulerKind kind() const override { return SchedulerKind::VocoderStream; }
+    SchedulerKind kind() const override { return SchedulerKind::StreamingVocoder; }
 
 protected:
-    void select(const std::vector<const Request *> & candidates, Batch & out) const override;
+    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
 };
 
 } // namespace vwedjat

@@ -8,14 +8,14 @@ namespace vwedjat {
 //
 // - a request is ready once its input is closed
 // - whole requests in arrival order, until the batch is full
-class FifoScheduler : public Scheduler {
+class SimpleScheduler : public Scheduler {
 public:
     using Scheduler::Scheduler;
 
-    SchedulerKind kind() const override { return SchedulerKind::Fifo; }
+    SchedulerKind kind() const override { return SchedulerKind::Simple; }
 
 protected:
-    void select(const std::vector<const Request *> & candidates, Batch & out) const override;
+    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
 };
 
 } // namespace vwedjat

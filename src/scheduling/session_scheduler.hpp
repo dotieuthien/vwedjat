@@ -11,14 +11,14 @@ namespace vwedjat {
 // - the stream that waited longest goes first (round-robin), so all streams
 //   advance at the same rate
 // - only chunks of the same length share a batch, so the encoder graph keeps one shape
-class StreamScheduler : public Scheduler {
+class SessionScheduler : public Scheduler {
 public:
     using Scheduler::Scheduler;
 
-    SchedulerKind kind() const override { return SchedulerKind::Stream; }
+    SchedulerKind kind() const override { return SchedulerKind::Session; }
 
 protected:
-    void select(const std::vector<const Request *> & candidates, Batch & out) const override;
+    void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const override;
 };
 
 } // namespace vwedjat

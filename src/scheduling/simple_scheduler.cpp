@@ -1,8 +1,8 @@
-#include "scheduling/fifo_scheduler.hpp"
+#include "scheduling/simple_scheduler.hpp"
 
 namespace vwedjat {
 
-void FifoScheduler::select(const std::vector<const Request *> & candidates, Batch & out) const {
+void SimpleScheduler::select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const {
     int64_t budget = params_.max_batch_units;
     for (const Request * r : candidates) { // candidates come in arrival order
         if (int(out.items.size()) >= params_.max_batch_seqs) {

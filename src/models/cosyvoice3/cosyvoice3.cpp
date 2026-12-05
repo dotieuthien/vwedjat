@@ -1,9 +1,9 @@
 // CosyVoice3 TTS.
 //
-// Pipeline:
-//   [preprocessing: Fifo]     text -> Frontend -> text tokens
-//   [llm: Continuous]         text tokens -> Llm -> speech tokens (autoregressive)
-//   [vocoder: VocoderStream]  speech tokens -> Flow (mel) -> HiFT -> PCM
+// Pipeline (same stages as sglang-omni's fun_cosyvoice3):
+//   preprocessing [simple]         text -> Frontend -> text tokens
+//   tts_engine    [omni]           text tokens -> Llm -> speech tokens (autoregressive)
+//   vocoder       [streaming_vocoder]  speech tokens -> Flow (mel) -> HiFT -> PCM
 //
 // Checkpoints: no upstream GGUF or safetensors export yet. The keys below are
 // what our converter must write (TODO: scripts/convert_cosyvoice3.py, both formats).
@@ -53,16 +53,19 @@ Params load_params(const ModelFile & file) {
 // stage runners
 //
 
-// Whole requests: item.n_units text bytes.
-class PreprocessingRunner : public StageRunner {
+// Whole requests: text in, text tokens out.
+class PreprocessingModelRunner : public ModelRunner {
 public:
-    explicit PreprocessingRunner(const Params & p) : frontend_(p) {}
+    explicit PreprocessingModelRunner(const Params & p) : frontend_(p) {}
 
-    std::vector<StageOutput> run(const Batch & batch) override {
-        (void) batch;
-        // TODO: once the pipeline carries payloads:
-        //   for each item: tokens = frontend_.tokenize(text) -> StageOutput{id, tokens.size()}
-        throw std::logic_error("cosyvoice3: preprocessing stage needs text payloads");
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            StagePayload tokens;
+            tokens.tokens = frontend_.tokenize(inputs[i].text);
+            out.push_back({batch.items[i].id, std::move(tokens), false});
+        }
+        return out;
     }
 
 private:
@@ -70,27 +73,30 @@ private:
 };
 
 // Prefill items: text tokens into the KV cache of item.slot. Decode items: one speech token each.
-class LlmRunner : public StageRunner {
+class TtsEngineModelRunner : public ModelRunner {
 public:
-    explicit LlmRunner(const Params & p) : llm_(p) {}
+    explicit TtsEngineModelRunner(const Params & p) : llm_(p) {}
 
-    std::vector<StageOutput> run(const Batch & batch) override {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         for (const auto & item : batch.items) {
             if (item.phase == Phase::Prefill && item.pos == 0) {
                 llm_.reset_slot(item.slot);
             }
         }
 
-        const auto tokens = llm_.forward(batch);
+        const auto tokens = llm_.forward(batch, inputs);
 
-        std::vector<StageOutput> out;
+        std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const auto & item = batch.items[i];
             if (item.phase == Phase::Prefill) {
-                out.push_back({item.id, 0, false});
+                out.push_back({item.id, {}, false});
+            } else if (llm_.is_end_of_speech(tokens[i])) {
+                out.push_back({item.id, {}, true}); // the vocoder gets the close
             } else {
-                // TODO: hand tokens[i] to the vocoder stage with the payload
-                out.push_back({item.id, 1, llm_.is_end_of_speech(tokens[i])});
+                StagePayload speech;
+                speech.tokens = {tokens[i]};
+                out.push_back({item.id, std::move(speech), false});
             }
         }
         return out;
@@ -100,18 +106,24 @@ private:
     Llm llm_;
 };
 
-// Chunks of speech tokens; item.slot holds the Flow / HiFT causal state.
-class VocoderRunner : public StageRunner {
+// Chunks of speech tokens in, PCM out; item.slot holds the Flow / HiFT causal state.
+class VocoderModelRunner : public ModelRunner {
 public:
-    explicit VocoderRunner(const Params & p) : flow_(p), hift_(p) {}
+    explicit VocoderModelRunner(const Params & p) : flow_(p), hift_(p) {}
 
-    std::vector<StageOutput> run(const Batch & batch) override {
-        (void) batch;
-        // TODO: once the pipeline carries payloads, for each item:
-        //   if item.pos == 0: flow_.reset_slot(slot), hift_.reset_slot(slot)
-        //   mel = flow_.forward(slot, tokens); pcm = hift_.forward(slot, mel)
-        //   StageOutput{id, pcm.size()}
-        throw std::logic_error("cosyvoice3: vocoder stage needs token payloads");
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: batch the items in one graph
+            const auto & item = batch.items[i];
+            if (item.pos == 0) {
+                flow_.reset_slot(item.slot);
+                hift_.reset_slot(item.slot);
+            }
+            StagePayload audio;
+            audio.pcm = hift_.forward(item.slot, flow_.forward(item.slot, inputs[i].tokens));
+            out.push_back({item.id, std::move(audio), false});
+        }
+        return out;
     }
 
 private:
@@ -138,29 +150,29 @@ public:
                std::to_string(p_.token_rate) + " Hz, " + std::to_string(n_tensors_) + " tensors";
     }
 
-    PipelineSpec pipeline() const override {
+    PipelineConfig pipeline_config() const override {
         // TODO: tune from benchmarks
         SchedulerParams pre;                  // units: text bytes in, text tokens out
 
-        SchedulerParams llm;                  // units: text tokens in, speech tokens out
-        llm.prefill_chunk = 256;              // prompts are short; keeps decode latency flat
+        SchedulerParams tts;                  // units: text tokens in, speech tokens out
+        tts.prefill_chunk = 256;              // prompts are short; keeps decode latency flat
 
         SchedulerParams voc;                  // units: speech tokens in, PCM samples out
         voc.first_chunk = p_.token_rate / 2;  // ~0.5 s of speech before the first audio
         voc.chunk       = p_.token_rate * 2;  // then ~2 s per step
 
         return {{
-            {"preprocessing", SchedulerKind::Fifo,          pre, "llm"},
-            {"llm",           SchedulerKind::Continuous,    llm, "vocoder"},
-            {"vocoder",       SchedulerKind::VocoderStream, voc, ""},
+            {"preprocessing", SchedulerKind::Simple,           pre, "tts_engine"},
+            {"tts_engine",    SchedulerKind::Omni,             tts, "vocoder"},
+            {"vocoder",       SchedulerKind::StreamingVocoder, voc, ""},
         }};
     }
 
-    std::unique_ptr<StageRunner> create_runner(const std::string & stage) const override {
-        if (stage == "preprocessing") return std::make_unique<PreprocessingRunner>(p_);
-        if (stage == "llm")           return std::make_unique<LlmRunner>(p_);
-        if (stage == "vocoder")       return std::make_unique<VocoderRunner>(p_);
-        throw std::invalid_argument("cosyvoice3 has no stage " + stage);
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
+        if (stage.name == "preprocessing") return std::make_unique<PreprocessingModelRunner>(p_);
+        if (stage.name == "tts_engine")    return std::make_unique<TtsEngineModelRunner>(p_);
+        if (stage.name == "vocoder")       return std::make_unique<VocoderModelRunner>(p_);
+        throw std::invalid_argument("cosyvoice3 has no stage " + stage.name);
     }
 
 private:

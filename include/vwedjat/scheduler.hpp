@@ -2,10 +2,11 @@
 
 // Per-stage request scheduler: decides which requests run together in the next batch.
 // Every pipeline stage owns one (see pipeline.hpp); the kind matches the stage's workload.
+// The Stage's thread drives it:
 //
-//     Batch batch;
-//     while (sched->next_batch(batch)) {
-//         runner.run(batch);
+//     ScheduleBatch batch;
+//     if (sched->next_batch(batch)) {
+//         model_runner.run_batch(batch, inputs);
 //         sched->commit(batch);
 //     }
 //
@@ -13,7 +14,9 @@
 // depending on the stage. The base class keeps the bookkeeping; each kind only
 // decides what to pick.
 //
-// TODO: priorities / deadlines, thread safety once stages run on their own threads.
+// Not thread-safe: only its Stage's thread touches it.
+//
+// TODO: priorities / deadlines.
 
 #include <cstdint>
 #include <map>
@@ -25,10 +28,10 @@ namespace vwedjat {
 using RequestId = int64_t;
 
 enum class SchedulerKind {
-    Fifo,          // whole requests in arrival order (preprocessing)
-    Stream,        // streaming encoder: one fixed chunk per stream per step (ASR)
-    Continuous,    // autoregressive: decode first, then chunked prefill (TTS LLM)
-    VocoderStream, // token chunks -> audio, small first chunk for low latency (TTS vocoder)
+    Simple,           // whole requests in arrival order (preprocessing)
+    Session,          // streaming input with state per session: one chunk per step (ASR)
+    Omni,             // autoregressive: decode first, then chunked prefill (TTS LLM)
+    StreamingVocoder, // token chunks -> audio, small first chunk for low latency (TTS vocoder)
 };
 
 const char * to_string(SchedulerKind kind);
@@ -63,7 +66,7 @@ struct BatchItem {
     int64_t   n_units;
 };
 
-struct Batch {
+struct ScheduleBatch {
     std::vector<BatchItem> items;
 
     bool    empty() const { return items.empty(); }
@@ -74,9 +77,9 @@ struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
     int     max_batch_seqs  = 16;   // items per batch
     int64_t max_batch_units = 4096; // units per batch
-    int64_t chunk           = 1;    // Stream, VocoderStream: units per step
-    int64_t first_chunk     = 0;    // VocoderStream: first step, 0 = same as chunk
-    int64_t prefill_chunk   = 512;  // Continuous: max prefill units per request per step
+    int64_t chunk           = 1;    // Session, StreamingVocoder: units per step
+    int64_t first_chunk     = 0;    // StreamingVocoder: first step, 0 = same as chunk
+    int64_t prefill_chunk   = 512;  // Omni: max prefill units per request per step
 };
 
 class Scheduler {
@@ -91,8 +94,8 @@ public:
     bool finish(RequestId id);                                   // stage reached its end
     bool cancel(RequestId id);
 
-    bool next_batch(Batch & out);      // false when nothing can run
-    void commit(const Batch & batch);  // apply the results of next_batch
+    bool next_batch(ScheduleBatch & out);      // false when nothing can run
+    void commit(const ScheduleBatch & batch);  // apply the results of next_batch
 
     std::vector<Request> pop_done();   // finished / cancelled requests
     const Request * find(RequestId id) const;
@@ -100,7 +103,7 @@ public:
 
 protected:
     // pick items from runnable requests (never busy); at most one item per request
-    virtual void select(const std::vector<const Request *> & candidates, Batch & out) const = 0;
+    virtual void select(const std::vector<const Request *> & candidates, ScheduleBatch & out) const = 0;
 
     // does a request decode after its input is consumed?
     virtual bool generates() const { return false; }

@@ -14,14 +14,14 @@ using namespace vwedjat;
     } while (0)
 
 // whole closed requests, arrival order
-static void test_fifo() {
-    auto s = make_scheduler(SchedulerKind::Fifo);
+static void test_simple() {
+    auto s = make_scheduler(SchedulerKind::Simple);
     const RequestId a = s->submit();
     const RequestId b = s->submit();
     s->push_input(a, 5);              // still open: not ready
     s->push_input(b, 3, /*close=*/true);
 
-    Batch batch;
+    ScheduleBatch batch;
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 1 && batch.items[0].id == b && batch.items[0].n_units == 3);
     s->commit(batch);
@@ -29,11 +29,11 @@ static void test_fifo() {
 }
 
 // ASR: one chunk per stream per step, round-robin, same-length chunks only
-static void test_stream() {
+static void test_session() {
     SchedulerParams p;
     p.chunk          = 4;
     p.max_batch_seqs = 2;
-    auto s = make_scheduler(SchedulerKind::Stream, p);
+    auto s = make_scheduler(SchedulerKind::Session, p);
 
     const RequestId a = s->submit();
     const RequestId b = s->submit();
@@ -42,7 +42,7 @@ static void test_stream() {
     s->push_input(b, 4);
     s->push_input(c, 3); // less than a chunk: not ready
 
-    Batch batch;
+    ScheduleBatch batch;
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 2);
     CHECK(batch.items[0].id == a && batch.items[0].n_units == 4);
@@ -63,16 +63,16 @@ static void test_stream() {
 }
 
 // TTS LLM: decode one token each first, then chunked prefill
-static void test_continuous() {
+static void test_omni() {
     SchedulerParams p;
     p.prefill_chunk   = 3;
     p.max_batch_units = 4;
-    auto s = make_scheduler(SchedulerKind::Continuous, p);
+    auto s = make_scheduler(SchedulerKind::Omni, p);
 
     const RequestId a = s->submit();
     s->push_input(a, 2, /*close=*/true);
 
-    Batch batch;
+    ScheduleBatch batch;
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill && batch.items[0].n_units == 2);
     s->commit(batch);
@@ -93,16 +93,16 @@ static void test_continuous() {
 }
 
 // TTS vocoder: small first chunk, then full chunks; new requests go first
-static void test_vocoder_stream() {
+static void test_streaming_vocoder() {
     SchedulerParams p;
     p.first_chunk = 2;
     p.chunk       = 5;
-    auto s = make_scheduler(SchedulerKind::VocoderStream, p);
+    auto s = make_scheduler(SchedulerKind::StreamingVocoder, p);
 
     const RequestId a = s->submit();
     s->push_input(a, 4);
 
-    Batch batch;
+    ScheduleBatch batch;
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 1 && batch.items[0].n_units == 2);
     s->commit(batch);
@@ -122,7 +122,7 @@ static void test_vocoder_stream() {
 static void test_slots() {
     SchedulerParams p;
     p.max_slots = 1;
-    auto s = make_scheduler(SchedulerKind::Stream, p);
+    auto s = make_scheduler(SchedulerKind::Session, p);
     const RequestId a = s->submit();
     CHECK(a >= 0);
     CHECK(s->submit() == -1);
@@ -131,10 +131,10 @@ static void test_slots() {
 }
 
 int main() {
-    test_fifo();
-    test_stream();
-    test_continuous();
-    test_vocoder_stream();
+    test_simple();
+    test_session();
+    test_omni();
+    test_streaming_vocoder();
     test_slots();
     return 0;
 }

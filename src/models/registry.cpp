@@ -29,6 +29,10 @@ const Loader kModels[] = {
 
 } // namespace
 
+const char * to_string(Task task) {
+    return task == Task::ASR ? "asr" : "tts";
+}
+
 std::unique_ptr<Model> load_model(const std::string & path) {
     const auto file = open_model_file(path);
     for (Loader load : kModels) {

@@ -16,9 +16,11 @@ namespace vwedjat::nemotron_asr {
 
 Encoder::Encoder(const Params & p) : p_(p) {}
 
-void Encoder::forward(const Batch & batch) {
+void Encoder::forward(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) {
     (void) batch;
-    // TODO: build the ggml graph for the batch, read / write the cache of item.slot
+    (void) inputs;
+    // TODO: log-mel of inputs[i].pcm (keep the STFT tail per slot), then one ggml
+    // graph for the batch, reading / writing the cache of item.slot
     throw std::logic_error("nemotron-asr: Encoder::forward not implemented");
 }
 
