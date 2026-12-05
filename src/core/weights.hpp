@@ -17,7 +17,7 @@
 // read_host'ed or under an ignore_prefix. A tensor left over means the converter and
 // the model disagree, so it is an error.
 
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -55,7 +55,7 @@ private:
 
 class WeightLoader {
 public:
-    WeightLoader(const ModelFile & file, ggml_backend_dev_t device);
+    WeightLoader(const ModelLoader & file, ggml_backend_dev_t device);
     ~WeightLoader();
     WeightLoader(const WeightLoader &) = delete;
     WeightLoader & operator=(const WeightLoader &) = delete;
@@ -80,7 +80,7 @@ private:
     const TensorInfo & check(const std::string & name, const std::vector<int64_t> & shape);
     std::string where(const std::string & name) const; // "<file>: tensor '<name>'"
 
-    const ModelFile &                              file_;
+    const ModelLoader &                              file_;
     ggml_backend_dev_t                             device_;
     ggml_context *                                 ctx_ = nullptr;
     std::unordered_map<std::string, size_t>        index_; // name -> file_.tensors() index

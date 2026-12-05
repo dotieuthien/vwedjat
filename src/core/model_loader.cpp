@@ -1,7 +1,7 @@
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 
-#include "core/gguf_file.hpp"
-#include "core/safetensors_file.hpp"
+#include "core/gguf_loader.hpp"
+#include "core/safetensors_loader.hpp"
 
 #include <filesystem>
 #include <stdexcept>
@@ -14,13 +14,13 @@ const char * to_string(Format format) {
     return format == Format::GGUF ? "gguf" : "safetensors";
 }
 
-std::unique_ptr<ModelFile> open_model_file(const std::string & path) {
+std::unique_ptr<ModelLoader> ModelLoader::open(const std::string & path) {
     const fs::path p(path);
     if (fs::is_directory(p) || p.extension() == ".safetensors") {
-        return std::make_unique<SafetensorsFile>(path);
+        return std::make_unique<SafetensorsLoader>(path);
     }
     if (p.extension() == ".gguf") {
-        return std::make_unique<GgufFile>(path);
+        return std::make_unique<GgufLoader>(path);
     }
     throw std::runtime_error("unknown model format (expected .gguf, .safetensors or a folder): " + path);
 }
@@ -37,52 +37,52 @@ T require(const std::optional<T> & value, const char * key) {
 
 } // namespace
 
-std::string ModelFile::get_str(Key key) const {
+std::string ModelLoader::get_str(Key key) const {
     const char * k = name_of(key);
     return require(k ? find_str(k) : std::nullopt, k);
 }
 
-uint32_t ModelFile::get_u32(Key key) const {
+uint32_t ModelLoader::get_u32(Key key) const {
     const char * k = name_of(key);
     return require(k ? find_u32(k) : std::nullopt, k);
 }
 
-float ModelFile::get_f32(Key key) const {
+float ModelLoader::get_f32(Key key) const {
     const char * k = name_of(key);
     return require(k ? find_f32(k) : std::nullopt, k);
 }
 
-bool ModelFile::get_bool(Key key) const {
+bool ModelLoader::get_bool(Key key) const {
     const char * k = name_of(key);
     return require(k ? find_bool(k) : std::nullopt, k);
 }
 
-std::vector<std::string> ModelFile::get_str_array(Key key) const {
+std::vector<std::string> ModelLoader::get_str_array(Key key) const {
     const char * k = name_of(key);
     return require(k ? find_str_array(k) : std::nullopt, k);
 }
 
-std::string ModelFile::get_str(Key key, const std::string & fallback) const {
+std::string ModelLoader::get_str(Key key, const std::string & fallback) const {
     const char * k = name_of(key);
     return (k ? find_str(k) : std::nullopt).value_or(fallback);
 }
 
-uint32_t ModelFile::get_u32(Key key, uint32_t fallback) const {
+uint32_t ModelLoader::get_u32(Key key, uint32_t fallback) const {
     const char * k = name_of(key);
     return (k ? find_u32(k) : std::nullopt).value_or(fallback);
 }
 
-float ModelFile::get_f32(Key key, float fallback) const {
+float ModelLoader::get_f32(Key key, float fallback) const {
     const char * k = name_of(key);
     return (k ? find_f32(k) : std::nullopt).value_or(fallback);
 }
 
-bool ModelFile::get_bool(Key key, bool fallback) const {
+bool ModelLoader::get_bool(Key key, bool fallback) const {
     const char * k = name_of(key);
     return (k ? find_bool(k) : std::nullopt).value_or(fallback);
 }
 
-const TensorInfo * ModelFile::find_tensor(const std::string & name) const {
+const TensorInfo * ModelLoader::find_tensor(const std::string & name) const {
     for (const TensorInfo & t : tensors()) {
         if (t.name == name) {
             return &t;

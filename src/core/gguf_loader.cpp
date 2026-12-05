@@ -1,4 +1,4 @@
-#include "core/gguf_file.hpp"
+#include "core/gguf_loader.hpp"
 
 #include <ggml.h>
 #include <gguf.h>
@@ -7,7 +7,7 @@
 
 namespace vwedjat {
 
-GgufFile::GgufFile(const std::string & path) : path_(path) {
+GgufLoader::GgufLoader(const std::string & path) : path_(path) {
     const gguf_init_params params = {/*no_alloc =*/ true, /*ctx =*/ &meta_};
     gguf_ = gguf_init_from_file(path.c_str(), params);
     if (!gguf_) {
@@ -30,7 +30,7 @@ GgufFile::GgufFile(const std::string & path) : path_(path) {
     }
 }
 
-GgufFile::~GgufFile() {
+GgufLoader::~GgufLoader() {
     gguf_free(gguf_);
     if (meta_) {
         ggml_free(meta_);
@@ -51,31 +51,31 @@ int64_t find_typed(const gguf_context * ctx, const std::string & key, gguf_type 
 
 } // namespace
 
-std::optional<std::string> GgufFile::find_str(const std::string & key) const {
+std::optional<std::string> GgufLoader::find_str(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_STRING);
     if (id < 0) return std::nullopt;
     return std::string(gguf_get_val_str(gguf_, id));
 }
 
-std::optional<uint32_t> GgufFile::find_u32(const std::string & key) const {
+std::optional<uint32_t> GgufLoader::find_u32(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_UINT32);
     if (id < 0) return std::nullopt;
     return gguf_get_val_u32(gguf_, id);
 }
 
-std::optional<float> GgufFile::find_f32(const std::string & key) const {
+std::optional<float> GgufLoader::find_f32(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_FLOAT32);
     if (id < 0) return std::nullopt;
     return gguf_get_val_f32(gguf_, id);
 }
 
-std::optional<bool> GgufFile::find_bool(const std::string & key) const {
+std::optional<bool> GgufLoader::find_bool(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_BOOL);
     if (id < 0) return std::nullopt;
     return gguf_get_val_bool(gguf_, id);
 }
 
-std::optional<std::vector<std::string>> GgufFile::find_str_array(const std::string & key) const {
+std::optional<std::vector<std::string>> GgufLoader::find_str_array(const std::string & key) const {
     const int64_t id = find_typed(gguf_, key, GGUF_TYPE_ARRAY);
     if (id < 0) return std::nullopt;
     if (gguf_get_arr_type(gguf_, id) != GGUF_TYPE_STRING) {

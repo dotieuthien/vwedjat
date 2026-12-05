@@ -5,7 +5,7 @@
 #include <vwedjat/model.hpp>
 
 #include "core/backend.hpp"
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 #include "core/weights.hpp"
 
 #include <ggml-backend.h>
@@ -126,7 +126,7 @@ static std::string write_safetensors(const fs::path & dir) {
 //
 
 static void test_gguf(const std::string & path, ggml_backend_dev_t cpu) {
-    const auto file = open_model_file(path);
+    const auto file = ModelLoader::open(path);
     CHECK(file->find_tensor("c.q8_0")->type == GGML_TYPE_Q8_0);
     CHECK((file->find_tensor("a.f32")->shape == std::vector<int64_t>{3, 2}));
 
@@ -147,7 +147,7 @@ static void test_gguf(const std::string & path, ggml_backend_dev_t cpu) {
 }
 
 static void test_gguf_errors(const std::string & path, ggml_backend_dev_t cpu) {
-    const auto file = open_model_file(path);
+    const auto file = ModelLoader::open(path);
     auto fresh = [&] { return std::make_unique<WeightLoader>(*file, cpu); };
 
     CHECK_THROWS("missing tensor 'nope'", fresh()->require("nope", {1}));
@@ -168,7 +168,7 @@ static void test_gguf_errors(const std::string & path, ggml_backend_dev_t cpu) {
     fs::copy_file(path, cut, fs::copy_options::overwrite_existing);
     const uint64_t c_offset = file->find_tensor("c.q8_0")->offset;
     fs::resize_file(cut, c_offset + 10); // into the data of c.q8_0
-    const auto cut_file = open_model_file(cut.string()); // the header is intact
+    const auto cut_file = ModelLoader::open(cut.string()); // the header is intact
     CHECK_THROWS("truncated", {
         WeightLoader ld(*cut_file, cpu);
         ld.require("a.f32", {3, 2}); ld.require("b.f16", {4}); ld.require("c.q8_0", {32, 2});
@@ -178,7 +178,7 @@ static void test_gguf_errors(const std::string & path, ggml_backend_dev_t cpu) {
 }
 
 static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
-    const auto file = open_model_file(dir);
+    const auto file = ModelLoader::open(dir);
     // PyTorch [2, 3] is ggml {3, 2}; the bytes are the same
     CHECK((file->find_tensor("w")->shape == std::vector<int64_t>{3, 2}));
     CHECK(file->find_tensor("h")->type == GGML_TYPE_BF16);

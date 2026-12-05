@@ -64,7 +64,7 @@ size_t Weights::bytes() const {
 // WeightLoader
 //
 
-WeightLoader::WeightLoader(const ModelFile & file, ggml_backend_dev_t device)
+WeightLoader::WeightLoader(const ModelLoader & file, ggml_backend_dev_t device)
     : file_(file), device_(device), used_(file.tensors().size(), false) {
     if (!device_) {
         throw std::invalid_argument("WeightLoader: no device");

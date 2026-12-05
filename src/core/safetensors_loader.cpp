@@ -1,4 +1,4 @@
-#include "core/safetensors_file.hpp"
+#include "core/safetensors_loader.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -25,7 +25,7 @@ ggml_type to_ggml_type(const std::string & dtype) {
 
 } // namespace
 
-SafetensorsFile::SafetensorsFile(const std::string & path) : path_(path) {
+SafetensorsLoader::SafetensorsLoader(const std::string & path) : path_(path) {
     const fs::path dir = fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
 
     std::ifstream config(dir / "config.json");
@@ -55,7 +55,7 @@ SafetensorsFile::SafetensorsFile(const std::string & path) : path_(path) {
 }
 
 // layout: u64 little-endian header size, JSON header, tensor data
-void SafetensorsFile::read_header(const std::string & file) {
+void SafetensorsLoader::read_header(const std::string & file) {
     std::ifstream in(file, std::ios::binary);
     unsigned char size_bytes[8] = {};
     if (!in.read(reinterpret_cast<char *>(size_bytes), 8)) {
@@ -96,7 +96,7 @@ void SafetensorsFile::read_header(const std::string & file) {
     }
 }
 
-const json * SafetensorsFile::lookup(const std::string & key) const {
+const json * SafetensorsLoader::lookup(const std::string & key) const {
     const json * node = &config_;
     size_t start = 0;
     while (start <= key.size()) {
@@ -123,35 +123,35 @@ namespace {
 
 } // namespace
 
-std::optional<std::string> SafetensorsFile::find_str(const std::string & key) const {
+std::optional<std::string> SafetensorsLoader::find_str(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
     if (!v->is_string()) wrong_type(key, "a string");
     return v->get<std::string>();
 }
 
-std::optional<uint32_t> SafetensorsFile::find_u32(const std::string & key) const {
+std::optional<uint32_t> SafetensorsLoader::find_u32(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
     if (!v->is_number_integer() || v->get<int64_t>() < 0) wrong_type(key, "an unsigned integer");
     return v->get<uint32_t>();
 }
 
-std::optional<float> SafetensorsFile::find_f32(const std::string & key) const {
+std::optional<float> SafetensorsLoader::find_f32(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
     if (!v->is_number()) wrong_type(key, "a number");
     return v->get<float>();
 }
 
-std::optional<bool> SafetensorsFile::find_bool(const std::string & key) const {
+std::optional<bool> SafetensorsLoader::find_bool(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
     if (!v->is_boolean()) wrong_type(key, "a boolean");
     return v->get<bool>();
 }
 
-std::optional<std::vector<std::string>> SafetensorsFile::find_str_array(const std::string & key) const {
+std::optional<std::vector<std::string>> SafetensorsLoader::find_str_array(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;
     if (!v->is_array()) wrong_type(key, "an array of strings");

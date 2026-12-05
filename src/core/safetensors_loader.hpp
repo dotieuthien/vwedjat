@@ -1,22 +1,19 @@
 #pragma once
 
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 
-struct gguf_context;
-struct ggml_context;
+#include <nlohmann/json.hpp>
 
 namespace vwedjat {
 
-// Reads the GGUF header (metadata + tensor descriptors), no weights.
-class GgufFile : public ModelFile {
+// HF-style checkpoint: config.json for hparams, one or more *.safetensors for tensors.
+// Reads headers only, no weights.
+class SafetensorsLoader : public ModelLoader {
 public:
-    explicit GgufFile(const std::string & path);
-    ~GgufFile() override;
+    // `path` is the model folder or one .safetensors file inside it
+    explicit SafetensorsLoader(const std::string & path);
 
-    GgufFile(const GgufFile &) = delete; // owns gguf_ / meta_
-    GgufFile & operator=(const GgufFile &) = delete;
-
-    Format                          format()  const override { return Format::GGUF; }
+    Format                          format()  const override { return Format::Safetensors; }
     const std::string &             path()    const override { return path_; }
     const std::vector<TensorInfo> & tensors() const override { return tensors_; }
 
@@ -28,9 +25,13 @@ protected:
     std::optional<std::vector<std::string>> find_str_array(const std::string & key) const override;
 
 private:
+    void read_header(const std::string & file);
+
+    // config.json value at a dotted path, nullptr when missing
+    const nlohmann::json * lookup(const std::string & key) const;
+
     std::string             path_;
-    gguf_context *          gguf_ = nullptr;
-    ggml_context *          meta_ = nullptr; // tensor shapes
+    nlohmann::json          config_;
     std::vector<TensorInfo> tensors_;
 };
 

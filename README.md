@@ -259,7 +259,7 @@ include/vwedjat/            public API
   client.hpp                  Client
   serve.hpp                   ServerArgs, launch_server()
 src/
-  core/                       ModelFile (GGUF / safetensors + config.json), ggml devices
+  core/                       ModelLoader (GGUF / safetensors + config.json), ggml devices
   scheduling/                 one file per scheduler
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV)   (library vwedjat_serve)

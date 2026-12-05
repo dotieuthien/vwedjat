@@ -1,6 +1,6 @@
 #pragma once
 
-// One model on disk, whatever the format:
+// Reads a checkpoint, whatever the format:
 //   - model.gguf                       metadata + tensors in one file
 //   - model_dir/ with config.json      hparams in config.json, tensors in *.safetensors
 //   - model.safetensors                config.json is read from the same folder
@@ -41,9 +41,12 @@ struct TensorInfo {
     uint64_t             size;   // bytes
 };
 
-class ModelFile {
+class ModelLoader {
 public:
-    virtual ~ModelFile() = default;
+    // GgufLoader or SafetensorsLoader, picked from the path; throws std::runtime_error
+    static std::unique_ptr<ModelLoader> open(const std::string & path);
+
+    virtual ~ModelLoader() = default;
 
     virtual Format                          format()  const = 0;
     virtual const std::string &             path()    const = 0;
@@ -78,8 +81,5 @@ protected:
 private:
     const char * name_of(Key key) const { return format() == Format::GGUF ? key.gguf : key.hf; }
 };
-
-// picks the format from the path; throws std::runtime_error
-std::unique_ptr<ModelFile> open_model_file(const std::string & path);
 
 } // namespace vwedjat

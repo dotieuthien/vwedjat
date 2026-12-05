@@ -12,7 +12,7 @@
 
 #include <vwedjat/model.hpp>
 
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 
 #include <ggml-backend.h>
 
@@ -34,11 +34,11 @@ const Key kEmbd        {"cosyvoice3.llm.n_embd",              "llm.n_embd"};
 const Key kSpeechVocab {"cosyvoice3.llm.speech_vocab_size",   "llm.speech_vocab_size"};
 const Key kTokenRate   {"cosyvoice3.token_rate",              "token_rate"};
 
-bool matches(const ModelFile & file) {
+bool matches(const ModelLoader & file) {
     return file.get_str(kArch, "") == "cosyvoice3";
 }
 
-Params load_params(const ModelFile & file) {
+Params load_params(const ModelLoader & file) {
     Params p;
     p.sample_rate       = file.get_u32(kSampleRate);
     p.n_layer           = file.get_u32(kLayers);
@@ -139,7 +139,7 @@ private:
 
 class CosyVoice3 : public Model {
 public:
-    explicit CosyVoice3(const ModelFile & file)
+    explicit CosyVoice3(const ModelLoader & file)
         : p_(load_params(file)), n_tensors_(file.tensors().size()) {}
 
     const char * arch() const override { return "cosyvoice3"; }
@@ -186,7 +186,7 @@ private:
 } // namespace
 } // namespace cosyvoice3
 
-std::unique_ptr<Model> load_cosyvoice3(const ModelFile & file, ggml_backend_dev_t device) {
+std::unique_ptr<Model> load_cosyvoice3(const ModelLoader & file, ggml_backend_dev_t device) {
     if (!cosyvoice3::matches(file)) {
         return nullptr;
     }

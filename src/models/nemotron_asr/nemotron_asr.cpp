@@ -13,7 +13,7 @@
 
 #include <vwedjat/model.hpp>
 
-#include "core/model_file.hpp"
+#include "core/model_loader.hpp"
 #include "core/weights.hpp"
 
 #include <cmath>
@@ -64,7 +64,7 @@ const Key kPrompts     {"asr.rnnt.num_prompts",                     "num_prompts
 const Key kPromptDict  {"asr.rnnt.prompt_dictionary",               nullptr};
 const Key kTokVocab    {"asr.tokenizer.vocab",                      nullptr};
 
-bool matches(const ModelFile & file) {
+bool matches(const ModelLoader & file) {
     if (file.format() == Format::GGUF) {
         return file.get_str(kArch, "") == "asr" && file.get_str(kHead, "") == "rnnt";
     }
@@ -74,7 +74,7 @@ bool matches(const ModelFile & file) {
 
 // What the pipeline needs. The hparams that only shape the weights are optional
 // here (0 when absent) and checked by load_weights().
-Params load_params(const ModelFile & file) {
+Params load_params(const ModelLoader & file) {
     Params p;
     p.sample_rate   = file.get_u32(kSampleRate);
     p.n_mels        = file.get_u32(kMels);
@@ -120,7 +120,7 @@ Params load_params(const ModelFile & file) {
 
 // Variants of the architecture this code does not implement. Each would load
 // without error and compute garbage, so refuse them here.
-void check_supported(const ModelFile & file, const Params & p) {
+void check_supported(const ModelLoader & file, const Params & p) {
     auto refuse = [&](const std::string & why) {
         throw std::runtime_error("nemotron-asr: " + file.path() + ": " + why);
     };
@@ -152,7 +152,7 @@ void check_supported(const ModelFile & file, const Params & p) {
 }
 
 // Everything the runners share: hparams, weights, filterbank, vocab.
-void load_weights(const ModelFile & file, ggml_backend_dev_t device, Shared & s,
+void load_weights(const ModelLoader & file, ggml_backend_dev_t device, Shared & s,
                   std::unique_ptr<Weights> & weights) {
     check_supported(file, s.p);
 
@@ -214,7 +214,7 @@ private:
 
 class NemotronAsr : public Model {
 public:
-    NemotronAsr(const ModelFile & file, ggml_backend_dev_t device) : n_tensors_(file.tensors().size()) {
+    NemotronAsr(const ModelLoader & file, ggml_backend_dev_t device) : n_tensors_(file.tensors().size()) {
         s_.p = load_params(file);
         if (device) {
             load_weights(file, device, s_, weights_);
@@ -265,7 +265,7 @@ private:
 } // namespace
 } // namespace nemotron_asr
 
-std::unique_ptr<Model> load_nemotron_asr(const ModelFile & file, ggml_backend_dev_t device) {
+std::unique_ptr<Model> load_nemotron_asr(const ModelLoader & file, ggml_backend_dev_t device) {
     return nemotron_asr::matches(file) ? std::make_unique<nemotron_asr::NemotronAsr>(file, device) : nullptr;
 }
 
