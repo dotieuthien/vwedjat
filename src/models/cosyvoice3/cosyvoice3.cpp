@@ -14,6 +14,8 @@
 
 #include "core/model_file.hpp"
 
+#include <ggml-backend.h>
+
 #include <stdexcept>
 
 namespace vwedjat {
@@ -184,8 +186,15 @@ private:
 } // namespace
 } // namespace cosyvoice3
 
-std::unique_ptr<Model> load_cosyvoice3(const ModelFile & file) {
-    return cosyvoice3::matches(file) ? std::make_unique<cosyvoice3::CosyVoice3>(file) : nullptr;
+std::unique_ptr<Model> load_cosyvoice3(const ModelFile & file, ggml_backend_dev_t device) {
+    if (!cosyvoice3::matches(file)) {
+        return nullptr;
+    }
+    if (device) {
+        // TODO: tensor names, once the converter and its format are defined
+        throw std::logic_error("cosyvoice3: weight loading is not implemented yet (load with weights = false)");
+    }
+    return std::make_unique<cosyvoice3::CosyVoice3>(file);
 }
 
 } // namespace vwedjat

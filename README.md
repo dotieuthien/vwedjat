@@ -28,7 +28,7 @@ The repo is a skeleton. The infrastructure works; model compute is still TODO.
 | Pipeline runtime: Coordinator, one thread per Stage, payloads, abort, errors | done, tested (also with ThreadSanitizer) |
 | `Client` and OpenAI-compatible server (`vwedjat serve`) | done; model requests return 501 until the models run |
 | Nemotron ASR, CosyVoice3: detection, pipeline config, model runners | done |
-| Weight loading onto a ggml backend | **TODO** |
+| Weight loading onto a ggml backend (name, shape and size checked) | done for Nemotron ASR (GGUF); CosyVoice3 waits for its format |
 | Network compute (every `forward`, tokenizers) | **TODO** |
 
 ## Build
@@ -43,6 +43,14 @@ Requirements:
 cmake --preset cpu-release          # configure; ggml, nlohmann_json and cpp-httplib are fetched on the first run
 cmake --build --preset cpu-release  # build
 ctest --preset cpu-release          # run the tests
+```
+
+To also load every weight of the real Nemotron checkpoint in the tests:
+
+```sh
+curl -L -o models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf \
+  https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/resolve/main/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf
+VWEDJAT_TEST_NEMOTRON=$PWD/models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf ctest --preset cpu-release
 ```
 
 The output goes to `build/<preset>/`. Binaries are in `build/<preset>/bin/`.
@@ -91,6 +99,7 @@ ggml is looked up in this order:
 
 | Option | Default | |
 |---|---|---|
+| `--device NAME` | first GPU, else CPU | Where the weights go; names from `vwedjat devices`. |
 | `-m, --model PATH` | (required) | `.gguf`, `.safetensors` or a model folder. Repeat it to serve several models; each gets its own pipeline. |
 | `--host` | `127.0.0.1` | Use `0.0.0.0` to accept other machines. |
 | `--port` | `8080` | |
@@ -230,8 +239,11 @@ Terms:
 The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
 
 Checkpoints:
-- **Nemotron, GGUF:** produced by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) `convert_model.py`.
-- **Nemotron, safetensors:** needs an export script (TODO). NVIDIA ships `.nemo` files.
+- **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
+  [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b),
+  written by [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) `conversion/asr.py`.
+  Other GGUFs of this model on Hugging Face use other schemas and do not load.
+- **Nemotron, safetensors:** hparams only. The official `model.safetensors` uses transformers names and config (TODO).
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice3.cpp` define what our converter must write.
 
 ## Layout
@@ -326,8 +338,8 @@ To check correctness, compare the tokens from our build with theirs on the same 
 
 In dependency order:
 
-1. **Weight loading.** Load `ModelFile` tensors into a ggml backend buffer (`ModelFile` TODO)
-   and add `Model::load_weights(device)`. Add a per-slot state pool in each network.
+1. **Weight loading.** Done: `WeightLoader` (`src/core/weights.hpp`) puts the tensors a model
+   declares on one device and checks names, shapes and sizes. Next: a per-slot state pool in each network.
 2. **Nemotron ASR.**
    - Add `first_chunk` support to `SessionScheduler`.
    - Port the log-mel features, encoder and RNNT decoder (see the table above).

@@ -3,6 +3,7 @@ add_library(vwedjat STATIC
     core/model_file.cpp
     core/gguf_file.cpp
     core/safetensors_file.cpp
+    core/weights.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp

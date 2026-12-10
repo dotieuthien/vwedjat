@@ -10,6 +10,21 @@ namespace vwedjat {
 namespace fs = std::filesystem;
 using nlohmann::json;
 
+namespace {
+
+// safetensors dtype -> ggml type; GGML_TYPE_COUNT when ggml has none
+ggml_type to_ggml_type(const std::string & dtype) {
+    if (dtype == "F32")  return GGML_TYPE_F32;
+    if (dtype == "F16")  return GGML_TYPE_F16;
+    if (dtype == "BF16") return GGML_TYPE_BF16;
+    if (dtype == "I32")  return GGML_TYPE_I32;
+    if (dtype == "I16")  return GGML_TYPE_I16;
+    if (dtype == "I8")   return GGML_TYPE_I8;
+    return GGML_TYPE_COUNT;
+}
+
+} // namespace
+
 SafetensorsFile::SafetensorsFile(const std::string & path) : path_(path) {
     const fs::path dir = fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
 
@@ -68,7 +83,12 @@ void SafetensorsFile::read_header(const std::string & file) {
         TensorInfo info;
         info.name   = name;
         info.dtype  = desc.at("dtype").get<std::string>();
+        info.type   = to_ggml_type(info.dtype);
+        // safetensors lists the outermost dimension first; ggml the innermost.
+        // Reversing the shape is all it takes: the row-major bytes are already
+        // laid out the way ggml expects.
         info.shape  = desc.at("shape").get<std::vector<int64_t>>();
+        std::reverse(info.shape.begin(), info.shape.end());
         info.file   = file;
         info.offset = 8 + header_size + begin;
         info.size   = end - begin;
@@ -129,6 +149,18 @@ std::optional<bool> SafetensorsFile::find_bool(const std::string & key) const {
     if (!v) return std::nullopt;
     if (!v->is_boolean()) wrong_type(key, "a boolean");
     return v->get<bool>();
+}
+
+std::optional<std::vector<std::string>> SafetensorsFile::find_str_array(const std::string & key) const {
+    const json * v = lookup(key);
+    if (!v) return std::nullopt;
+    if (!v->is_array()) wrong_type(key, "an array of strings");
+    std::vector<std::string> out;
+    for (const json & item : *v) {
+        if (!item.is_string()) wrong_type(key, "an array of strings");
+        out.push_back(item.get<std::string>());
+    }
+    return out;
 }
 
 } // namespace vwedjat

@@ -49,11 +49,17 @@ public:
 
     // model code for one stage of pipeline_config()
     virtual std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const = 0;
-
-    // TODO: load_weights(device)
 };
 
-// .gguf file, .safetensors file or HF folder; throws std::runtime_error
-std::unique_ptr<Model> load_model(const std::string & path);
+struct LoadOptions {
+    std::string device;          // a name from list_devices() ("CPU", "Metal", "CUDA0"), case ignored;
+                                 // empty = the first GPU, else the CPU
+    bool        weights = true;  // false: hparams and pipeline only, no tensor data (`vwedjat inspect`).
+                                 // The model's runners then fail every batch.
+};
+
+// .gguf file, .safetensors file or HF folder. With opts.weights the model's weights
+// are on the device when this returns. Throws std::runtime_error.
+std::unique_ptr<Model> load_model(const std::string & path, const LoadOptions & opts = {});
 
 } // namespace vwedjat
