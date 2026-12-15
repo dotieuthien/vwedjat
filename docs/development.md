@@ -89,6 +89,7 @@ None of the defaults waits: a batch runs as soon as something is ready.
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| VieNeu-TTS v3 Turbo (`vieneu-3-turbo-tts-streaming`), work in progress | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `g2p.cpp`, `frontend.cpp`, `engine.cpp`, `codec.cpp` |
 
 The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
 

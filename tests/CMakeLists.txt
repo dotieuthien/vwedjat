@@ -24,6 +24,11 @@ endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_vieneu "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_vieneu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/vieneu_3_turbo_tts_streaming
+if (VWEDJAT_HAS_SEA_G2P)
+    target_compile_definitions(test_vieneu PRIVATE VWEDJAT_HAS_SEA_G2P)
+endif()
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)

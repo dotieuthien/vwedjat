@@ -41,6 +41,12 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/llm.cpp
     models/cosyvoice_3_tts_streaming/flow.cpp
     models/cosyvoice_3_tts_streaming/hift.cpp
+
+    models/vieneu_3_turbo_tts_streaming/vieneu_3_turbo_tts_streaming.cpp
+    models/vieneu_3_turbo_tts_streaming/g2p.cpp
+    models/vieneu_3_turbo_tts_streaming/frontend.cpp
+    models/vieneu_3_turbo_tts_streaming/engine.cpp
+    models/vieneu_3_turbo_tts_streaming/codec.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 
@@ -49,7 +55,7 @@ target_include_directories(vwedjat
     PUBLIC  ${PROJECT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(vwedjat
-    PUBLIC  ggml Threads::Threads
+    PUBLIC  ggml Threads::Threads ${CMAKE_DL_LIBS}
     PRIVATE nlohmann_json::nlohmann_json)
 
 if (NOT MSVC)
