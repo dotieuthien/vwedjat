@@ -51,6 +51,7 @@ include(json)
 if (VWEDJAT_BUILD_SERVER)
     include(httplib)
 endif()
+include(sea_g2p)
 
 add_subdirectory(src)
 

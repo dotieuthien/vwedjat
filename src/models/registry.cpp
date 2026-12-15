@@ -23,6 +23,7 @@ std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_ba
 std::unique_ptr<Model> load_zipformer_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_vieneu_3_turbo_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
 
@@ -33,6 +34,7 @@ const Loader kModels[] = {
     load_zipformer_asr_streaming,
     load_zipformer_asr_offline,
     load_cosyvoice_3_tts_streaming,
+    load_vieneu_3_turbo_tts_streaming,
 };
 
 } // namespace
