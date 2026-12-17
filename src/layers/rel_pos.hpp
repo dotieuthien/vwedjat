@@ -34,6 +34,9 @@ ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1
 // Whole utterances (n frames that attend to each other, positions n - 1 .. -(n - 1) in the
 // rows of scores): n_keys = 2 n and first_key = n give [n, n, r], key j of frame i with
 // the score of position i - j.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key = 0);
+//
+// copy = false returns the shifted scores as a view, whose columns do not follow each other
+// in memory: for an op that reads strides (an addition), which then saves the copy.
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key = 0, bool copy = true);
 
 } // namespace vwedjat::layers
