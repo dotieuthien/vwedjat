@@ -79,8 +79,18 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
         L.conv_norm_w = req("norm_conv.weight", {d});
         L.conv_norm_b = req("norm_conv.bias", {d});
         L.pw1         = req("conv.pointwise_conv1.weight", {d, 2 * d});
-        L.dw          = req("conv.depthwise_conv.weight", {p.conv_kernel, 1, d});
-        L.pw2         = req("conv.pointwise_conv2.weight", {d, d});
+        // The depthwise conv reads frames of n_embd channels as they lie in the activations
+        // (channels innermost), which takes a kernel laid out the same way: tap k of channel
+        // c at k * n_embd + c.
+        {
+            const int64_t K = p.conv_kernel;
+            const std::vector<float> taps = ml.read_host(pre + "conv.depthwise_conv.weight", {K, 1, d});
+            std::vector<float> by_channel(taps.size());
+            for (int64_t c = 0; c < d; ++c) {
+                for (int64_t k = 0; k < K; ++k) by_channel[size_t(k * d + c)] = taps[size_t(c * K + k)];
+            }
+            L.dw = ml.computed(pre + "conv.depthwise_conv.weight_by_channel", {d, 1, K, 1}, std::move(by_channel));
+        }
         // The BatchNorm of inference is a scale and a shift per channel:
         // (x - mean) / sqrt(var + eps) * weight + bias, eps as torch.nn.BatchNorm1d's default
         {
@@ -96,6 +106,7 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
             L.bn_shift = ml.computed(bn + "shift", {d}, std::move(shift));
             ml.ignore_prefix(bn + "num_batches_tracked"); // a training counter, in PyTorch checkpoints
         }
+        L.pw2         = req("conv.pointwise_conv2.weight", {d, d});
         L.ff2_norm_w  = req("norm_feed_forward2.weight", {d});
         L.ff2_norm_b  = req("norm_feed_forward2.bias", {d});
         L.ff2_up      = req("feed_forward2.linear1.weight", {d, ff});
@@ -220,13 +231,14 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
         {
             ggml_tensor * xn = layer_norm(ctx, res, Lw.att_norm_w, Lw.att_norm_b);
             ggml_tensor * q  = ggml_mul_mat(ctx, Lw.q, xn);
-            // per head, the way the products below read them: K as [dk, frames], V as [frames, dk]
+            // per head, the way the products below read them: K as [dk, frames], V as [frames, dk].
+            // K and Q stay views: the product and the additions read them through their strides.
             ggml_tensor * k = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, Lw.k, xn), dk, H, T, B);
             ggml_tensor * v = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, Lw.v, xn), dk, H, T, B);
-            k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3)); // [dk, T, H, B]
+            k = ggml_permute(ctx, k, 0, 2, 1, 3);                 // [dk, T, H, B]
             v = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3)); // [T, dk, H, B]
 
-            ggml_tensor * q_p = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, q, dk, H, T, B), 0, 2, 1, 3)); // [dk, T, H, B]
+            ggml_tensor * q_p = ggml_permute(ctx, ggml_reshape_4d(ctx, q, dk, H, T, B), 0, 2, 1, 3); // [dk, T, H, B]
             ggml_tensor * qu  = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_u, dk, 1, H));
             ggml_tensor * qv  = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_v, dk, 1, H));
 
@@ -235,11 +247,12 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
 
             ggml_tensor * ac = ggml_mul_mat(ctx, k, qu);   // [T keys, T frames, H, B] content
             ggml_tensor * bd = ggml_mul_mat(ctx, pos, qv); // [P, T, H, B] position: row r is T - 1 - r frames back
-            // heads and utterances shift alike: key j of frame i gets the score of position i - j
-            bd = layers::rel_shift(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B), 2 * T, T);
-            bd = ggml_reshape_4d(ctx, bd, T, T, H, B);
+            // heads and utterances shift alike: key j of frame i gets the score of position i - j.
+            // The shifted scores stay a view, which the addition reads.
+            bd = layers::rel_shift(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B), 2 * T, T, /*copy =*/ false);
 
-            ggml_tensor * scores = ggml_scale(ctx, ggml_add(ctx, ac, bd), scale);
+            ggml_tensor * scores = ggml_add(ctx, ggml_reshape_3d(ctx, ac, T, T, H * B), bd);
+            scores = ggml_scale(ctx, ggml_reshape_4d(ctx, scores, T, T, H, B), scale);
             if (key_mask) scores = ggml_add(ctx, scores, key_mask);
             ggml_tensor * attn = ggml_soft_max(ctx, scores);
 
@@ -251,18 +264,19 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
         // conv module: pointwise + GLU, depthwise over the utterance (zeros around it), BatchNorm, SiLU, pointwise
         {
             ggml_tensor * xn = layer_norm(ctx, res, Lw.conv_norm_w, Lw.conv_norm_b);
-            ggml_tensor * y  = ggml_mul_mat(ctx, Lw.pw1, xn);                                         // [2d, T * B]
-            ggml_tensor * a  = ggml_cont(ctx, ggml_view_2d(ctx, y, d, T * B, y->nb[1], 0));
-            ggml_tensor * g  = ggml_cont(ctx, ggml_view_2d(ctx, y, d, T * B, y->nb[1], size_t(d) * ggml_element_size(y)));
+            // The two halves of the pointwise conv as a product each, with the rows of the
+            // weight they take: the same work as one product, and no half is cut out of a result.
+            ggml_tensor * a  = ggml_mul_mat(ctx, ggml_view_2d(ctx, Lw.pw1, d, d, Lw.pw1->nb[1], 0), xn);
+            ggml_tensor * g  = ggml_mul_mat(ctx, ggml_view_2d(ctx, Lw.pw1, d, d, Lw.pw1->nb[1], size_t(d) * Lw.pw1->nb[1]), xn);
             ggml_tensor * glu = masked(ggml_mul(ctx, a, ggml_sigmoid(ctx, g)), frame_mask);           // [d, T * B]
-            glu = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, glu, d, T, B), 1, 0, 2, 3));  // [T, d, B]
 
             // As a 2-D depthwise conv of height 1: that op is one node with a batch axis, where
             // ggml_conv_1d_dw() expands the input into columns and multiplies them with the kernel.
-            ggml_tensor * dw = ggml_conv_2d_dw_direct(ctx, ggml_reshape_4d(ctx, Lw.dw, K, 1, 1, d),
-                                                      ggml_reshape_4d(ctx, glu, T, 1, d, B), 1, 1, int((K - 1) / 2), 0, 1, 1); // [T, 1, d, B]
-            dw = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, dw, T, d, B), 1, 0, 2, 3));    // [d, T, B]
-            dw = ggml_reshape_2d(ctx, dw, d, T * B);
+            // It takes the frames as they lie, channels innermost, when it is handed that layout as
+            // a permuted view (and the kernel likewise), and returns its result the same way.
+            ggml_tensor * frames = ggml_permute(ctx, ggml_reshape_4d(ctx, glu, d, T, 1, B), 2, 0, 1, 3); // [T, 1, d, B]
+            ggml_tensor * dw = ggml_conv_2d_dw_direct(ctx, ggml_permute(ctx, Lw.dw, 3, 2, 0, 1), frames, 1, 1, int((K - 1) / 2), 0, 1, 1);
+            dw = ggml_reshape_2d(ctx, ggml_permute(ctx, dw, 1, 2, 0, 3), d, T * B);                   // [d, T * B]
             dw = ggml_silu(ctx, ggml_add(ctx, ggml_mul(ctx, dw, Lw.bn_scale), Lw.bn_shift));
             res = ggml_add(ctx, res, ggml_mul_mat(ctx, Lw.pw2, dw));
         }

@@ -86,7 +86,8 @@ struct ConformerLayer {
     ggml_tensor * q, * k, * v, * out, * pos;                          // rel-pos MHSA, no biases
     ggml_tensor * pos_bias_u, * pos_bias_v;                           // [head_dim, n_head]
     ggml_tensor * conv_norm_w, * conv_norm_b;
-    ggml_tensor * pw1, * dw, * pw2;                                   // pointwise (GLU), depthwise, pointwise
+    ggml_tensor * pw1, * dw, * pw2;                                   // pointwise (GLU), depthwise, pointwise. dw is
+                                                                      // [n_embd, 1, kernel, 1]: channels innermost
     ggml_tensor * bn_scale, * bn_shift;                               // the BatchNorm after the depthwise conv, folded
     ggml_tensor * ff2_norm_w, * ff2_norm_b, * ff2_up, * ff2_down;     // feed-forward 2
     ggml_tensor * out_norm_w, * out_norm_b;
