@@ -110,6 +110,7 @@ public:
     float       get_f32 (Key key) const;
     bool        get_bool(Key key) const;
     std::vector<std::string> get_str_array(Key key) const;
+    std::vector<int64_t>     get_int_array(Key key) const;
     // A string -> integer map: a JSON object of integers; in GGUF, which has no map
     // type, an array of "key:value" strings. GGUF keeps the file order, JSON sorts by key.
     std::vector<std::pair<std::string, int64_t>> get_str_int_map(Key key) const;
@@ -160,6 +161,7 @@ protected:
     virtual std::optional<float>       find_f32 (const std::string & key) const = 0;
     virtual std::optional<bool>        find_bool(const std::string & key) const = 0;
     virtual std::optional<std::vector<std::string>> find_str_array(const std::string & key) const = 0;
+    virtual std::optional<std::vector<int64_t>>     find_int_array(const std::string & key) const = 0;
     virtual std::optional<std::vector<std::pair<std::string, int64_t>>> find_str_int_map(const std::string & key) const = 0;
 
 private:
