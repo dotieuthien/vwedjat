@@ -11,6 +11,8 @@
 // logits and duration logits. Greedy: at a frame, the best token and the best duration;
 // the search moves on by that many frames, so it reads a fraction of them. The encoder
 // already applied joint.enc. The predictor state only advances on a non-blank token.
+// Predictor and joint network run as one graph a round: a round trip to the device per
+// round, not two.
 
 #include "models/parakeet_tdt_asr_offline/parakeet_tdt_asr_offline.hpp"
 
@@ -70,36 +72,38 @@ bool tdt_step(TdtCursor & c, int32_t token, int32_t duration, int32_t blank, int
 
 namespace {
 
-// GraphRunner keys: the predictor by its batch, the joint network by its frames
-constexpr uint64_t kPredictorKey = 0, kJointKey = uint64_t(1) << 32;
-
 // Frames of an utterance the joint network scores per round, from the one the search is
-// at. A token spans a few frames and changes the predictor, so the scores of the frames
-// far ahead are rarely read: a round stops at the first token.
-constexpr int kWindow = 8;
+// at. A token spans a few frames and changes the predictor, so a round ends at the first
+// token: the frames far ahead are rarely read.
+constexpr int kWindow = 4;
 
 } // namespace
 
 Decoder::Decoder(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
 
-// One LSTM step for each item, on its prev from its state; the results go to its
-// next / pred. B is the batch: one column per item.
-void Decoder::predict(const std::vector<Item *> & items) {
-    metrics::Span span("predictor");
+// One round for each item, in one graph: the LSTM step on its prev from its state (the
+// result goes to its next), then the best token and the best duration (its index in
+// Params::durations) of its kWindow frames against that prediction. frames: kWindow
+// frames of joint_dim floats per item. B is the batch: one column per item in the
+// predictor, kWindow columns in the joint network.
+void Decoder::step(const std::vector<Item *> & items, const std::vector<float> & frames, std::vector<int32_t> & tokens,
+                   std::vector<int32_t> & durations) {
+    metrics::Span span("step");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
-    const int64_t H = p.pred_hidden, B = int64_t(items.size()), n_state = 2 * H * p.pred_layers;
+    const int64_t H = p.pred_hidden, B = int64_t(items.size()), n_state = 2 * H * p.pred_layers, J = p.joint_dim;
+    const int64_t V = p.vocab_size, D = int64_t(p.durations.size()), W = kWindow;
 
-    // The batch changes from step to step: a graph per size, built and allocated once
-    const uint64_t key = kPredictorKey + uint64_t(B);
+    // The batch shrinks as utterances end: a graph per size, built and allocated once
+    const uint64_t key = uint64_t(B);
     const size_t es = sizeof(float);
-    PredictorGraph & graph = predictor_graphs_[B];
+    StepGraph & graph = graphs_[B];
     if (!graph.gf || graph.generation != gr_.generation(key)) {
-        ggml_context * ctx = gr_.begin(key, 64 + 32 * size_t(p.pred_layers));
+        ggml_context * ctx = gr_.begin(key, 96 + 32 * size_t(p.pred_layers));
         ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
         ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, B);
-        ggml_set_input(tok);
-        ggml_set_input(state);
+        ggml_tensor * enc   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, J, W, B);
+        for (ggml_tensor * t : {tok, state, enc}) ggml_set_input(t);
 
         // H rows of each column, from row `first`
         auto rows = [&](int64_t first) {
@@ -117,24 +121,39 @@ void Decoder::predict(const std::vector<Item *> & items) {
             x = h;
         }
         ggml_tensor * pred = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_pred_w, x), w.joint_pred_b); // [joint_dim, B]
-        ggml_set_output(pred);
+        // an item's prediction against each of its frames
+        ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, enc, ggml_reshape_3d(ctx, pred, J, 1, B)));
+        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, ggml_reshape_2d(ctx, act, J, W * B)), w.joint_out_b); // [V + D, W * B]
+        ggml_tensor * token    = ggml_argmax(ctx, ggml_cont(ctx, ggml_view_2d(ctx, logits, V, W * B, logits->nb[1], 0)));
+        ggml_tensor * duration = ggml_argmax(ctx, ggml_cont(ctx, ggml_view_2d(ctx, logits, D, W * B, logits->nb[1],
+                                                                              size_t(V) * ggml_element_size(logits))));
+        ggml_set_output(token);
+        ggml_set_output(duration);
 
-        ggml_cgraph * gf = gr_.graph(pred);
+        ggml_cgraph * gf = gr_.graph(token);
+        ggml_build_forward_expand(gf, duration);
         for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
         gr_.alloc(gf);
-        graph = {gr_.generation(key), gf, tok, state, pred, outs};
+        graph = {gr_.generation(key), gf, tok, state, enc, token, duration, outs};
     }
 
     std::vector<int32_t> toks(static_cast<size_t>(B));
+    std::vector<float>   states(size_t(n_state * B));
     for (int64_t b = 0; b < B; ++b) {
         const Item & it = *items[size_t(b)];
         toks[size_t(b)] = it.prev;
-        ggml_backend_tensor_set(graph.state, it.state.data(), size_t(b * n_state) * es, size_t(n_state) * es);
+        std::copy(it.state.begin(), it.state.end(), states.begin() + b * n_state);
     }
     ggml_backend_tensor_set(graph.tok, toks.data(), 0, ggml_nbytes(graph.tok));
+    ggml_backend_tensor_set(graph.state, states.data(), 0, ggml_nbytes(graph.state));
+    ggml_backend_tensor_set(graph.enc, frames.data(), 0, ggml_nbytes(graph.enc));
     gr_.compute(graph.gf);
 
-    std::vector<float> buf(size_t(std::max<int64_t>(H, p.joint_dim) * B));
+    tokens.resize(size_t(W * B));
+    durations.resize(size_t(W * B));
+    ggml_backend_tensor_get(graph.token, tokens.data(), 0, ggml_nbytes(graph.token));
+    ggml_backend_tensor_get(graph.duration, durations.data(), 0, ggml_nbytes(graph.duration));
+    std::vector<float> buf(size_t(H * B));
     for (Item * it : items) it->next.resize(size_t(n_state));
     for (size_t i = 0; i < graph.outs.size(); ++i) {
         ggml_backend_tensor_get(graph.outs[i], buf.data(), 0, ggml_nbytes(graph.outs[i]));
@@ -142,65 +161,10 @@ void Decoder::predict(const std::vector<Item *> & items) {
             std::copy_n(buf.begin() + b * H, H, items[size_t(b)]->next.begin() + std::ptrdiff_t(i) * H);
         }
     }
-    ggml_backend_tensor_get(graph.pred, buf.data(), 0, ggml_nbytes(graph.pred));
-    for (int64_t b = 0; b < B; ++b) {
-        items[size_t(b)]->pred.assign(buf.begin() + b * p.joint_dim, buf.begin() + (b + 1) * p.joint_dim);
-    }
-}
-
-// The best token and the best duration (its index in Params::durations) of each of n
-// encoder frames, column i against the predictor output in column i of `pred`.
-void Decoder::joint_argmax(const std::vector<float> & enc, const std::vector<float> & pred, int n, std::vector<int32_t> & tokens,
-                           std::vector<int32_t> & durations) {
-    metrics::Span span("joint");
-    const Params & p = s_.p;
-    const DecoderWeights & w = s_.dec;
-    const int64_t V = p.vocab_size, D = int64_t(p.durations.size());
-    const size_t  J = p.joint_dim;
-
-    // a graph per power of two of frames, the columns past n unused: the rounds of a
-    // search have many sizes, and the shapes in use stay few
-    int cols = 1;
-    while (cols < n) cols *= 2;
-    const uint64_t key = kJointKey + uint64_t(cols);
-    JointGraph & graph = joint_graphs_[cols];
-    if (!graph.gf || graph.generation != gr_.generation(key)) {
-        ggml_context * ctx = gr_.begin(key, 64);
-        ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, cols);
-        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, cols);
-        ggml_set_input(e);
-        ggml_set_input(g);
-        ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
-        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [V + D, cols]
-        ggml_tensor * token    = ggml_argmax(ctx, ggml_cont(ctx, ggml_view_2d(ctx, logits, V, cols, logits->nb[1], 0)));
-        ggml_tensor * duration = ggml_argmax(ctx, ggml_cont(ctx, ggml_view_2d(ctx, logits, D, cols, logits->nb[1],
-                                                                              size_t(V) * ggml_element_size(logits))));
-        ggml_set_output(token);
-        ggml_set_output(duration);
-        ggml_cgraph * gf = gr_.graph(token);
-        ggml_build_forward_expand(gf, duration);
-        gr_.alloc(gf);
-        graph = {gr_.generation(key), gf, e, g, token, duration};
-    }
-    std::vector<float> zeros;
-    auto set = [&](ggml_tensor * t, const std::vector<float> & data) {
-        ggml_backend_tensor_set(t, data.data(), 0, size_t(n) * J * sizeof(float));
-        if (cols > n) {
-            zeros.assign(size_t(cols - n) * J, 0.0f);
-            ggml_backend_tensor_set(t, zeros.data(), size_t(n) * J * sizeof(float), zeros.size() * sizeof(float));
-        }
-    };
-    set(graph.e, enc);
-    set(graph.g, pred);
-    gr_.compute(graph.gf);
-    tokens.resize(size_t(cols));
-    durations.resize(size_t(cols));
-    ggml_backend_tensor_get(graph.token, tokens.data(), 0, ggml_nbytes(graph.token));
-    ggml_backend_tensor_get(graph.duration, durations.data(), 0, ggml_nbytes(graph.duration));
 }
 
 std::vector<std::vector<int32_t>> Decoder::greedy(const std::vector<const float *> & enc, const std::vector<int> & n_frames) {
-    metrics::Span span("decoder"); // the predictor and joint calls of a batch
+    metrics::Span span("decoder"); // the rounds of a batch
     const Params & p = s_.p;
     const int32_t blank = int32_t(p.blank_id);
     const size_t  J = p.joint_dim;
@@ -216,57 +180,46 @@ std::vector<std::vector<int32_t>> Decoder::greedy(const std::vector<const float 
     }
     std::vector<std::vector<int32_t>> found(enc.size());
 
-    // Each round: one predictor graph for the utterances whose last token was not blank,
-    // then one joint graph for the next frames of every unfinished utterance. With an
-    // utterance's predictor output fixed, the joint of its frames is independent: the
-    // search walks them, blank by blank, until a token. A token changes the predictor, so
-    // the utterance's next round starts where the token left it.
-    std::vector<Item *>  stale;
+    // Each round, for every unfinished utterance: the predictor from its last token, and
+    // the joint network on its next frames. With the prediction fixed, the joint of those
+    // frames is independent: the search walks them, blank by blank, until a token. A token
+    // changes the predictor, so the utterance's next round starts where the token left it.
+    // After a round of blanks the predictor gives the same again.
+    std::vector<Item *>  items;
     std::vector<size_t>  active;
     std::vector<int>     counts;
-    std::vector<float>   frames, pred;
+    std::vector<float>   frames;
     std::vector<int32_t> tokens, durations;
     for (;;) {
-        stale.clear();
+        items.clear();
         active.clear();
-        for (size_t i = 0; i < work.size(); ++i) {
-            if (work[i].at.t >= n_frames[i]) continue;
-            active.push_back(i);
-            if (!work[i].pred_valid) stale.push_back(&work[i]);
-        }
-        if (active.empty()) break;
-        if (!stale.empty()) {
-            predict(stale);
-            for (Item * it : stale) it->pred_valid = true;
-        }
-
-        frames.clear();
-        pred.clear();
         counts.clear();
-        for (const size_t i : active) {
-            const Item & it = work[i];
+        frames.clear();
+        for (size_t i = 0; i < work.size(); ++i) {
+            Item & it = work[i];
+            if (it.at.t >= n_frames[i]) continue;
             const int count = std::min(kWindow, n_frames[i] - it.at.t);
             frames.insert(frames.end(), enc[i] + size_t(it.at.t) * J, enc[i] + size_t(it.at.t + count) * J);
-            for (int k = 0; k < count; ++k) pred.insert(pred.end(), it.pred.begin(), it.pred.end());
+            frames.resize(frames.size() + size_t(kWindow - count) * J, 0.0f); // past the end: not read
+            items.push_back(&it);
+            active.push_back(i);
             counts.push_back(count);
         }
-        joint_argmax(frames, pred, int(frames.size() / J), tokens, durations);
+        if (active.empty()) break;
+        step(items, frames, tokens, durations);
 
-        size_t col = 0; // the utterance's first column
         for (size_t a = 0; a < active.size(); ++a) {
             Item &    it    = work[active[a]];
             const int first = it.at.t;
             while (it.at.t - first < counts[a]) {
-                const size_t  k     = col + size_t(it.at.t - first);
+                const size_t  k     = a * size_t(kWindow) + size_t(it.at.t - first);
                 const int32_t token = tokens[k];
                 if (!tdt_step(it.at, token, p.durations[size_t(durations[k])], blank, int(p.max_symbols))) continue;
                 found[active[a]].push_back(token);
                 it.prev = token;
                 it.state.swap(it.next); // commit the state the prediction from `prev` produced
-                it.pred_valid = false;
                 break;
             }
-            col += size_t(counts[a]);
         }
     }
     return found;
