@@ -7,7 +7,10 @@ add_library(vwedjat STATIC
     core/gguf_loader.cpp
     core/safetensors_loader.cpp
 
+    layers/log_mel.cpp
+    layers/lstm.cpp
     layers/mel.cpp
+    layers/rel_pos.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_policy.cpp
@@ -23,7 +26,6 @@ add_library(vwedjat STATIC
 
     models/registry.cpp
     models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.cpp
-    models/nemotron_3_5_asr_streaming/features.cpp
     models/nemotron_3_5_asr_streaming/encoder.cpp
     models/nemotron_3_5_asr_streaming/decoder.cpp
 

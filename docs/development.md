@@ -87,7 +87,7 @@ None of the defaults waits: a batch runs as soon as something is ready.
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [nemotron_frames] → `encoder` [nemotron_chunks] → `decoder` [nemotron_chunks] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [nemotron_frames] → `encoder` [nemotron_chunks] → `decoder` [nemotron_chunks] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -126,7 +126,8 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
-  layers/                     blocks shared by models: mel filterbank
+  layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
+                              positions of a conformer's attention, LSTM cell
   scheduling/                 the Scheduler (request lifecycle), one file per default batch policy
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
