@@ -138,6 +138,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 | Model | Pipeline | Network files |
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `encoder.cpp`, `decoder.cpp` |
+| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -146,6 +147,13 @@ the CPU work of the first and the last does not hold back the encoder's thread. 
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
 file and a live stream take the same path: a stream that has several chunks waiting gives up to
 32 of them to one encoder call, and the caches carry it into the next.
+
+Parakeet TDT takes whole utterances: its encoder attends over all the frames of one, so a
+request runs once its audio is complete, and the server splits long uploads into chunks
+(`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
+the padding out of the convolutions and the attention, so that an utterance gives what it gives
+alone. The TDT head predicts with each token how many frames it spans, and the greedy search
+moves on by that many.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -157,6 +165,12 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
+- **Parakeet TDT, GGUF:** NVIDIA's `parakeet-tdt-0.6b-v3.q8_0.gguf` in
+  [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), the same
+  schema as Nemotron's with `asr.head_type = tdt`.
+- **Parakeet TDT, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
+  configs (`ParakeetForTDT`). Every weight matches the GGUF's within Q8_0 rounding
+  (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout

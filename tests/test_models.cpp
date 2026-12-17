@@ -244,6 +244,73 @@ int main(int argc, char ** argv) {
     })";
     check_nemotron(*load_model(nemotron_st, header_only));
 
+    // Parakeet TDT: the head type tells it from Nemotron in a GGUF, model_type in transformers' config.json
+    auto check_parakeet = [](const Model & m) {
+        CHECK(std::string(m.arch()) == "parakeet-tdt-asr-offline");
+        CHECK(m.task() == Task::ASR);
+        CHECK(m.sample_rate() == 16000);
+        const PipelineConfig config = m.pipeline_config();
+        CHECK(config.stages.size() == 3);
+        CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
+        CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
+        CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
+        for (const StageConfig & stage : config.stages) CHECK(stage.scheduler == SchedulerKind::Simple);
+        CHECK(scheduler_names(m) == (std::vector<std::string>{"parakeet_tdt_features_simple_scheduler",
+                                                              "parakeet_tdt_encoder_simple_scheduler",
+                                                              "parakeet_tdt_decoder_simple_scheduler"}));
+        CHECK(m.capabilities().transcription && !m.capabilities().realtime && !m.capabilities().speech); // waits for whole utterances
+        CHECK(config.audio_chunking.enabled); // the server splits long uploads into utterances
+        // the front end and the search take a full batch of 30 s requests
+        CHECK(config.stages[0].params.max_batch_units == 16 * 30 * 16000);
+        CHECK(config.stages[2].params.max_batch_size == 64);
+        CHECK(config.stages[2].params.max_batch_units == int64_t(64) * 30 * 100 * 640 / 8);
+        // the encoder batches whole requests while the batch padded to its longest fits:
+        // 240 s of mel frames, 100 a second, 128 bins
+        const int64_t s = 100 * 128;
+        CHECK(config.stages[1].params.max_batch_units == 240 * s);
+        const int64_t secs[5] = {40, 80, 40, 100, 4};
+        const auto sched = stage_scheduler(m, config.stages[1]);
+        for (int i = 0; i < 5; ++i) {
+            const RequestId id = sched->submit();
+            CHECK(id == i);
+            sched->push_input(id, secs[i] * s, /*close =*/ i != 0); // the first is still receiving: not ready
+        }
+        // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
+        // ends there, the 4 s request after it waits rather than pass the 100 s one
+        ScheduleBatch batch;
+        CHECK(sched->next_batch(batch));
+        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
+        CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
+        PipelineRunner runner(m);       // every stage gets a model runner
+    };
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str (g, "general.architecture", "asr");
+        gguf_set_val_str (g, "asr.head_type", "tdt");
+        gguf_set_val_u32 (g, "asr.preprocessor.sample_rate", 16000);
+        gguf_set_val_u32 (g, "asr.preprocessor.features", 128);
+        gguf_set_val_u32 (g, "asr.encoder.n_layers", 24);
+        gguf_set_val_u32 (g, "asr.encoder.d_model", 1024);
+        gguf_set_val_u32 (g, "asr.encoder.subsampling_factor", 8);
+        gguf_set_val_u32 (g, "asr.rnnt.vocab_size", 8193);
+        gguf_set_val_u32 (g, "asr.rnnt.joint_dim", 640);
+        const int32_t durations[] = {0, 1, 2, 3, 4};
+        gguf_set_arr_data(g, "asr.tdt.durations", GGUF_TYPE_INT32, durations, 5);
+        const std::string path = (dir / "parakeet.gguf").string();
+        CHECK(gguf_write_to_file(g, path.c_str(), true));
+        gguf_free(g);
+        check_parakeet(*load_model(path, header_only));
+    }
+    const std::string parakeet_st = write_safetensors_dir(dir / "parakeet_st", R"({
+        "model_type": "parakeet_tdt", "vocab_size": 8193, "decoder_hidden_size": 640, "durations": [0, 1, 2, 3, 4],
+        "encoder_config": {"model_type": "parakeet_encoder", "num_hidden_layers": 24, "hidden_size": 1024,
+                           "subsampling_factor": 8}
+    })");
+    std::ofstream(fs::path(parakeet_st) / "processor_config.json") << R"({
+        "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
+    })";
+    check_parakeet(*load_model(parakeet_st, header_only));
+
     // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
     // encoder.causal picks the streaming or the offline model
     auto zipformer_config = [](bool causal) {
