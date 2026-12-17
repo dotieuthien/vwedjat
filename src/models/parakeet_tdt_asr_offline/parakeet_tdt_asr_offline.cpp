@@ -9,8 +9,8 @@
 // Parakeet TDT 0.6B: offline FastConformer encoder + TDT (token-and-duration transducer) head.
 //
 // Pipeline:  features [simple] -> encoder [parakeet_padded] -> decoder [simple]
-//            PCM -> normalized mel frames -> Encoder (whole utterances, a batch padded to
-//            its longest) -> Decoder (TDT greedy) -> text
+//            PCM -> normalized mel frames -> Encoder (whole utterances of similar length,
+//            a batch padded to its longest) -> Decoder (TDT greedy) -> text
 //            The three stages run on their own threads: the mel front end and the token
 //            search run on a CPU while the encoder's next batch is on the device.
 //
@@ -389,33 +389,60 @@ private:
     std::unique_ptr<Decoder>     decoder_;
 };
 
-// Whole requests in arrival order while the batch padded to its longest request stays
-// within max_batch_units: the encoder's memory and work follow the padded size, and a
-// short request would wait for a long one. The first request that does not fit ends the
-// batch, so a long one is not passed over.
-// TODO: the same policy as zipformer_asr_offline's: make it a default (a SchedulerKind and
-// a class in src/scheduling/).
+// Before its first frame an encoder call takes about as long as this many more encoder
+// frames (7 ms, and 0.11 ms a frame in a batch: Q8 weights on an RTX 3060).
+constexpr int64_t kCallFrames = 60;
+
+// Whole requests of similar length. A call computes the batch padded to its longest
+// request, so a short request next to a long one is mostly padding (56% of the frames of
+// 200 LibriSpeech files batched as they came). The batch is the oldest waiting request,
+// which is never passed over, with the requests next to it in length that give the most
+// real units for the time the call takes: its cost before the first frame (`call_units`)
+// plus the padded units. The padded size stays within max_batch_units; a longer request
+// runs alone.
 class PaddedPolicy : public BatchPolicy {
 public:
-    explicit PaddedPolicy(const SchedulerParams & params) : params_(params) {}
+    PaddedPolicy(const SchedulerParams & params, int64_t call_units) : params_(params), call_units_(call_units) {}
 
     const char * name() const override { return "parakeet_padded"; }
 
     Clock::duration select(const std::vector<const Request *> & ready, Clock::time_point, ScheduleBatch & out) override {
-        int64_t longest = 0;
+        std::vector<const Request *> closed; // in arrival order
         for (const Request * r : ready) {
-            if (int(out.items.size()) >= params_.max_batch_seqs) break;
-            if (!r->input_closed) continue;
-            const int64_t padded = std::max(longest, r->n_pending) * int64_t(out.items.size() + 1);
-            if (padded > params_.max_batch_units && !out.empty()) break;
-            out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, r->n_pending});
-            longest = std::max(longest, r->n_pending);
+            if (r->input_closed) closed.push_back(r);
+        }
+        if (closed.empty()) return {};
+        const Request * oldest = closed.front();
+        std::stable_sort(closed.begin(), closed.end(), [](const Request * a, const Request * b) { return a->n_pending < b->n_pending; });
+        const size_t n = closed.size(), at = size_t(std::find(closed.begin(), closed.end(), oldest) - closed.begin());
+        std::vector<int64_t> sum(n + 1, 0); // units of the first i requests by length
+        for (size_t i = 0; i < n; ++i) sum[i + 1] = sum[i] + closed[i]->n_pending;
+
+        // every run of neighbours in length that holds the oldest request
+        const size_t most = size_t(std::max(1, params_.max_batch_seqs));
+        size_t best_lo = at, best_hi = at;
+        double best    = -1.0;
+        for (size_t lo = at + 1 > most ? at + 1 - most : 0; lo <= at; ++lo) {
+            for (size_t hi = at; hi < n && hi - lo < most; ++hi) {
+                const int64_t padded = closed[hi]->n_pending * int64_t(hi - lo + 1);
+                if (params_.max_batch_units > 0 && padded > params_.max_batch_units && hi > lo) break;
+                const double rate = double(sum[hi + 1] - sum[lo]) / double(call_units_ + padded);
+                if (rate > best) {
+                    best    = rate;
+                    best_lo = lo;
+                    best_hi = hi;
+                }
+            }
+        }
+        for (size_t i = best_lo; i <= best_hi; ++i) {
+            out.items.push_back({closed[i]->id, closed[i]->slot, Phase::Prefill, closed[i]->n_past, closed[i]->n_pending});
         }
         return {};
     }
 
 private:
     const SchedulerParams params_;
+    const int64_t         call_units_;
 };
 
 //
@@ -464,7 +491,10 @@ public:
     }
 
     std::unique_ptr<BatchPolicy> create_batch_policy(const StageConfig & stage) const override {
-        if (stage.name == "encoder") return std::make_unique<PaddedPolicy>(stage.params);
+        // the encoder's units are floats of mel frames
+        if (stage.name == "encoder") {
+            return std::make_unique<PaddedPolicy>(stage.params, kCallFrames * s_.p.subsampling * s_.p.n_mels);
+        }
         return nullptr;
     }
 
