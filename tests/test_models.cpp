@@ -264,23 +264,44 @@ int main(int argc, char ** argv) {
         CHECK(config.stages[0].params.max_batch_units == 16 * 30 * 16000);
         CHECK(config.stages[2].params.max_batch_size == 64);
         CHECK(config.stages[2].params.max_batch_units == int64_t(64) * 30 * 100 * 640 / 8);
-        // the encoder batches whole requests while the batch padded to its longest fits:
-        // 240 s of mel frames, 100 a second, 128 bins
+        // The encoder batches whole requests of similar length, the oldest always among them:
+        // a batch is padded to its longest. Units are floats of mel frames, 100 frames a
+        // second of 128 bins; a batch holds up to 240 s of padded audio.
         const int64_t s = 100 * 128;
         CHECK(config.stages[1].params.max_batch_units == 240 * s);
-        const int64_t secs[5] = {40, 80, 40, 100, 4};
-        const auto sched = stage_scheduler(m, config.stages[1]);
-        for (int i = 0; i < 5; ++i) {
-            const RequestId id = sched->submit();
-            CHECK(id == i);
-            sched->push_input(id, secs[i] * s, /*close =*/ i != 0); // the first is still receiving: not ready
-        }
-        // 80 s, then 40 s (2 x 80 = 160 s), then 100 s would make 3 x 100 = 300 s: the batch
-        // ends there, the 4 s request after it waits rather than pass the 100 s one
-        ScheduleBatch batch;
-        CHECK(sched->next_batch(batch));
-        CHECK(batch.items.size() == 2 && batch.items[0].id == 1 && batch.items[1].id == 2);
-        CHECK(batch.items[0].n_units == 80 * s && batch.items[0].pos == 0);
+        // the ids of each batch in turn, sorted, until `steps` batches or nothing is ready
+        const auto pick = [&](const std::vector<double> & secs, int open = -1, int steps = 1) {
+            const auto sched = stage_scheduler(m, config.stages[1]);
+            for (size_t i = 0; i < secs.size(); ++i) {
+                const RequestId id = sched->submit();
+                CHECK(id == RequestId(i));
+                sched->push_input(id, int64_t(secs[i] * double(s)), /*close =*/ int(i) != open);
+            }
+            std::vector<std::vector<int>> batches;
+            ScheduleBatch batch;
+            while (int(batches.size()) < steps && sched->next_batch(batch)) {
+                std::vector<int> ids;
+                for (const BatchItem & item : batch.items) {
+                    CHECK(item.phase == Phase::Prefill && item.pos == 0);
+                    CHECK(item.n_units == int64_t(secs[size_t(item.id)] * double(s))); // a whole request
+                    ids.push_back(int(item.id));
+                }
+                std::sort(ids.begin(), ids.end());
+                batches.push_back(ids);
+            }
+            return batches;
+        };
+        using Batches = std::vector<std::vector<int>>;
+        // the requests near the oldest in length; the long and the short one, passed over, run next
+        CHECK((pick({10, 30, 11, 9.5, 2, 10.5}, -1, 4) == Batches{{0, 2, 3, 5}, {1}, {4}}));
+        // the oldest is never passed over, and nothing of a third of its length is padded up to it
+        CHECK((pick({30, 10, 10.5, 11}) == Batches{{0}}));
+        // a request still receiving audio is not ready
+        CHECK((pick({10, 10, 10}, 1, 2) == Batches{{0, 2}}));
+        // 240 s of padded audio: 12 requests of 20 s, of 16 waiting
+        CHECK(pick(std::vector<double>(16, 20.0)).at(0).size() == 12);
+        // a request longer than that runs alone
+        CHECK((pick({300, 300}) == Batches{{0}}));
         PipelineRunner runner(m);       // every stage gets a model runner
     };
     {

@@ -103,8 +103,8 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
 `arrange()` chooses and orders the ready requests of a `SimpleScheduler`'s step, for a
-scheduler that batches whole requests by shape; the batch still ends at the first of them
-that does not fit.
+scheduler that batches whole requests by shape (Parakeet's encoder takes the requests next
+to the oldest in length); the batch still ends at the first of them that does not fit.
 `plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
 step between them (Nemotron's encoder gives each uploaded file the same power of two of
 chunks).
@@ -152,8 +152,10 @@ Parakeet TDT takes whole utterances: its encoder attends over all the frames of 
 request runs once its audio is complete, and the server splits long uploads into chunks
 (`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
 the padding out of the convolutions and the attention, so that an utterance gives what it gives
-alone. The TDT head predicts with each token how many frames it spans, and the greedy search
-moves on by that many.
+alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
+always among them (`arrange()`), so that little of a call is padding. The TDT head predicts with
+each token how many frames it spans, and the greedy search moves on by that many; predictor and
+joint network run as one graph a round.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
