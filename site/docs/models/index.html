@@ -27,6 +27,7 @@
         <thead><tr><th>Model</th><th>Task</th><th>Checkpoint</th></tr></thead>
         <tbody>
           <tr><td><a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">Nemotron 3.5 ASR Streaming 0.6B</a></td><td>speech recognition, streaming, multilingual</td><td><code>--load-format gguf</code> (Q8_0, 742 MB) or <code>--load-format safetensors</code> (F32, 2.5 GB)</td></tr>
+          <tr><td><a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3">Parakeet TDT 0.6B v3</a></td><td>speech recognition, whole utterance, 25 European languages</td><td><code>--load-format gguf</code> (Q8_0, 714 MB) or <code>--load-format safetensors</code> (F32, 2.5 GB)</td></tr>
           <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-streaming-en">Streaming Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, streaming, English</td><td>safetensors F32, 262 MB (in review)</td></tr>
           <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-en">Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, whole utterance, English</td><td>safetensors F32, 260 MB (in review)</td></tr>
           <tr><td>CosyVoice3</td><td>text to speech</td><td>in progress</td></tr>
@@ -38,6 +39,7 @@
         <thead><tr><th>Model</th><th>Stages [batch policy]</th></tr></thead>
         <tbody>
           <tr><td><code>nemotron-3.5-asr-streaming</code></td><td><code>asr</code> [session]</td></tr>
+          <tr><td><code>parakeet-tdt-asr-offline</code></td><td><code>features</code> [simple] → <code>encoder</code> [parakeet_padded] → <code>decoder</code> [simple]</td></tr>
           <tr><td><code>cosyvoice-3-tts-streaming</code></td><td><code>preprocessing</code> [simple] → <code>tts_engine</code> [omni] → <code>vocoder</code> [streaming_vocoder]</td></tr>
         </tbody>
       </table></div>
@@ -48,6 +50,8 @@
           model on Hugging Face use other schemas and do not load.</li>
         <li><strong>Nemotron, safetensors:</strong> the same repo's <code>model.safetensors</code> (F32) with transformers'
           configs; the transcripts match the GGUF's.</li>
+        <li><strong>Parakeet TDT:</strong> NVIDIA's <code>parakeet-tdt-0.6b-v3.q8_0.gguf</code>, or the same repo's
+          <code>model.safetensors</code> (F32) with transformers' configs.</li>
       </ul>
       <p>Adding a model: see <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md#add-a-model">the developer guide</a>.</p>
       <nav class="pager" data-docs-pager></nav>
