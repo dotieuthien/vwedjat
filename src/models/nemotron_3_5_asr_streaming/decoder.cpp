@@ -146,15 +146,8 @@ void Decoder::predict(const std::vector<Slot *> & slots) {
         for (uint32_t l = 0; l < p.pred_layers; ++l) {
             ggml_tensor * h_prev = rows(state, int64_t(2 * l) * H);
             ggml_tensor * c_prev = rows(state, int64_t(2 * l + 1) * H);
-            ggml_tensor * ih = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_ih, x), w.lstm[l].b_ih);
-            ggml_tensor * hh = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_hh, h_prev), w.lstm[l].b_hh);
-            ggml_tensor * gates = ggml_add(ctx, ih, hh); // [4H, B]: i, f, g, o
-            ggml_tensor * ig = ggml_sigmoid(ctx, rows(gates, 0));
-            ggml_tensor * fg = ggml_sigmoid(ctx, rows(gates, H));
-            ggml_tensor * gg = ggml_tanh(ctx, rows(gates, 2 * H));
-            ggml_tensor * og = ggml_sigmoid(ctx, rows(gates, 3 * H));
-            ggml_tensor * c  = ggml_add(ctx, ggml_mul(ctx, fg, c_prev), ggml_mul(ctx, ig, gg));
-            ggml_tensor * h  = ggml_mul(ctx, og, ggml_tanh(ctx, c));
+            ggml_tensor * c  = nullptr;
+            ggml_tensor * h  = layers::lstm_cell(ctx, w.lstm[l], x, h_prev, c_prev, &c);
             ggml_set_output(h);
             ggml_set_output(c);
             outs.push_back(h);
