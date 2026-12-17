@@ -31,24 +31,22 @@ std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len) {
     return pe;
 }
 
-// Right-pads, then rolls the zeros to the front: Metal's PAD kernel rejects left padding.
 ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1, int rp1) {
-    ggml_tensor * r = ggml_pad_ext(ctx, t, 0, lp0 + rp0, 0, lp1 + rp1, 0, 0, 0, 0);
-    if (lp0 == 0 && lp1 == 0) return r;
-    return ggml_roll(ctx, r, lp0, lp1, 0, 0);
+    return ggml_pad_ext(ctx, t, lp0, rp0, lp1, rp1, 0, 0, 0, 0);
 }
 
 // Columns one row longer than the keys, read as columns of the keys' length, move
 // column i down by i + 1.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key) {
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key, bool copy) {
     const int64_t P = scores->ne[0], n = scores->ne[1];
     if (n_keys < P || first_key < 0 || first_key >= n_keys) {
         throw std::logic_error("rel_shift of " + std::to_string(P) + " positions to keys " + std::to_string(first_key) +
                                " .. " + std::to_string(n_keys));
     }
     ggml_tensor * t = pad(ctx, scores, 1, int(n_keys - P), 0, 0); // [n_keys + 1, n, r]
-    return ggml_cont(ctx, ggml_view_3d(ctx, t, n_keys - first_key, n, t->ne[2], size_t(n_keys) * ggml_element_size(t), t->nb[2],
-                                       size_t(first_key) * ggml_element_size(t)));
+    ggml_tensor * shifted = ggml_view_3d(ctx, t, n_keys - first_key, n, t->ne[2], size_t(n_keys) * ggml_element_size(t), t->nb[2],
+                                         size_t(first_key) * ggml_element_size(t));
+    return copy ? ggml_cont(ctx, shifted) : shifted;
 }
 
 } // namespace vwedjat::layers
