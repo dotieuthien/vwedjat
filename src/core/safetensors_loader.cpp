@@ -198,6 +198,18 @@ std::optional<std::vector<std::string>> SafetensorsLoader::find_str_array(const 
     return out;
 }
 
+std::optional<std::vector<int64_t>> SafetensorsLoader::find_int_array(const std::string & key) const {
+    const json * v = lookup(key);
+    if (!v) return std::nullopt;
+    if (!v->is_array()) wrong_type(key, "an array of integers");
+    std::vector<int64_t> out;
+    for (const json & item : *v) {
+        if (!item.is_number_integer()) wrong_type(key, "an array of integers");
+        out.push_back(item.get<int64_t>());
+    }
+    return out;
+}
+
 std::optional<std::vector<std::pair<std::string, int64_t>>> SafetensorsLoader::find_str_int_map(const std::string & key) const {
     const json * v = lookup(key);
     if (!v) return std::nullopt;

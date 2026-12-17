@@ -94,6 +94,8 @@ static std::string write_gguf(const fs::path & dir) {
     gguf_set_arr_str(g, "test.map", map, 3);
     const char * bad[] = {"en"};
     gguf_set_arr_str(g, "test.bad_map", bad, 1);
+    const int32_t durations[] = {0, 1, 2, -4};
+    gguf_set_arr_data(g, "test.durations", GGUF_TYPE_INT32, durations, 4);
     for (ggml_tensor * t : {a, b, c, x}) gguf_add_tensor(g, t);
     const std::string path = (dir / "weights.gguf").string();
     CHECK(gguf_write_to_file(g, path.c_str(), false));
@@ -132,7 +134,7 @@ static std::string write_safetensors(const fs::path & dir) {
 static std::string write_hf_style(const fs::path & dir) {
     fs::create_directories(dir);
     std::ofstream(dir / "config.json") << R"({"vocab": {"b": 1, "a": 0, "c": 2}, "langs": {"en": 0, "en-US": 0, "auto": 5},
-                                             "bad_vocab": {"a": 0, "b": 0}})";
+                                             "bad_vocab": {"a": 0, "b": 0}, "durations": [0, 1, 2, 4]})";
     std::ofstream(dir / "processor_config.json") << R"({"feature_extractor": {"n_fft": 512}})";
     std::string data;
     for (int k = 0; k < 2; ++k) {
@@ -264,6 +266,9 @@ static void test_one_schema(const std::string & hf_dir, const std::string & gguf
         CHECK(ml->get_u32({nullptr, "processor_config.json:feature_extractor.hop"}, 7) == 7);
         CHECK(ml->get_u32({nullptr, "missing.json:x"}, 9) == 9);
         CHECK_THROWS("ids 0 .. n-1", ml->get_str_array({nullptr, "bad_vocab"}));
+        CHECK((ml->get_int_array({nullptr, "durations"}) == std::vector<int64_t>{0, 1, 2, 4}));
+        CHECK_THROWS("not an array of integers", ml->get_int_array({nullptr, "vocab"}));
+        CHECK_THROWS("missing hparam", ml->get_int_array({nullptr, "no_such"}));
     }
     auto fresh = [&] {
         auto ml = ModelLoader::open(hf_dir);
@@ -292,6 +297,8 @@ static void test_one_schema(const std::string & hf_dir, const std::string & gguf
     CHECK((g->get_str_int_map({"test.map", nullptr}) ==
            std::vector<std::pair<std::string, int64_t>>{{"en-US", 0}, {"en", 0}, {"auto", 101}}));
     CHECK_THROWS("entry 'en' is not key:integer", g->get_str_int_map({"test.bad_map", nullptr}));
+    CHECK((g->get_int_array({"test.durations", nullptr}) == std::vector<int64_t>{0, 1, 2, -4}));
+    CHECK_THROWS("expected integers", g->get_int_array({"test.map", nullptr}));
 }
 
 static void test_devices() {
