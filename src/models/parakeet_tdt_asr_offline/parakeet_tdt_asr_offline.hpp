@@ -173,8 +173,8 @@ struct TdtCursor {
 // max_symbols tokens of duration 0 at a frame by one frame.
 bool tdt_step(TdtCursor & c, int32_t token, int32_t duration, int32_t blank, int max_symbols);
 
-// TDT greedy search of whole utterances, several at once: each predictor and joint graph
-// holds every utterance that needs it.
+// TDT greedy search of whole utterances, several at once: one graph a round runs the
+// predictor and the joint network of every unfinished utterance.
 class Decoder {
 public:
     Decoder(const Shared & s, GraphRunner & gr);
@@ -188,32 +188,24 @@ public:
 
 private:
     struct Item {
-        std::vector<float> state, next; // [h, c] per LSTM layer: committed, after the last prediction
-        std::vector<float> pred;        // joint.pred of the last prediction
-        int32_t            prev       = 0;     // last emitted token (blank at the start)
-        bool               pred_valid = false; // `pred` / `next` were computed from `prev` and `state`
+        std::vector<float> state, next; // [h, c] per LSTM layer: committed, after the prediction from `prev`
+        int32_t            prev = 0;    // last emitted token (blank at the start)
         TdtCursor          at;
     };
-    void predict(const std::vector<Item *> & items);
-    void joint_argmax(const std::vector<float> & enc, const std::vector<float> & pred, int n, std::vector<int32_t> & tokens,
-                      std::vector<int32_t> & durations);
+    void step(const std::vector<Item *> & items, const std::vector<float> & frames, std::vector<int32_t> & tokens,
+              std::vector<int32_t> & durations);
 
-    struct PredictorGraph {
+    struct StepGraph {
         uint64_t                   generation = 0;
         ggml_cgraph *              gf = nullptr;
-        ggml_tensor *              tok = nullptr, * state = nullptr, * pred = nullptr;
+        ggml_tensor *              tok = nullptr, * state = nullptr, * enc = nullptr;
+        ggml_tensor *              token = nullptr, * duration = nullptr;
         std::vector<ggml_tensor *> outs;
-    };
-    struct JointGraph {
-        uint64_t      generation = 0;
-        ggml_cgraph * gf = nullptr;
-        ggml_tensor * e = nullptr, * g = nullptr, * token = nullptr, * duration = nullptr;
     };
 
     const Shared & s_;
     GraphRunner &  gr_;
-    std::map<int64_t, PredictorGraph> predictor_graphs_; // by batch size
-    std::map<int, JointGraph>         joint_graphs_;     // by number of frames
+    std::map<int64_t, StepGraph> graphs_; // by batch size
 };
 
 } // namespace parakeet_tdt_asr_offline

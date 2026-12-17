@@ -157,7 +157,8 @@ request runs once its audio is complete, and the server splits long uploads into
 the padding out of the convolutions and the attention, so that an utterance gives what it gives
 alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
 always among them (`order_tail()`, `fits()`), so that little of a call is padding. The TDT head
-predicts with each token how many frames it spans, and the greedy search moves on by that many.
+predicts with each token how many frames it spans, and the greedy search moves on by that many;
+predictor and joint network run as one graph a round.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
