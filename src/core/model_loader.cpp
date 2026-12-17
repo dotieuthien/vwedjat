@@ -76,6 +76,11 @@ std::vector<std::string> ModelLoader::get_str_array(Key key) const {
     return need(k ? find_str_array(k) : std::nullopt, k);
 }
 
+std::vector<int64_t> ModelLoader::get_int_array(Key key) const {
+    const char * k = name_of(key);
+    return need(k ? find_int_array(k) : std::nullopt, k);
+}
+
 std::vector<std::pair<std::string, int64_t>> ModelLoader::get_str_int_map(Key key) const {
     const char * k = name_of(key);
     return need(k ? find_str_int_map(k) : std::nullopt, k);
