@@ -160,6 +160,10 @@ int bench(int argc, char ** argv) {
     LoadOptions lo;
     lo.device = o.device;
     const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
+    if (model->task() != Task::ASR && model->task() != Task::TTS) {
+        throw std::invalid_argument(std::string("bench measures ASR and TTS models; ") + model->arch() + " is " +
+                                    to_string(model->task()));
+    }
     PipelineRunner runner(*model);
     runner.start();
     Client client(runner);

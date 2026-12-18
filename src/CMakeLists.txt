@@ -41,6 +41,11 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/llm.cpp
     models/cosyvoice_3_tts_streaming/flow.cpp
     models/cosyvoice_3_tts_streaming/hift.cpp
+
+    models/moshi_s2s_streaming/moshi_s2s_streaming.cpp
+    models/moshi_s2s_streaming/attention.cpp
+    models/moshi_s2s_streaming/lm.cpp
+    models/moshi_s2s_streaming/mimi.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

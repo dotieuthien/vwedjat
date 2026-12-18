@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace vwedjat;
@@ -51,6 +52,29 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
     gguf_set_val_u32 (g, "asr.encoder.train_right_ctx", 1);
     gguf_set_val_u32 (g, "asr.rnnt.vocab_size", 1024);
     const std::string path = (dir / "nemotron.gguf").string();
+    CHECK(gguf_write_to_file(g, path.c_str(), true));
+    gguf_free(g);
+    return path;
+}
+
+// Moshi, as tools/convert/moshi_to_gguf.py writes it; `mimi` = false leaves out the
+// codec and the vocabulary, as an LM-only Moshi GGUF does
+static std::string write_moshi_gguf(const fs::path & dir, bool mimi) {
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str(g, "general.architecture", "moshi");
+    const std::pair<const char *, uint32_t> hparams[] = {
+        {"moshi.dim", 256}, {"moshi.text_card", 4}, {"moshi.card", 2048}, {"moshi.n_q", 16}, {"moshi.dep_q", 8},
+        {"moshi.num_layers", 2}, {"moshi.num_heads", 4}, {"moshi.context", 3000}, {"moshi.ffn_dim", 704},
+        {"moshi.depformer_dim", 128}, {"moshi.depformer_num_layers", 1}, {"moshi.depformer_num_heads", 4},
+        {"moshi.depformer_ffn_dim", 352}, {"moshi.acoustic_delay", 1},
+    };
+    for (const auto & [key, value] : hparams) gguf_set_val_u32(g, key, value);
+    if (mimi) {
+        gguf_set_val_u32(g, "mimi.version", 1);
+        const char * pieces[] = {"<unk>", "\xe2\x96\x81hi", "!", "<pad>"};
+        gguf_set_arr_str(g, "tokenizer.ggml.tokens", pieces, 4);
+    }
+    const std::string path = (dir / (mimi ? "moshi.gguf" : "moshi_lm_only.gguf")).string();
     CHECK(gguf_write_to_file(g, path.c_str(), true));
     gguf_free(g);
     return path;
@@ -173,6 +197,31 @@ int main(int argc, char ** argv) {
     CHECK(config.stages[1].scheduler == SchedulerKind::Omni             && config.stages[1].next == "vocoder");
     CHECK(config.stages[2].scheduler == SchedulerKind::StreamingVocoder && config.stages[2].next.empty());
     PipelineRunner runner(*tts);
+
+    // Moshi: speech in, speech and text out, through the Mimi encoder, the LM and the Mimi decoder
+    const auto moshi = load_model(write_moshi_gguf(dir, true), header_only);
+    CHECK(std::string(moshi->arch()) == "moshi-s2s-streaming");
+    CHECK(moshi->task() == Task::S2S && std::string(to_string(moshi->task())) == "s2s");
+    CHECK(moshi->sample_rate() == 24000);
+    const PipelineConfig moshi_config = moshi->pipeline_config();
+    CHECK(moshi_config.stages.size() == 3);
+    CHECK(moshi_config.stages[0].name == "mimi_encoder" && moshi_config.stages[0].next == "lm");
+    CHECK(moshi_config.stages[1].name == "lm" && moshi_config.stages[1].next == "mimi_decoder");
+    CHECK(moshi_config.stages[2].name == "mimi_decoder" && moshi_config.stages[2].next.empty());
+    for (const StageConfig & stage : moshi_config.stages) CHECK(stage.scheduler == SchedulerKind::Session);
+    CHECK(moshi_config.stages[0].params.chunk == 1920); // one 80 ms Mimi frame
+    CHECK(moshi_config.stages[1].params.chunk == 8);    // the user's codes of a frame
+    CHECK(moshi_config.stages[2].params.chunk == 9);    // text token + the assistant's codes
+    CHECK(!moshi_config.audio_chunking.enabled);
+    PipelineRunner moshi_runner(*moshi);
+    // an LM-only Moshi GGUF has the same architecture but no codec or vocabulary: refused
+    bool refused = false;
+    try {
+        load_model(write_moshi_gguf(dir, false), header_only);
+    } catch (const std::runtime_error & e) {
+        refused = std::string(e.what()).find("mimi.version") != std::string::npos;
+    }
+    CHECK(refused);
 
     // unknown format
     bool threw = false;

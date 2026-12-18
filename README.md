@@ -73,6 +73,7 @@ Open http://localhost:8080 to upload audio, or record and see the text as you sp
 | [Streaming Zipformer](https://huggingface.co/dotieuthien/zipformer-streaming-en) (icefall, LibriSpeech) | speech recognition, streaming, English |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) (icefall, LibriSpeech) | speech recognition, whole utterance, English; long audio in chunks |
 | CosyVoice3 | text to speech (in progress) |
+| [Moshi](https://huggingface.co/kyutai/moshiko-pytorch-bf16) | speech to speech, full duplex (in progress: no API endpoint yet) |
 
 The [model list](https://dotieuthien.github.io/vwedjat/docs/models/) has the checkpoints and
 pipelines.

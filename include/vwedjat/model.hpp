@@ -28,7 +28,11 @@ std::vector<Device> list_devices();
 // models
 //
 
-enum class Task { ASR, TTS };
+enum class Task {
+    ASR, // speech in, text out
+    TTS, // text in, speech out
+    S2S, // speech in, speech and text out, full duplex
+};
 
 const char * to_string(Task task);
 

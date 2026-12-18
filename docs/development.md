@@ -89,8 +89,14 @@ None of the defaults waits: a batch runs as soon as something is ready.
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| Moshi 7B (`moshi-s2s-streaming`) | `mimi_encoder` [session] → `lm` [session] → `mimi_decoder` [session] | `mimi.cpp`, `lm.cpp`, `attention.cpp` |
 
 The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
+
+Moshi is full duplex: each 80 ms frame of the user's audio gives, one frame later, 80 ms of
+the assistant's audio and its text. The `lm` stage feeds its own output of a frame back
+into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
+one stage, as two graphs; stages cannot feed back into an earlier stage yet.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -103,6 +109,11 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **Moshi:** one GGUF holding the LM, Mimi and the tokenizer's pieces, written by
+  `tools/convert/moshi_to_gguf.py` from [kyutai/moshiko-pytorch-bf16](https://huggingface.co/kyutai/moshiko-pytorch-bf16)
+  (or moshika). The keys in `moshi_s2s_streaming.cpp` define what it writes; a Moshi GGUF
+  without Mimi is refused. Each slot of the `lm` stage holds 3000 MiB of F32 K/V, so the
+  stages keep 2 slots.
 
 ## Layout
 
