@@ -47,8 +47,8 @@
 <polyline points="1098,262 1098,218" fill="none" stroke="#59636e" stroke-width="1.4" marker-end="url(#arrow)"/>
 <text x="1092" y="244" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="end">recv</text>
 <rect x="40" y="392" width="260" height="236" rx="10" fill="#f6f8fa" stroke="#59636e" stroke-width="1.2" stroke-dasharray="5 4"/>
-<text x="170.0" y="416" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="15" font-weight="700" fill="#1f2328" text-anchor="middle">asr</text>
-<text x="170.0" y="433" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="middle">one thread</text>
+<text x="170.0" y="416" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12.5" font-weight="700" fill="#1f2328" text-anchor="middle">features · encoder · decoder</text>
+<text x="170.0" y="433" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="11" font-weight="400" fill="#59636e" text-anchor="middle">three stages like this, one thread each</text>
 <rect x="54" y="444" width="232" height="26" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
 <text x="170.0" y="461.5" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="12.5" font-weight="400" fill="#1f2328" text-anchor="middle">inbox</text>
 <rect x="54" y="490" width="86.52" height="54" rx="6" fill="#ffffff" stroke="#59636e" stroke-width="1.2"/>
@@ -56,7 +56,7 @@
 <text x="97.25999999999999" y="530" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="middle">requests · slots</text>
 <rect x="166.51999999999998" y="490" width="119.48" height="54" rx="6" fill="#fbefff" stroke="#8250df" stroke-width="1.2"/>
 <text x="226.26" y="512" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">BatchPolicy</text>
-<text x="226.26" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="400" fill="#59636e" text-anchor="middle">session</text>
+<text x="226.26" y="530" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5" font-weight="400" fill="#59636e" text-anchor="middle">nemotron_frames</text>
 <line x1="142.51999999999998" y1="517" x2="164.51999999999998" y2="517" stroke="#8250df" stroke-width="1.4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
 <rect x="54" y="568" width="232" height="40" rx="6" fill="#ddf4ff" stroke="#0969da" stroke-width="1.2"/>
 <text x="170.0" y="586" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" font-weight="600" fill="#1f2328" text-anchor="middle">ModelRunner</text>

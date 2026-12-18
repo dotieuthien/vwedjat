@@ -29,7 +29,8 @@ class Fake:
     """/v1/audio/transcriptions and /v1/realtime answering "sample number <i>" for s<i>."""
 
     def __init__(self, fail_every: int = 0):
-        self.fail_every, self.n = fail_every, 0
+        self.fail_every, self.n, self.sglang = fail_every, 0, False
+        self.busy_handshakes = 0  # realtime handshakes still to refuse with 503
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
@@ -65,8 +66,13 @@ class Fake:
         return resp
 
     async def realtime(self, request):
+        if self.busy_handshakes > 0:
+            self.busy_handshakes -= 1
+            return web.Response(status=503, text="busy")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        if self.sglang:
+            return await self.sglang_realtime(ws)
         await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
         n_bytes = 0
         async for msg in ws:
@@ -80,6 +86,33 @@ class Fake:
                 await ws.send_json({"type": "conversation.item.input_audio_transcription.delta", "delta": "NUMBER"})
                 await ws.send_json({"type": "conversation.item.input_audio_transcription.completed",
                                     "transcript": "SAMPLE NUMBER"})
+                break
+        await ws.close()
+        return ws
+
+
+    async def sglang_realtime(self, ws):
+        """SGLang-Omni's native session: no text before session.update, numbered appends."""
+        await ws.send_json({"type": "session.created"})
+        updated, seq, n_bytes = False, 0, 0
+        async for msg in ws:
+            event = json.loads(msg.data)
+            if event["type"] == "session.update":
+                updated = True
+                await ws.send_json({"type": "session.updated"})
+            elif not updated or (event["type"] == "input_audio_buffer.append" and event["sglang"]["seq"] != seq):
+                await ws.send_json({"type": "error", "error": {"message": f"unexpected {event['type']}"}})
+            elif event["type"] == "input_audio_buffer.append":
+                seq, n_bytes = seq + 1, n_bytes + len(event["audio"])
+                if n_bytes > 1000:
+                    await ws.send_json({"type": "response.output_text.delta", "delta": "SAMPLE "})
+                    n_bytes = -10**9
+            elif event["type"] == "sglang.input_audio.end":
+                await ws.send_json({"type": "response.output_text.delta", "delta": "NUMBER"})
+                await ws.send_json({"type": "response.output_text.done", "text": "SAMPLE NUMBER"})
+                await ws.send_json({"type": "sglang.input_audio.drained"})
+            elif event["type"] == "session.close":
+                await ws.send_json({"type": "session.closed"})
                 break
         await ws.close()
         return ws
@@ -176,6 +209,62 @@ class Modes(unittest.TestCase):
         rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:2], 2, 1, 0, 100, 0))
         self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
         self.assertIsNotNone(rows[0]["first_text_s"])
+
+    def test_realtime_session_sglang_protocol(self):
+        self.fake.sglang = True
+        client = Client(self.fake.url, "m", "en", 10, realtime_protocol="sglang")
+        rows = asyncio.run(client.realtime(self.samples[:2], 2, 1, 0, 100, 0))
+        self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+        self.assertTrue(all(r["deltas_match"] and r["latency_s"] >= 0 for r in rows), rows)
+        self.assertIsNotNone(rows[0]["first_text_s"])
+        # the OpenAI client does not get through this server's first event
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:1], 1, 1, 0, 100, 0))
+        self.assertIn("session.created", rows[0]["error"])
+
+    def test_realtime_retries_a_busy_handshake(self):
+        for protocol in ("openai", "sglang"):
+            self.fake.sglang, self.fake.busy_handshakes = protocol == "sglang", 2
+            client = Client(self.fake.url, "m", "en", 10, realtime_protocol=protocol)
+            rows = asyncio.run(client.realtime(self.samples[:1], 1, 1, 0, 100, 0))
+            self.assertTrue(rows[0]["ok"] and rows[0]["text"] == "SAMPLE NUMBER", rows)
+            self.assertEqual(rows[0]["retries"], 2)
+
+    def test_mixed_keeps_files_in_flight_next_to_the_sessions(self):
+        client = Client(self.fake.url, "m", "en", 10)
+        rows, up_rows, (lo, hi) = asyncio.run(client.mixed(self.samples[:2], self.samples, 2, 3, 1, 0, 100, 1, lead_s=0.1))
+        self.assertTrue(all(r["ok"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+        self.assertGreater(hi - lo, 0.25)  # the sessions' 0.3 s of audio at the pace of speech
+        self.assertLess(min(r["t_send"] for r in up_rows), lo)  # files were in flight before the first session
+        up = report.uploads(3, up_rows, (lo, hi))
+        self.assertGreaterEqual(up["ok"], 3 * 5)  # three workers, 10 ms a file, for 0.3 s
+        self.assertEqual(up["failed"], 0)
+        self.assertGreater(up["rtfx"], 3.0)
+        self.assertGreater(len({r["id"] for r in up_rows}), 3)  # the workers send different files
+        # no files: the sessions alone
+        rows, up_rows, _ = asyncio.run(client.mixed(self.samples[:1], self.samples, 1, 0, 1, 0, 100, 0))
+        self.assertTrue(rows[0]["ok"] and not up_rows)
+
+    def test_suite_tables(self):
+        client = Client(self.fake.url, "m", "en", 10)
+        levels = []
+        files = self.run_level("closed", asyncio.run(client.closed(self.samples, 2, 1, warmup=0)), 2)
+        levels.append(dict(files, table="files"))
+        for tab, n_files in (("live", None), ("mixed", 0), ("mixed", 2)):
+            rows, up_rows, window = asyncio.run(client.mixed(self.samples[:2], self.samples, 2, n_files or 0, 1, 0, 100, 0, lead_s=0.05))
+            level = dict(self.run_level("realtime", rows, 2), table=tab)
+            if n_files is not None:
+                level.update(uploads=report.uploads(n_files, up_rows, window), first_text_later_p50_s=0.01 if n_files else None)
+            levels.append(level)
+        text = report.suite_tables(levels, dict(files, failed=0))
+        self.assertEqual(sum(line.startswith("|---:") for line in text.splitlines()), 3)  # three tables
+        self.assertIn("| files in flight | files RTFx | first text later (s) |", text)
+        self.assertIn("| +0.010 |", text)
+        self.assertEqual(sum(line.startswith("| 2 |") for line in text.splitlines()), 3)  # files, live, mixed with 2 files
+        self.assertIn("| 1 |", text)  # the pass with one file at a time opens the first table
+        # a table that was not measured is left out
+        text = report.suite_tables([lv for lv in levels if lv["table"] == "mixed"], None)
+        self.assertEqual(sum(line.startswith("|---:") for line in text.splitlines()), 1)
+        self.assertNotIn("Whole files", text)
 
     def test_rejections_are_not_failures(self):
         self.fake.fail_every = 2

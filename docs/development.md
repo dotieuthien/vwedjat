@@ -5,7 +5,7 @@ batch policy, and the conventions. Coding agents: see also [AGENTS.md](../AGENTS
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/overview-dark.svg">
-  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has one stage, CosyVoice3 TTS three." src="images/overview-light.svg">
+  <img alt="vwedjat architecture: clients (OpenAI SDK, the web UI, a live microphone) call vwedjat serve; for each model a Coordinator sends requests through its stages, one thread each; in a stage the Scheduler keeps the requests, the BatchPolicy picks each batch and the ModelRunner runs it as ggml graphs on CPU, CUDA or Metal; results stream back the same way. Nemotron ASR has three stages, drawn as one box; CosyVoice3 TTS three." src="images/overview-light.svg">
 </picture>
 
 ## How it works
@@ -61,7 +61,7 @@ Terms:
   its own stages), which becomes the next stage's input.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
-  it sees `item.pos == 0`.
+  it sees a request id the slot did not hold before (`SlotRequests`).
 - **Units:** what schedulers and batch policies count. These are PCM samples, tokens or text bytes,
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
@@ -77,7 +77,7 @@ requests and does not batch.
 | `SchedulerKind` | Default policy | Used for | What it picks |
 |---|---|---|---|
 | `Simple` | `SimplePolicy` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order |
-| `Session` | `SessionPolicy` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; only same-length chunks share a batch |
+| `Session` | `SessionPolicy` | Streaming ASR (cache-aware encoder) | One fixed chunk per session per step, round-robin; the runner groups the chunks it can run as one graph |
 | `Omni` | `OmniPolicy` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget |
 | `StreamingVocoder` | `StreamingVocoderPolicy` | Tokens → audio | A small first chunk for low latency, bigger chunks after, round-robin |
 
@@ -87,10 +87,25 @@ None of the defaults waits: a batch runs as soon as something is ready.
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `asr` [session] | `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [nemotron_frames] → `encoder` [nemotron_chunks] → `decoder` [nemotron_chunks] | `encoder.cpp`, `decoder.cpp` |
+| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [parakeet_padded] → `decoder` [simple] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
-The stage names are the same as in sglang-omni's `nemotron3_5_asr` and `fun_cosyvoice3`.
+CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
+Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
+the CPU work of the first and the last does not hold back the encoder's thread. sglang-omni
+also has a second model path for uploaded files, which encodes a whole file in one call. Here a
+file and a live stream take the same path: a stream that has several chunks waiting gives up to
+32 of them to one encoder call, and the caches carry it into the next.
+
+Parakeet TDT takes whole utterances: its encoder attends over all the frames of one, so a
+request runs once its audio is complete, and the server splits long uploads into chunks
+(`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
+the padding out of the convolutions and the attention, so that an utterance gives what it gives
+alone. Its batch policy puts requests of similar length together, the oldest waiting one always
+among them, so that little of a call is padding. The TDT head predicts with each token how many
+frames it spans, and the greedy search moves on by that many; predictor and joint network run as
+one graph a round.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -102,6 +117,12 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
+- **Parakeet TDT, GGUF:** NVIDIA's `parakeet-tdt-0.6b-v3.q8_0.gguf` in
+  [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), the same
+  schema as Nemotron's with `asr.head_type = tdt`.
+- **Parakeet TDT, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
+  configs (`ParakeetForTDT`). Every weight matches the GGUF's within Q8_0 rounding
+  (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout
@@ -119,8 +140,10 @@ include/vwedjat/            public API
   serve.hpp                   ServerArgs, launch_server()
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
-  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics
-  layers/                     blocks shared by models: mel filterbank
+  core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
+                              the CPU count for compute threads (affinity and cgroup quota)
+  layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
+                              positions of a conformer's attention, LSTM cell
   scheduling/                 the Scheduler (request lifecycle), one file per default batch policy
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -136,7 +159,7 @@ tools/cli/                    the vwedjat command: serve, bench, inspect, device
 tools/convert/                checkpoint converters (Python)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
-tests/                        scheduler, pipeline (threaded), model loading, layers, WAV, metrics, downloads
+tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
 examples/monitoring/          Prometheus + Grafana with the vwedjat dashboard
 examples/vkong/               build, benchmark and serve on a rented GPU
 cmake/                        ggml, nlohmann_json, cpp-httplib (+ OpenSSL), embed.cmake
@@ -200,7 +223,11 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        path. A value in another JSON file of the folder is `"processor_config.json:feature_extractor.n_fft"`;
        a map (vocab, language ids) is `get_str_int_map()`;
      - `matches()`;
-     - one `ModelRunner` per stage;
+     - one `ModelRunner` per stage. It runs its graphs with a `GraphRunner` (`core/graph.hpp`).
+       A runner that repeats a few graph shapes gives each a key in `begin(key, max_nodes)`:
+       a key keeps its own graph memory, which a CUDA graph needs to be replayed, and its
+       graph stays allocated: while `generation(key)` is unchanged it is computed again
+       without building it. The memory adds up over the keys (`bytes()`, `release()`);
      - the `Model` class, whose `pipeline_config()` lists the stages and their default batch policies and
        whose `create_model_runner()` builds the runners. An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
@@ -224,6 +251,12 @@ The pipeline, Client and server need no change for a new model.
 A model that batches differently from the defaults (waits a few milliseconds for a
 fuller batch, groups requests by shape, caps the batch at the sizes a graph was
 captured for) writes its own policy in its folder; the framework does not change.
+
+A policy sees a `Request`, not the runner's state. When the shape of an item depends
+on that state, the runner groups the batch itself in `run_batch()` and runs one graph
+per group: Nemotron's streams have different numbers of chunks waiting, which only
+its runner knows. `vwedjat_stage_batch_size` then counts the
+scheduler's batch, which can be more than one graph.
 
 1. Derive from `BatchPolicy` (`<vwedjat/batch_policy.hpp>`) and implement `select()`:
    add items to `out` from `ready`, at most one per request. To wait for more input,
@@ -251,7 +284,7 @@ that the file was modified.
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
 - Errors: throw `std::runtime_error` for bad input and checkpoints, and `std::logic_error`
-  for code that is not implemented yet.
+  for code that is not implemented yet and for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
 

@@ -58,7 +58,7 @@ Scheduler::Scheduler(const SchedulerParams & params, std::unique_ptr<BatchPolicy
     if (!policy_) {
         throw std::invalid_argument("Scheduler: no batch policy");
     }
-    if (params.max_slots <= 0 || params.max_batch_seqs <= 0 || params.max_batch_units <= 0 ||
+    if (params.max_slots <= 0 || params.max_batch_seqs <= 0 || params.max_batch_units < 0 ||
         params.chunk <= 0 || params.first_chunk < 0 || params.prefill_chunk <= 0) {
         throw std::invalid_argument("invalid SchedulerParams");
     }

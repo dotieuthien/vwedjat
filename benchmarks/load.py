@@ -22,6 +22,13 @@ Through the WebSocket /v1/realtime (streaming models):
             its audio in --chunk-ms packets at the pace of speech (x --pace), then commits.
             Latency = commit -> final transcript (end of speech to final text); also the
             first partial text and the gaps between partials.
+            --realtime-protocol sglang speaks SGLang-Omni's native session instead of the
+            OpenAI transcription session; the times are taken at the same points.
+
+Both at once (--mode suite, its third table):
+
+  mixed     realtime, while U whole files stay in flight through POST: a server that takes
+            both must not let the files delay the live sessions.
 """
 
 from __future__ import annotations
@@ -97,6 +104,20 @@ async def _read_events(r: aiohttp.ClientResponse, start: float) -> dict:
                 inter_chunk_s=[b - a for a, b in zip(times, times[1:])], deltas_match=("".join(deltas) == done))
 
 
+async def _ws_connect(session: aiohttp.ClientSession, url: str, row: dict) -> aiohttp.ClientWebSocketResponse:
+    """Opens the WebSocket. A 503 at the handshake is tried again for 2 s: a server with a
+    connection limit counts a session a moment longer than its client sees it end."""
+    deadline = time.perf_counter() + 2.0
+    while True:
+        try:
+            return await session.ws_connect(url)
+        except aiohttp.WSServerHandshakeError as e:
+            if e.status != 503 or time.perf_counter() >= deadline:
+                raise
+            row["retries"] = row.get("retries", 0) + 1
+            await asyncio.sleep(0.05)
+
+
 async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sample, t0: float,
                            chunk_ms: float, pace: float) -> dict:
     """One utterance over the realtime WebSocket, sent at `pace` times the speed of speech
@@ -107,7 +128,7 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
     start = time.perf_counter()
     row["t_send"] = start - t0
     try:
-        async with session.ws_connect(url) as ws:
+        async with await _ws_connect(session, url, row) as ws:
             created = json.loads((await ws.receive()).data)
             if created.get("type") != "transcription_session.created":
                 raise ValueError(f"first event {created.get('type')!r}, not transcription_session.created")
@@ -165,8 +186,102 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
     return row
 
 
+async def sglang_session(session: aiohttp.ClientSession, url: str, sample: Sample, t0: float,
+                         chunk_ms: float, pace: float) -> dict:
+    """realtime_session() over SGLang-Omni's native session: session.update after
+    session.created, numbered appends, sglang.input_audio.end in place of a commit, text in
+    response.output_text.delta / .done, and sglang.input_audio.drained once all is out."""
+    row = dict(id=sample.id, seconds=sample.seconds, ok=False, rejected=False, violations=[])
+    pcm = sample.pcm16()
+    per_chunk = max(2, int(sample.rate * chunk_ms / 1000) * 2)
+    start = time.perf_counter()
+    row["t_send"] = start - t0
+
+    async def expect(ws, kind):
+        while True:
+            msg = await ws.receive()
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                raise ValueError(f"the session closed before {kind}")
+            event = json.loads(msg.data)
+            if event.get("type") == kind:
+                return event
+            if event.get("type") == "error":
+                raise ValueError(f"error before {kind}: {json.dumps(event.get('error', event))[:200]}")
+
+    try:
+        async with await _ws_connect(session, url, row) as ws:
+            await expect(ws, "session.created")
+            await ws.send_str(json.dumps({"event_id": "configure", "type": "session.update",
+                                          "session": {"output_modalities": ["text"]}}))
+            await expect(ws, "session.updated")
+
+            ended = asyncio.get_running_loop().create_future()
+
+            async def send():
+                audio0 = time.perf_counter()
+                for seq, i in enumerate(range(0, len(pcm), per_chunk)):
+                    chunk = pcm[i:i + per_chunk]
+                    if pace > 0:  # a packet leaves once its audio has been spoken
+                        due = audio0 + (i + len(chunk)) / 2 / sample.rate / pace
+                        await asyncio.sleep(max(0.0, due - time.perf_counter()))
+                    await ws.send_str(json.dumps({"event_id": f"audio-{seq}", "type": "input_audio_buffer.append",
+                                                  "audio": base64.b64encode(chunk).decode(), "sglang": {"seq": seq}}))
+                await ws.send_str(json.dumps({"event_id": "end", "type": "sglang.input_audio.end"}))
+                ended.set_result(time.perf_counter())
+
+            sender = asyncio.create_task(send())
+            deltas, times, transcript, end = [], [], None, None
+            try:
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    event = json.loads(msg.data)
+                    kind = event.get("type", "")
+                    if kind == "response.output_text.delta":
+                        deltas.append(event.get("delta", ""))
+                        times.append(time.perf_counter() - start)
+                    elif kind == "response.output_text.done":
+                        transcript, end = event.get("text", ""), time.perf_counter()
+                    elif kind == "sglang.input_audio.drained":
+                        break
+                    elif kind == "error":
+                        row["violations"].append(f"error event: {json.dumps(event.get('error', event))[:200]}")
+                        break
+                if transcript is not None:
+                    await sender
+                    await ws.send_str(json.dumps({"event_id": "close", "type": "session.close"}))
+                    # the server counts the session until about session.closed: a client that
+                    # leaves earlier opens its next one while this one still counts
+                    try:
+                        while True:
+                            msg = await ws.receive(timeout=10)
+                            if msg.type != aiohttp.WSMsgType.TEXT or json.loads(msg.data).get("type") == "session.closed":
+                                break
+                    except asyncio.TimeoutError:
+                        row["violations"].append("no session.closed within 10 s of session.close")
+            finally:
+                if not sender.done():
+                    sender.cancel()
+        if transcript is None:
+            raise ValueError("the session ended without response.output_text.done"
+                             + (f" ({row['violations'][-1]})" if row["violations"] else ""))
+        row.update(ok=True, text=transcript, latency_s=end - ended.result(), first_text_s=times[0] if times else None,
+                   inter_chunk_s=[b - a for a, b in zip(times, times[1:])], rtf=(end - start) / sample.seconds,
+                   deltas_match="".join(deltas) == transcript)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        row["error"] = f"{type(e).__name__}: {e}"
+    row["t_done"] = time.perf_counter() - t0
+    row.setdefault("latency_s", row["t_done"] - row["t_send"])
+    return row
+
+
+REALTIME_PROTOCOLS = {"openai": realtime_session, "sglang": sglang_session}
+
+
 class Client:
-    def __init__(self, base_url: str, model: str, language: str, timeout_s: float, stream: bool = False):
+    def __init__(self, base_url: str, model: str, language: str, timeout_s: float, stream: bool = False,
+                 realtime_protocol: str = "openai"):
+        self.realtime_session = REALTIME_PROTOCOLS[realtime_protocol]
         base = base_url.rstrip("/")
         self.url = base + "/v1/audio/transcriptions"
         self.ws_url = base.replace("http", "ws", 1) + "/v1/realtime?model=" + model
@@ -203,9 +318,35 @@ class Client:
     async def realtime(self, samples: list[Sample], n: int, repeats: int, warmup: int, chunk_ms: float,
                        pace: float) -> list[dict]:
         async def send(s, sample, t0):
-            return await realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
+            return await self.realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
 
         return await self._passes(samples, n, repeats, warmup, send)
+
+    async def mixed(self, samples: list[Sample], files: list[Sample], n: int, uploads: int, repeats: int, warmup: int,
+                    chunk_ms: float, pace: float, lead_s: float = 3.0) -> tuple[list[dict], list[dict], tuple[float, float]]:
+        """realtime() over `samples` while `uploads` requests with `files` stay in flight, from
+        lead_s before the first session until the last one ends. Returns the sessions' rows,
+        the uploads' rows (times on the perf_counter clock) and the sessions' span on it."""
+        stop, up_rows = asyncio.Event(), []
+
+        async def worker(s, w):
+            k = w
+            while not stop.is_set():
+                up_rows.append(await self.one(s, files[k % len(files)], 0.0))
+                k += uploads
+
+        async with self.session() as s:
+            workers = [asyncio.create_task(worker(s, w)) for w in range(uploads)]
+            if uploads:
+                await asyncio.sleep(lead_s)
+            lo = time.perf_counter()
+            try:
+                rows = await self.realtime(samples, n, repeats, warmup, chunk_ms, pace)
+            finally:
+                hi = time.perf_counter()
+                stop.set()
+                await asyncio.gather(*workers)  # the uploads in flight finish
+        return rows, up_rows, (lo, hi)
 
     async def burst(self, samples: list[Sample], n: int, repeats: int) -> list[dict]:
         pick = lambda u, k: samples[(u + k * n) % len(samples)]  # noqa: E731 - users that send together send different samples

@@ -6,7 +6,8 @@
 // RNNT decoder. Predictor: LSTM over the emitted tokens (blank at the start). Joint:
 // relu(joint.enc(frame) + joint.pred(predictor)) -> logits. Greedy: per encoder frame,
 // emit tokens until blank or max_symbols_per_step. The encoder already applied
-// joint.enc. The predictor state only advances on a non-blank token.
+// joint.enc. The predictor state only advances on a non-blank token. Several slots
+// decode together: each predictor and joint graph holds every slot that needs it.
 
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
@@ -15,8 +16,10 @@
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace vwedjat::nemotron_3_5_asr_streaming {
 
@@ -101,6 +104,9 @@ bool is_language_tag(const std::string & piece) {
 
 } // namespace
 
+// GraphRunner keys: the predictor by its batch, the joint network by its frames
+constexpr uint64_t kPredictorKey = 0, kJointKey = uint64_t(1) << 32;
+
 Decoder::Decoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_(gr), slots_(size_t(max_slots)) {
     for (int i = 0; i < max_slots; ++i) reset_slot(i);
 }
@@ -112,77 +118,102 @@ void Decoder::reset_slot(int slot) {
     st.prev = int32_t(s_.p.blank_id);
 }
 
-// LSTM step on st.prev from st.state; the result goes to st.next / st.pred
-void Decoder::predict(Slot & st) {
+// One LSTM step for each slot, on its prev from its state; the results go to its
+// next / pred. B is the batch: one column per slot.
+void Decoder::predict(const std::vector<Slot *> & slots) {
     metrics::Span span("predictor");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
-    const int64_t H = p.pred_hidden;
+    const int64_t H = p.pred_hidden, B = int64_t(slots.size()), n_state = 2 * H * p.pred_layers;
 
-    ggml_context * ctx = gr_.begin();
-    ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
-    ggml_tensor * state = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * H * p.pred_layers);
-    ggml_set_input(tok);
-    ggml_set_input(state);
-
+    // The batch changes from step to step: a graph per size, built and allocated once
+    const uint64_t key = kPredictorKey + uint64_t(B);
     const size_t es = sizeof(float);
-    ggml_tensor * x = ggml_get_rows(ctx, w.embed, tok); // [pred_embd, 1]
-    std::vector<ggml_tensor *> outs;
-    for (uint32_t l = 0; l < p.pred_layers; ++l) {
-        ggml_tensor * h_prev = ggml_view_1d(ctx, state, H, size_t(2 * l) * H * es);
-        ggml_tensor * c_prev = ggml_view_1d(ctx, state, H, size_t(2 * l + 1) * H * es);
-        ggml_tensor * ih = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_ih, x), w.lstm[l].b_ih);
-        ggml_tensor * hh = ggml_add(ctx, ggml_mul_mat(ctx, w.lstm[l].w_hh, h_prev), w.lstm[l].b_hh);
-        ggml_tensor * gates = ggml_add(ctx, ih, hh); // [4H, 1]: i, f, g, o
-        auto gate = [&](int i) { return ggml_cont(ctx, ggml_view_1d(ctx, gates, H, size_t(i) * H * es)); };
-        ggml_tensor * ig = ggml_sigmoid(ctx, gate(0));
-        ggml_tensor * fg = ggml_sigmoid(ctx, gate(1));
-        ggml_tensor * gg = ggml_tanh(ctx, gate(2));
-        ggml_tensor * og = ggml_sigmoid(ctx, gate(3));
-        ggml_tensor * c  = ggml_add(ctx, ggml_mul(ctx, fg, c_prev), ggml_mul(ctx, ig, gg));
-        ggml_tensor * h  = ggml_mul(ctx, og, ggml_tanh(ctx, c));
-        ggml_set_output(h);
-        ggml_set_output(c);
-        outs.push_back(h);
-        outs.push_back(c);
-        x = h;
-    }
-    ggml_tensor * pred = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_pred_w, x), w.joint_pred_b); // [joint_dim, 1]
-    ggml_set_output(pred);
+    PredictorGraph & graph = predictor_graphs_[B];
+    if (!graph.gf || graph.generation != gr_.generation(key)) {
+        ggml_context * ctx = gr_.begin(key, 64 + 32 * size_t(p.pred_layers));
+        ggml_tensor * tok   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_tensor * state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_state, B);
+        ggml_set_input(tok);
+        ggml_set_input(state);
 
-    ggml_cgraph * gf = gr_.graph(pred);
-    for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
-    gr_.alloc(gf);
-    ggml_backend_tensor_set(tok, &st.prev, 0, sizeof(int32_t));
-    ggml_backend_tensor_set(state, st.state.data(), 0, ggml_nbytes(state));
+        // H rows of each column, from row `first`
+        auto rows = [&](ggml_tensor * t, int64_t first) {
+            return ggml_cont(ctx, ggml_view_2d(ctx, t, H, B, t->nb[1], size_t(first) * es));
+        };
+        ggml_tensor * x = ggml_get_rows(ctx, w.embed, tok); // [pred_embd, B]
+        std::vector<ggml_tensor *> outs;
+        for (uint32_t l = 0; l < p.pred_layers; ++l) {
+            ggml_tensor * h_prev = rows(state, int64_t(2 * l) * H);
+            ggml_tensor * c_prev = rows(state, int64_t(2 * l + 1) * H);
+            ggml_tensor * c  = nullptr;
+            ggml_tensor * h  = layers::lstm_cell(ctx, w.lstm[l], x, h_prev, c_prev, &c);
+            ggml_set_output(h);
+            ggml_set_output(c);
+            outs.push_back(h);
+            outs.push_back(c);
+            x = h;
+        }
+        ggml_tensor * pred = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_pred_w, x), w.joint_pred_b); // [joint_dim, B]
+        ggml_set_output(pred);
+
+        ggml_cgraph * gf = gr_.graph(pred);
+        for (ggml_tensor * t : outs) ggml_build_forward_expand(gf, t);
+        gr_.alloc(gf);
+        graph = {gr_.generation(key), gf, tok, state, pred, outs};
+    }
+    ggml_cgraph * gf = graph.gf;
+    ggml_tensor * tok = graph.tok, * state = graph.state, * pred = graph.pred;
+    const std::vector<ggml_tensor *> & outs = graph.outs;
+
+    std::vector<int32_t> toks(static_cast<size_t>(B));
+    for (int64_t b = 0; b < B; ++b) {
+        const Slot & st = *slots[size_t(b)];
+        toks[size_t(b)] = st.prev;
+        ggml_backend_tensor_set(state, st.state.data(), size_t(b * n_state) * es, size_t(n_state) * es);
+    }
+    ggml_backend_tensor_set(tok, toks.data(), 0, ggml_nbytes(tok));
     gr_.compute(gf);
 
-    st.next.resize(st.state.size());
+    std::vector<float> buf(size_t(std::max<int64_t>(H, p.joint_dim) * B));
+    for (Slot * st : slots) st->next.resize(size_t(n_state));
     for (size_t i = 0; i < outs.size(); ++i) {
-        ggml_backend_tensor_get(outs[i], st.next.data() + i * H, 0, size_t(H) * es);
+        ggml_backend_tensor_get(outs[i], buf.data(), 0, ggml_nbytes(outs[i]));
+        for (int64_t b = 0; b < B; ++b) {
+            std::copy_n(buf.begin() + b * H, H, slots[size_t(b)]->next.begin() + std::ptrdiff_t(i) * H);
+        }
     }
-    st.pred.resize(p.joint_dim);
-    ggml_backend_tensor_get(pred, st.pred.data(), 0, ggml_nbytes(pred));
+    ggml_backend_tensor_get(pred, buf.data(), 0, ggml_nbytes(pred));
+    for (int64_t b = 0; b < B; ++b) {
+        slots[size_t(b)]->pred.assign(buf.begin() + b * p.joint_dim, buf.begin() + (b + 1) * p.joint_dim);
+    }
 }
 
-// argmax token of each of n_frames encoder frames against one predictor output
-void Decoder::joint_argmax(const float * enc, int n_frames, const float * pred, int32_t * ids) {
+// argmax token of each of n encoder frames, column i against the predictor output in
+// column i of `pred`
+void Decoder::joint_argmax(const float * enc, const float * pred, int n, int32_t * ids) {
     metrics::Span span("joint");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
 
-    ggml_context * ctx = gr_.begin();
-    ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n_frames);
-    ggml_tensor * g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, p.joint_dim);
-    ggml_set_input(e);
-    ggml_set_input(g);
-    ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
-    ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, n]
-    ggml_tensor * best   = ggml_argmax(ctx, logits);
-    ggml_set_output(best);
-
-    ggml_cgraph * gf = gr_.graph(best);
-    gr_.alloc(gf);
+    const uint64_t key = kJointKey + uint64_t(n);
+    JointGraph & graph = joint_graphs_[n];
+    if (!graph.gf || graph.generation != gr_.generation(key)) {
+        ggml_context * ctx = gr_.begin(key, 64);
+        ggml_tensor * e = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.joint_dim, n);
+        ggml_set_input(e);
+        ggml_set_input(g);
+        ggml_tensor * act    = ggml_relu(ctx, ggml_add(ctx, e, g));
+        ggml_tensor * logits = ggml_add(ctx, ggml_mul_mat(ctx, w.joint_out_w, act), w.joint_out_b); // [vocab, n]
+        ggml_tensor * best   = ggml_argmax(ctx, logits);
+        ggml_set_output(best);
+        ggml_cgraph * gf = gr_.graph(best);
+        gr_.alloc(gf);
+        graph = {gr_.generation(key), gf, e, g, best};
+    }
+    ggml_cgraph * gf = graph.gf;
+    ggml_tensor * e = graph.e, * g = graph.g, * best = graph.best;
     ggml_backend_tensor_set(e, enc, 0, ggml_nbytes(e));
     ggml_backend_tensor_set(g, pred, 0, ggml_nbytes(g));
     gr_.compute(gf);
@@ -209,43 +240,92 @@ bool Decoder::show(Slot & st, int32_t token) const {
     return true;
 }
 
-std::vector<int32_t> Decoder::greedy(int slot, const float * enc, int n_frames) {
-    metrics::Span span("decoder"); // predictor + joint calls of one chunk
+std::vector<std::vector<int32_t>> Decoder::greedy(const std::vector<DecoderInput> & items, int n_frames) {
+    metrics::Span span("decoder"); // predictor + joint calls of one chunk of each item
     const Params & p = s_.p;
-    Slot & st = slots_.at(size_t(slot));
     const int32_t blank = int32_t(p.blank_id);
-    std::vector<int32_t> shown;
-    std::vector<int32_t> ids(static_cast<size_t>(n_frames));
+    const size_t  J = p.joint_dim;
 
-    // With the predictor output fixed, the joint of every remaining frame is
-    // independent: evaluate them at once and skip the leading blanks. A non-blank
-    // changes the predictor, so the next round starts at that frame.
-    int t = 0, symbols = 0;
-    while (t < n_frames) {
-        if (!st.pred_valid) {
-            predict(st);
-            st.pred_valid = true;
+    struct Item {
+        Slot * st;
+        int    t = 0, symbols = 0; // frame reached, tokens emitted at it
+    };
+    std::vector<Item> work;
+    std::vector<bool> taken(slots_.size(), false);
+    for (const DecoderInput & item : items) {
+        if (item.slot < 0 || size_t(item.slot) >= slots_.size()) {
+            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " outside the decoder's " +
+                                     std::to_string(slots_.size()) + " slots");
         }
-        const int remaining = n_frames - t;
-        joint_argmax(enc + size_t(t) * p.joint_dim, remaining, st.pred.data(), ids.data());
-
-        int first = -1;
-        for (int i = 0; i < remaining; ++i) {
-            if (ids[size_t(i)] != blank) { first = i; break; }
+        if (taken[size_t(item.slot)]) {
+            throw std::logic_error("nemotron-3.5-asr-streaming: slot " + std::to_string(item.slot) + " is in the decoder batch twice");
         }
-        if (first < 0) break; // blank to the end of the chunk
+        taken[size_t(item.slot)] = true;
+        work.push_back({&slots_[size_t(item.slot)]});
+    }
+    std::vector<std::vector<int32_t>> shown(items.size());
 
-        if (first > 0) symbols = 0;
-        t += first;
-        const int32_t token = ids[size_t(first)];
-        if (show(st, token)) shown.push_back(token);
+    // Each round: one predictor graph for the items whose last token was not blank, then
+    // one joint graph for the frames every unfinished item has left. With an item's
+    // predictor output fixed, the joint of its remaining frames is independent: all are
+    // evaluated and the leading blanks skipped. A non-blank changes the predictor, so
+    // the item's next round starts at that frame.
+    std::vector<Slot *>  stale;
+    std::vector<size_t>  active;
+    std::vector<float>   enc, pred;
+    std::vector<int32_t> ids;
+    for (;;) {
+        stale.clear();
+        active.clear();
+        for (size_t i = 0; i < work.size(); ++i) {
+            if (work[i].t >= n_frames) continue;
+            active.push_back(i);
+            if (!work[i].st->pred_valid) stale.push_back(work[i].st);
+        }
+        if (active.empty()) break;
+        if (!stale.empty()) {
+            predict(stale);
+            for (Slot * st : stale) st->pred_valid = true;
+        }
 
-        st.prev = token;
-        st.state.swap(st.next); // commit the state the prediction from `prev` produced
-        st.pred_valid = false;
-        if (++symbols >= int(p.max_symbols)) {
-            ++t;
-            symbols = 0;
+        enc.clear();
+        pred.clear();
+        for (const size_t i : active) {
+            const Item & it = work[i];
+            enc.insert(enc.end(), items[i].enc + size_t(it.t) * J, items[i].enc + size_t(n_frames) * J);
+            for (int t = it.t; t < n_frames; ++t) pred.insert(pred.end(), it.st->pred.begin(), it.st->pred.end());
+        }
+        const int n = int(enc.size() / J);
+        ids.resize(size_t(n));
+        joint_argmax(enc.data(), pred.data(), n, ids.data());
+
+        size_t col = 0; // the item's first column
+        for (const size_t i : active) {
+            Item & it = work[i];
+            Slot & st = *it.st;
+            const int remaining = n_frames - it.t;
+            int first = -1;
+            for (int k = 0; k < remaining; ++k) {
+                if (ids[col + size_t(k)] != blank) { first = k; break; }
+            }
+            col += size_t(remaining);
+            if (first < 0) { // blank to the end of the chunk
+                it.t = n_frames;
+                continue;
+            }
+
+            if (first > 0) it.symbols = 0;
+            it.t += first;
+            const int32_t token = ids[col - size_t(remaining) + size_t(first)];
+            if (show(st, token)) shown[i].push_back(token);
+
+            st.prev = token;
+            st.state.swap(st.next); // commit the state the prediction from `prev` produced
+            st.pred_valid = false;
+            if (++it.symbols >= int(p.max_symbols)) {
+                ++it.t;
+                it.symbols = 0;
+            }
         }
     }
     return shown;

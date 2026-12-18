@@ -36,7 +36,9 @@ vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-reque
 python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32  # N requests in flight
 python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
     --mode sustain --concurrency 64,128,256  # N users talking
-python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming</code></pre>
+python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming
+python -m benchmarks --dataset librispeech-clean --mode suite --concurrency 8,16,32,64  # streaming: three tables
+python -m benchmarks --dataset librispeech-clean --mode suite --quick  # the same in about 3 minutes</code></pre>
       <p>Per level: latency p50 / p90 / p95 / p99, RTFx (seconds of audio per second), WER, the share of texts equal
         to the sample transcribed alone, and each stage's batch size and busy share (from <code>/metrics</code>).</p>
       <div class="table-scroll"><table>
@@ -46,6 +48,7 @@ python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8
           <tr><td><code>burst</code></td><td>N requests sent at once, latency includes queueing</td></tr>
           <tr><td><code>sustain</code></td><td>N users talking without pause; the delay from the end of each utterance to its text</td></tr>
           <tr><td><code>realtime</code></td><td>N live sessions over <code>/v1/realtime</code>; end of speech to final text</td></tr>
+          <tr><td><code>suite</code></td><td>A streaming model's three tables in one run: whole files (<code>closed</code>), live sessions (<code>realtime</code>), and <code>--mixed-live</code> live sessions while <code>--uploads</code> whole files stay in flight</td></tr>
         </tbody>
       </table></div>
       <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>

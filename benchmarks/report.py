@@ -91,6 +91,15 @@ def summarize(mode: str, concurrency: int, rows: list[dict], *, sla_s: float, ma
     return level
 
 
+def uploads(in_flight: int, rows: list[dict], window: tuple[float, float]) -> dict:
+    """The files sent next to a level's live sessions: those answered while the sessions ran."""
+    lo, hi = window
+    done = [r for r in rows if lo <= r["t_done"] <= hi]
+    ok = [r for r in done if r["ok"]]
+    return dict(in_flight=in_flight, ok=len(ok), failed=len(done) - len(ok),
+                rtfx=sum(r["seconds"] for r in ok) / (hi - lo) if hi > lo else 0.0)
+
+
 def _f(x, fmt):
     return "-" if x is None else format(x, fmt)
 
@@ -108,3 +117,39 @@ def table(levels: list[dict]) -> str:
             f"| {_f(lv['p99_s'], '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} | {_f(lv['rtf_p90'], '.4f')} | {lv['rtfx']:.1f} | {lv['requests_per_s']:.2f} "
             f"| {lv['wer']:.2%} | {_f(lv['match'], '.1%')} | {batch} | {'yes' if lv['passed'] else 'no'} |")
     return "\n".join(lines)
+
+
+def _rows(head: str, lines: list[str]) -> str:
+    return "\n".join([head, "|" + "---:|" * (head.count("|") - 1)] + lines)
+
+
+def suite_tables(levels: list[dict], alone: dict | None) -> str:
+    """The three tables of --mode suite: whole files, live sessions, live sessions next to uploads."""
+    files = [lv for lv in levels if lv["table"] == "files"]
+    if alone and files:
+        files = [dict(alone, concurrency=1, requests=alone["ok"] + alone["failed"], match=None)] + files
+    out = []
+    if files:
+        out += ["Whole files:", "", _rows(
+            "| in flight | RTFx | latency p50 (s) | p99 (s) | WER | match | ok/requests |",
+            [f"| {lv['concurrency']} | {lv['rtfx']:.1f} | {_f(lv['p50_s'], '.3f')} | {_f(lv['p99_s'], '.3f')} "
+             f"| {lv['wer']:.2%} | {_f(lv['match'], '.1%')} | {lv['ok']}/{lv['requests']} |" for lv in files]), ""]
+
+    def live(lv):
+        return (f"| {_f(lv.get('first_text_p50_s'), '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} "
+                f"| {_f(lv['p50_s'], '.3f')} | {_f(lv['p90_s'], '.3f')} | {_f(lv['p99_s'], '.3f')} "
+                f"| {lv['wer']:.2%} | {lv['ok']}/{lv['requests']} |")
+
+    cols = "first text p50 (s) | p90 (s) | final text p50 (s) | p90 (s) | p99 (s) | WER | ok/requests |"
+    lives = [lv for lv in levels if lv["table"] == "live"]
+    if lives:
+        out += ["Live sessions at the pace of speech (first text: from the start of a session; final text: from "
+                "the end of its audio):", "", _rows("| sessions | " + cols, [f"| {lv['concurrency']} " + live(lv) for lv in lives]), ""]
+    mixed = [lv for lv in levels if lv["table"] == "mixed"]
+    if mixed:
+        out += [f"{mixed[0]['concurrency']} live sessions next to whole files in flight (first text later: "
+                "than the same recording without files, median):", "",
+                _rows("| files in flight | files RTFx | first text later (s) | " + cols,
+                      [f"| {lv['uploads']['in_flight']} | {_f(lv['uploads']['rtfx'] if lv['uploads']['in_flight'] else None, '.1f')} "
+                       f"| {_f(lv.get('first_text_later_p50_s'), '+.3f')} " + live(lv) for lv in mixed]), ""]
+    return "\n".join(out[:-1])

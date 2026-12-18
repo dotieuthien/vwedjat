@@ -86,7 +86,8 @@ struct ScheduleBatch {
 struct SchedulerParams {
     int     max_slots       = 64;   // requests alive at once (states in memory)
     int     max_batch_seqs  = 16;   // items per batch
-    int64_t max_batch_units = 4096; // units per batch
+    int64_t max_batch_units = 0;    // Simple, Omni, StreamingVocoder: units per batch, 0 = no limit;
+                                    // a model sets it for a stage whose batch cost grows with its units
     int64_t chunk           = 1;    // Session, StreamingVocoder: units per step
     int64_t first_chunk     = 0;    // StreamingVocoder: first step, 0 = same as chunk
     int64_t prefill_chunk   = 512;  // Omni: max prefill units per request per step

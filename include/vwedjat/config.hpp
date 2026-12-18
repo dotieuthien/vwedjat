@@ -3,7 +3,7 @@
 // Pipeline configuration (sglang_omni/config/schema.py): the stages of a model,
 // how each one batches, and how they connect.
 //
-//   nemotron-3.5-asr-streaming:  asr [session]
+//   nemotron-3.5-asr-streaming: features [session] -> encoder [nemotron_frames] -> decoder [session]
 //   cosyvoice-3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
 //   zipformer-asr-streaming:    asr [session]
 //   zipformer-asr-offline:      encoder [zipformer_padded] -> decoder [simple]

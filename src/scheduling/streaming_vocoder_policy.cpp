@@ -23,13 +23,14 @@ Clock::duration StreamingVocoderPolicy::select(const std::vector<const Request *
         return a->last_step < b->last_step;
     });
 
-    int64_t budget = params_.max_batch_units;
+    const bool limited = params_.max_batch_units > 0;
+    int64_t    budget  = params_.max_batch_units;
     for (const Request * r : ready) {
         if (int(out.items.size()) >= params_.max_batch_seqs) {
             break;
         }
         const int64_t n = std::min(chunk_of(r), r->n_pending);
-        if (n > budget && !out.empty()) {
+        if (limited && n > budget && !out.empty()) {
             break;
         }
         out.items.push_back({r->id, r->slot, Phase::Prefill, r->n_past, n});

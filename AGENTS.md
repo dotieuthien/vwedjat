@@ -16,6 +16,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 
 - Configure hangs at `GGML_MACHINE_SUPPORTS_...`: add `-DGGML_NATIVE=OFF`.
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
+- CUDA builds replay recorded graphs (CUDA graphs). `-DGGML_CUDA_GRAPHS=OFF` at configure or
+  `GGML_CUDA_DISABLE_GRAPHS=1` at run time turns it off; `GGML_CUDA_GRAPH_DEBUG=1` logs what is recorded.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
   the Hugging Face cache (`~/.cache/huggingface/hub`). The real-checkpoint tests load every
   weight of both formats and compare them:
@@ -28,16 +30,26 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   VWEDJAT_TEST_NEMOTRON_SAFETENSORS=$D VWEDJAT_TEST_NEMOTRON_WAV=speech.wav ctest --preset cpu-debug
   ```
 
-  Other Nemotron GGUFs on Hugging Face use other schemas and do not load.
+  The tests that run the model need a GPU (they take minutes on a CPU): they use the first
+  GPU, or `VWEDJAT_TEST_NEMOTRON_DEVICE=<name from vwedjat devices>`, and are skipped without
+  one. The weight comparison runs anywhere. Other Nemotron GGUFs on Hugging Face use other
+  schemas and do not load.
+
+  Parakeet TDT has the same tests under `VWEDJAT_TEST_PARAKEET` (the `.gguf`),
+  `VWEDJAT_TEST_PARAKEET_SAFETENSORS` (the folder), `VWEDJAT_TEST_PARAKEET_WAV`,
+  `VWEDJAT_TEST_PARAKEET_TEXT` and `VWEDJAT_TEST_PARAKEET_DEVICE`, with the files of
+  `nvidia/parakeet-tdt-0.6b-v3`.
 
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
-  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model.
+  `StagePayload`, `Scheduler`, `BatchPolicy`). Stage names match the sglang-omni model,
+  unless a model is split into more stages than there (Nemotron: `features`, `encoder`, `decoder`).
 - C++17; no warnings under `-Wall -Wextra -Wpedantic` (GCC, Clang), and it must also
   build with MSVC (CI covers Windows).
 - Errors: `std::runtime_error` for bad input and checkpoints, `std::logic_error` for code
-  not implemented yet. Messages name the file, the tensor or key, and both values.
+  not implemented yet and for a caller that breaks a contract (a bug, not bad data).
+  Messages name the file, the tensor or key, and both values.
 - Unfinished code is `// TODO: <what is missing>`.
 - Measure with the framework, not ad hoc timers: time model steps with `metrics::Span`
   (`<vwedjat/metrics.hpp>`), and report numbers from `vwedjat bench`. New runtime metrics
@@ -47,7 +59,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - The engine takes and returns mono float PCM. WAV and HTTP stay in `src/serve/`.
 - Every change keeps `ctest` green and adds tests next to the feature
   (`tests/test_<area>.cpp`). Tests that need a real checkpoint are skipped unless a
-  `VWEDJAT_TEST_*` variable names it.
+  `VWEDJAT_TEST_*` variable names it, and those that run the model are also skipped
+  unless there is a GPU.
 - A block shared by two models moves to `src/layers/`.
 
 ## Models and weights
@@ -102,9 +115,24 @@ Causes of wrong results found so far. Add one whenever you find another.
 
 - **Nemotron `conv.batch_norm.*` is a LayerNorm** (`asr.encoder.conv_norm = layer_norm`):
   weight and bias only, no running statistics.
+- **Parakeet's `conv.batch_norm.*` is a BatchNorm** (`asr.encoder.conv_norm = batch_norm`), with
+  running statistics: at load it is folded into a scale and a shift per channel.
+- **An utterance's mel frames** are `samples / hop` for Parakeet: the centered STFT gives one
+  more frame, which the reference leaves out of the length, of the normalization and of the encoder.
+- **A graph input no node reads gets no memory**: `ggml_backend_tensor_set` on it aborts. Create a
+  mask input only in the graphs that use it.
+- **CUDA toolkit and runtime must be the same version.** Configured with one toolkit's `nvcc`
+  and without `CUDAToolkit_ROOT`, CMake can link another version's `libcudart` (the system's):
+  the build succeeds and every softmax then fails with `CUDA error: invalid argument`. `ldd
+  libggml-cuda.so` shows which runtime is loaded.
 - **Planar Q8.** A converter can store encoder Q8_0 tensors in a planar layout for custom
   CUDA kernels: same type tag, different bytes. Only `asr.encoder.q8_layout = block_q8_0`
   works with stock ggml.
+- **The CPU and CUDA quantize activations for quantized weights.** ggml's `mul_mat` with a
+  Q8 weight rounds the other operand to 8 bits per block of 32 (CPU, and CUDA's `mmq` /
+  `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
+  can move an encoder output, by a few percent or for one chunk by half, and change a
+  borderline word. Float weights do not: compare tensors there.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.

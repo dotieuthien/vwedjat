@@ -9,6 +9,9 @@ the realtime WebSocket.
     python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \\
         --mode sustain --concurrency 32,64,128,256
     python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 1,8,32   # streaming models
+    python -m benchmarks --dataset librispeech-clean --mode suite --concurrency 8,16,32,64  # streaming models:
+        # whole files, live sessions, and live sessions next to whole files, a table each
+    python -m benchmarks --dataset librispeech-clean --mode suite --quick   # the same tables in about 3 minutes
 
 Per level of --concurrency: latency (p50/p90/p95/p99), RTF, RTFx (seconds of audio done per
 second), corpus WER, the share of texts equal to the same sample transcribed alone, latency
@@ -63,9 +66,18 @@ def main() -> int:
     data.add_argument("--shuffle", type=int, metavar="SEED", help="shuffle the set before --max-samples")
     data.add_argument("--language", help="sent with each request (default: the set's)")
     load = ap.add_argument_group("load")
-    load.add_argument("--mode", choices=["closed", "burst", "sustain", "realtime"], default="closed")
-    load.add_argument("--concurrency", default="1,8,32", help="requests in flight (closed) or users, swept in order")
-    load.add_argument("--repeats", type=int, help="closed: passes over the set (default 3); burst: rounds (default 5)")
+    load.add_argument("--mode", choices=["closed", "burst", "sustain", "realtime", "suite"], default="closed")
+    load.add_argument("--concurrency", help="requests in flight (closed) or users, swept in order (default 1,8,32)")
+    load.add_argument("--quick", action="store_true",
+                      help="suite, to compare two builds while working: 100 samples, files at 8 and 64 in flight, 1 and 32 "
+                           "live sessions, --mixed-live next to 32 files, one sample a session; options given still count")
+    load.add_argument("--repeats", type=int,
+                      help="closed: passes over the set (default 3); burst: rounds (default 5); suite: default 1")
+    load.add_argument("--live", help="suite: live sessions, swept in order (default: 1 and --concurrency)")
+    load.add_argument("--uploads", help="suite: whole files in flight next to --mixed-live sessions (default 1,8,32)")
+    load.add_argument("--mixed-live", type=int, default=16, help="suite: live sessions of the table with --uploads")
+    load.add_argument("--tables", default="files,live,mixed",
+                      help="suite: the tables to measure, e.g. mixed for a server whose other two are known")
     load.add_argument("--warmup-requests", type=int, help="closed: untimed requests before each level (default N)")
     load.add_argument("--duration", type=float, default=60.0, help="sustain: seconds per level")
     load.add_argument("--warmup", type=float, default=10.0, help="sustain: seconds not counted at the start")
@@ -74,6 +86,8 @@ def main() -> int:
     load.add_argument("--stream", action="store_true", help="closed, burst, sustain: ask for server-sent events")
     load.add_argument("--chunk-ms", type=float, default=100.0, help="realtime: audio per packet")
     load.add_argument("--pace", type=float, default=1.0, help="realtime: speed of the audio, x real time (0: no pause)")
+    load.add_argument("--realtime-protocol", choices=["openai", "sglang"], default="openai",
+                      help="realtime: the OpenAI transcription session, or SGLang-Omni's native session")
     gate = ap.add_argument_group("pass")
     gate.add_argument("--sla", type=float, default=1.0, help="P90 latency / delay, seconds")
     gate.add_argument("--max-reject", type=float, default=0.01)
@@ -82,6 +96,15 @@ def main() -> int:
                     help="skip the first pass that transcribes every sample alone (no `match`)")
     ap.add_argument("--out", help="output folder (default bench-results/<model>/<dataset>-<mode>-<time>)")
     a = ap.parse_args()
+    if a.quick and a.mode != "suite":
+        ap.error("--quick goes with --mode suite")
+    tables = a.tables.split(",")
+    if set(tables) - {"files", "live", "mixed"}:
+        ap.error("--tables takes files, live and mixed")
+    quick = dict(concurrency="8,64", live="1,32", uploads="32", max_samples=100) if a.quick else {}
+    for k, v in dict(dict(concurrency="1,8,32", uploads="1,8,32"), **quick).items():
+        if getattr(a, k) is None:
+            setattr(a, k, v)
 
     info, deadline = server.models(a.base_url), time.monotonic() + a.wait
     while info is None and time.monotonic() < deadline:  # a server that is still loading
@@ -92,7 +115,15 @@ def main() -> int:
             ap.error(f"no model listed at {a.base_url}/v1/models; pass --model")
         a.model = info["data"][0]["id"]
     levels = [int(x) for x in a.concurrency.split(",")]
-    repeats = a.repeats or (5 if a.mode == "burst" else 3)
+    repeats = a.repeats or (5 if a.mode == "burst" else 1 if a.mode == "suite" else 3)
+    # (table, mode, level, whole files in flight); a live level takes as long as its audio, so
+    # it sends 8 samples to one session and 32 + 2 N to N (--quick: 4, and one a session)
+    plan = [("files" if a.mode == "suite" else None, "closed" if a.mode == "suite" else a.mode, n, None) for n in levels]
+    if a.mode == "suite":
+        plan = plan if "files" in tables else []
+        plan += [("live", "realtime", n, None) for n in ([int(x) for x in a.live.split(",")] if a.live else [1] + levels)]
+        plan += [("mixed", "realtime", a.mixed_live, u) for u in [0] + [int(x) for x in a.uploads.split(",")]]
+        plan = [x for x in plan if x[0] in tables]
     language = a.language or datasets.DATASETS[a.dataset].language
     out = Path(a.out or f"bench-results/{a.model.replace('/', '_')}/{a.dataset}-{a.mode}-{time.strftime('%Y%m%d-%H%M%S')}")
     out.mkdir(parents=True, exist_ok=True)
@@ -103,7 +134,7 @@ def main() -> int:
     secs = [s.seconds for s in samples]
     print(f"{a.dataset}: {len(samples)} samples, {min(secs):.1f}-{max(secs):.1f} s (mean {sum(secs) / len(secs):.1f} s); "
           f"{a.model} at {a.base_url}; mode {a.mode}", flush=True)
-    client = Client(a.base_url, a.model, language, a.timeout, a.stream)
+    client = Client(a.base_url, a.model, language, a.timeout, a.stream, a.realtime_protocol)
 
     results = dict(
         options=vars(a), dataset=dict(name=a.dataset, **vars(datasets.DATASETS[a.dataset]), samples=len(samples),
@@ -112,41 +143,59 @@ def main() -> int:
         levels=[])
 
     alone = None
-    if not a.no_reference:  # every sample alone, one at a time, in one request: the texts `match` compares with
+    if not a.no_reference and any(x[1] == "closed" for x in plan):  # every sample alone, one at a time, in one request: the texts `match` compares with
         rows = asyncio.run(Client(a.base_url, a.model, language, a.timeout).closed(samples, 1, 1, warmup=1))
         report.score_rows(rows, refs, None)
         alone = {r["id"]: r["text"] for r in rows if r["ok"]}
         ref_level = report.summarize("closed", 1, rows, sla_s=a.sla, max_reject=a.max_reject)
-        results["alone"] = {k: ref_level[k] for k in ("ok", "failed", "wer", "wer_below_50", "p50_s", "p90_s", "rtfx")}
+        results["alone"] = {k: ref_level[k] for k in ("ok", "failed", "wer", "wer_below_50", "p50_s", "p90_s", "p99_s", "rtfx")}
         print(f"alone: {ref_level['ok']}/{len(samples)} ok, WER {ref_level['wer']:.2%}, "
               f"latency P50 {report._f(ref_level['p50_s'], '.3f')} s, RTFx {ref_level['rtfx']:.1f}", flush=True)
 
-    failed = False
+    failed, stopped, first_alone = False, set(), {}
     with server.GpuMonitor() as gpu, (out / "requests.jsonl").open("w") as f:
-        for n in levels:
+        for tab, mode, n, uploads in plan:
+            if tab in stopped:
+                continue
+            live = samples[:max(4, n) if a.quick else 8 if n == 1 else 32 + 2 * n] if tab in ("live", "mixed") else samples
+            warm = a.warmup_requests if a.warmup_requests is not None else 0 if a.mode == "suite" else n
             before, c0, t0 = server.scrape(a.base_url), cpu_s(), time.perf_counter()
-            if a.mode == "closed":
-                rows = asyncio.run(client.closed(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n))
-            elif a.mode == "burst":
+            up = None
+            if uploads is not None:
+                rows, up_rows, window = asyncio.run(client.mixed(live, samples, n, uploads, repeats, warm, a.chunk_ms, a.pace))
+                up = report.uploads(uploads, up_rows, window)
+            elif mode == "closed":
+                rows = asyncio.run(client.closed(samples, n, repeats, warm))
+            elif mode == "burst":
                 rows = asyncio.run(client.burst(samples, n, repeats))
-            elif a.mode == "realtime":
-                rows = asyncio.run(client.realtime(samples, n, repeats, a.warmup_requests if a.warmup_requests is not None else n,
-                                                   a.chunk_ms, a.pace))
+            elif mode == "realtime":
+                rows = asyncio.run(client.realtime(live, n, repeats, warm, a.chunk_ms, a.pace))
             else:
                 rows = asyncio.run(client.sustain(samples, n, a.duration, a.warmup, a.seed))
             t1, c1, after = time.perf_counter(), cpu_s(), server.scrape(a.base_url)
 
-            report.score_rows(rows, refs, alone)
-            level = report.summarize(a.mode, n, rows, sla_s=a.sla, max_reject=a.max_reject)
+            report.score_rows(rows, refs, alone if mode == "closed" else None)
+            level = report.summarize(mode, n, rows, sla_s=a.sla, max_reject=a.max_reject)
             # server counters and the client's CPU cover the whole level, warm-up included
             level.update(server=server.delta(before, after, t1 - t0), gpu=gpu.between(t0, t1),
                          client_cpu_cores=(c1 - c0) / (t1 - t0))
+            if tab:
+                level["table"] = tab
+            if up is not None:
+                level["uploads"] = up
+                firsts = {r["id"]: r["first_text_s"] for r in rows if r["ok"] and r.get("first_text_s") is not None}
+                if uploads == 0:
+                    first_alone = firsts
+                later = [t - first_alone[i] for i, t in firsts.items() if i in first_alone]
+                level["first_text_later_p50_s"] = report.q(later, 50) if uploads else None
             results["levels"].append(level)
             for r in rows:
-                f.write(json.dumps(dict(r, concurrency=n, ref_text=refs[r["id"]]), ensure_ascii=False) + "\n")
+                f.write(json.dumps(dict(r, concurrency=n, ref_text=refs[r["id"]], **({"table": tab} if tab else {}),
+                                        **({"uploads": uploads} if uploads is not None else {})), ensure_ascii=False) + "\n")
             (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
 
-            print(f"{a.mode} c={n}: {level['ok']}/{level['requests']} ok, {level['failed']} failed, "
+            print(f"{mode} c={n}{'' if uploads is None else f' next to {uploads} files'}: "
+                  f"{level['ok']}/{level['requests']} ok, {level['failed']} failed, "
                   f"{level['rejected']} rejected | {level['metric']} P50 {report._f(level['p50_s'], '.3f')} "
                   f"P90 {report._f(level['p90_s'], '.3f')} P99 {report._f(level['p99_s'], '.3f')} | "
                   f"RTFx {level['rtfx']:.1f} | WER {level['wer']:.2%} match {report._f(level['match'], '.1%')} | "
@@ -155,15 +204,24 @@ def main() -> int:
                 print(f"  errors: {level['errors']}", flush=True)
             if level.get("violations"):
                 print(f"  {level['violations']} protocol violations, see requests.jsonl", flush=True)
-            failed |= level["failed"] > 0
+            if up and up["failed"]:
+                print(f"  {up['failed']} of the files next to the sessions failed", flush=True)
+            failed |= level["failed"] > 0 or bool(up and up["failed"])
             if level["failed"] or level["reject_rate"] > 0.5 or (level["p90_s"] or math.inf) > a.stop * a.sla:
                 print(f"stop: c={n} failed, was mostly rejected, or P90 > {a.stop:g} x {a.sla:g} s", flush=True)
-                break
+                if tab is None:
+                    break
+                stopped.add(tab)  # the other tables still run
 
+    (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
+    print()
+    if a.mode == "suite":
+        print(report.suite_tables(results["levels"], results.get("alone")))
+        print(f"\nresults: {out}")
+        return 1 if failed else 0
     passed = [lv["concurrency"] for lv in results["levels"] if lv["passed"]]
     results["max_concurrency_passed"] = max(passed, default=None)
     (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
-    print()
     print(report.table(results["levels"]))
     print(f"\nmax {'users' if a.mode != 'closed' else 'concurrency'} with P90 <= {a.sla:g} s: "
           f"{results['max_concurrency_passed']}\nresults: {out}")

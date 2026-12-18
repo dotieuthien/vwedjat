@@ -7,7 +7,8 @@
 // A model picks a default policy per stage with StageConfig::scheduler, or brings its
 // own through Model::create_batch_policy(), e.g. to wait a few milliseconds for a
 // fuller batch, to group requests by shape, or to cap the batch at the sizes a graph
-// was captured for:
+// was captured for. A shape the policy cannot see in a Request (it depends on state
+// the runner keeps) is grouped by the runner instead, inside run_batch():
 //
 //     class MyPolicy : public BatchPolicy {
 //         const char * name() const override { return "my_model"; }

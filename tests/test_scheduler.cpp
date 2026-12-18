@@ -32,7 +32,48 @@ static void test_simple() {
     CHECK(s->pop_done().size() == 1);
 }
 
-// ASR: one chunk per stream per step, round-robin, same-length chunks only
+// max_batch_units is off unless a stage sets it
+static void test_unit_limit_is_opt_in() {
+    for (const int64_t limit : {int64_t(0), int64_t(4)}) {
+        SchedulerParams p;
+        p.max_batch_units = limit;
+        auto s = make_scheduler(SchedulerKind::Simple, p);
+        const RequestId a = s->submit();
+        const RequestId b = s->submit();
+        s->push_input(a, 5000, /*close=*/true);
+        s->push_input(b, 5000, /*close=*/true);
+
+        ScheduleBatch batch;
+        CHECK(s->next_batch(batch));
+        CHECK(batch.items[0].id == a && batch.items[0].n_units == 5000); // the first request always runs
+        CHECK(batch.items.size() == (limit == 0 ? 2u : 1u));
+    }
+
+    // Omni without a limit: prefill is bounded by prefill_chunk and max_batch_seqs only
+    SchedulerParams p;
+    p.prefill_chunk = 3000;
+    auto s = make_scheduler(SchedulerKind::Omni, p);
+    const RequestId a = s->submit();
+    const RequestId b = s->submit();
+    s->push_input(a, 5000, /*close=*/true);
+    s->push_input(b, 5000, /*close=*/true);
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 2 && batch.items[0].n_units == 3000 && batch.items[1].n_units == 3000);
+
+    // StreamingVocoder without a limit
+    SchedulerParams v;
+    v.chunk = 3000;
+    auto sv = make_scheduler(SchedulerKind::StreamingVocoder, v);
+    const RequestId c = sv->submit();
+    const RequestId d = sv->submit();
+    sv->push_input(c, 3000);
+    sv->push_input(d, 3000);
+    CHECK(sv->next_batch(batch));
+    CHECK(batch.items.size() == 2);
+}
+
+// ASR: one chunk per stream per step, round-robin, whatever the chunks' lengths
 static void test_session() {
     SchedulerParams p;
     p.chunk          = 4;
@@ -53,17 +94,20 @@ static void test_session() {
     CHECK(batch.items[1].id == b);
     s->commit(batch);
 
-    // c becomes ready once closed; it waited longest, and its 3 frames do not batch with a's 4
+    // c becomes ready once closed; it waited longest, and its 3 frames batch with a's 4
     s->push_input(c, 0, /*close=*/true);
     CHECK(s->next_batch(batch));
-    CHECK(batch.items.size() == 1 && batch.items[0].id == c && batch.items[0].n_units == 3);
+    CHECK(batch.items.size() == 2);
+    CHECK(batch.items[0].id == c && batch.items[0].n_units == 3);
+    CHECK(batch.items[1].id == a && batch.items[1].pos == 4 && batch.items[1].n_units == 4);
     s->commit(batch);
 
     // c's input is consumed: Decode items flush it until the runner finishes it
     CHECK(s->pop_done().empty());
+    s->push_input(a, 4);
     CHECK(s->next_batch(batch));
     CHECK(batch.items.size() == 2);
-    CHECK(batch.items[0].id == a && batch.items[0].pos == 4);
+    CHECK(batch.items[0].id == a && batch.items[0].pos == 8);
     CHECK(batch.items[1].id == c && batch.items[1].phase == Phase::Decode && batch.items[1].n_units == 1);
     s->finish(c);
     s->commit(batch);
@@ -81,6 +125,27 @@ static void test_session() {
     s->finish(d);
     s->commit(batch);
     CHECK(s->pop_done().size() == 1);
+}
+
+// Sessions: a chunk larger than max_batch_units does not keep streams out of a batch
+static void test_session_ignores_unit_budget() {
+    SchedulerParams p;
+    p.chunk           = 8;
+    p.max_batch_units = 4;
+    auto s = make_scheduler(SchedulerKind::Session, p);
+
+    const RequestId a = s->submit();
+    const RequestId b = s->submit();
+    const RequestId c = s->submit();
+    s->push_input(a, 8);
+    s->push_input(b, 8);
+    s->push_input(c, 8);
+
+    ScheduleBatch batch;
+    CHECK(s->next_batch(batch));
+    CHECK(batch.items.size() == 3);
+    CHECK(batch.items[0].id == a && batch.items[1].id == b && batch.items[2].id == c);
+    CHECK(batch.items[0].n_units == 8 && batch.n_units() == 24);
 }
 
 // TTS LLM: decode one token each first, then chunked prefill
@@ -245,7 +310,9 @@ static void test_broken_policy() {
 
 int main() {
     test_simple();
+    test_unit_limit_is_opt_in();
     test_session();
+    test_session_ignores_unit_budget();
     test_omni();
     test_streaming_vocoder();
     test_slots();

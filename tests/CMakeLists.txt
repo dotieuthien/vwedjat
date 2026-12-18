@@ -15,6 +15,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_nemotron PRIVATE vwedjat_serve)
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_parakeet "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_parakeet PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/parakeet_tdt_asr_offline
+if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
+    target_link_libraries(test_parakeet PRIVATE vwedjat_serve)
+    target_compile_definitions(test_parakeet PRIVATE VWEDJAT_TEST_HAS_WAV)
+endif()
 vwedjat_test(test_zipformer)
 target_include_directories(test_zipformer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zipformer_asr_offline
 if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
@@ -22,8 +28,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
     target_compile_definitions(test_zipformer PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
+vwedjat_test(test_graph)
+target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/cpu.hpp
 
 if (TARGET vwedjat_serve) # server-side code: WAV
     add_executable(test_audio test_audio.cpp)

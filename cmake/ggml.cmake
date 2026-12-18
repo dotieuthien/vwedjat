@@ -20,6 +20,9 @@ endif()
 
 set(GGML_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
 set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+# Our graphs are thousands of small operations: launching them one by one costs more than
+# computing them. A CUDA graph replays a whole graph at once. -DGGML_CUDA_GRAPHS=OFF turns it off.
+set(GGML_CUDA_GRAPHS_DEFAULT ON)
 
 if (VWEDJAT_GGML_SOURCE_DIR)
     message(STATUS "vwedjat: ggml from ${VWEDJAT_GGML_SOURCE_DIR}")
