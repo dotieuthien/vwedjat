@@ -139,7 +139,7 @@ public:
                 if (!starts) out[i].finished = true; // no text at all
             }
             // TODO: the voice of the request ("voice"), once stages read request.params
-            if (starts) segments.push_back({item.slot, &texts[i], s_.voices.at(0).latents.data()});
+            if (starts) segments.push_back({item.slot, &texts[i], nullptr, /*preset =*/ 0});
         }
         engine_->begin(segments);
 

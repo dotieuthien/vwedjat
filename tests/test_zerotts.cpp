@@ -265,6 +265,46 @@ static void test_engine(const std::string & path) {
         engine.begin(std::vector<Engine::Segment>{});                                                     // none: nothing
     }
 
+    // A voice of the checkpoint by its index: what its latents give, the first time (run,
+    // and kept) and after (copied), alone and beside other segments, at <soa> and at the
+    // position after a frame, which attends to the voice's positions.
+    {
+        const std::vector<float> & one = l->s.voices.at(0).latents, & two = l->s.voices.at(1).latents;
+        CHECK(one != two);
+        std::vector<float> draws(p.num_codebooks, 0.5f);
+        std::vector<int32_t> frame(p.num_codebooks);
+        auto after_a_frame = [&](int slot) {
+            engine.frame(slot, true, Sampling{}, 0.5f, draws.data(), frame.data());
+            engine.advance(slot, frame.data());
+            return engine.hidden(slot);
+        };
+        const std::vector<float> h_one = first_hidden(text_a, one), h_one_next = after_a_frame(0);
+        const std::vector<float> h_two = first_hidden(text_b, two);
+        for (int pass = 0; pass < 2; ++pass) { // run, then copied
+            engine.begin({{0, &text_a, nullptr, 0}});
+            CHECK(engine.hidden(0) == h_one);
+            CHECK(after_a_frame(0) == h_one_next);
+        }
+        engine.begin({{1, &text_a, nullptr, 0}, {0, &text_b, nullptr, 1}}); // copied beside a first use
+        CHECK(max_abs_diff(engine.hidden(1), h_one) < 1e-5 && max_abs_diff(engine.hidden(0), h_two) < 1e-5);
+        CHECK(max_abs_diff(after_a_frame(1), h_one_next) < 1e-5);
+        engine.begin({{0, &text_b, nullptr, 1}, {1, &text_a, one.data()}}); // copied beside latents
+        CHECK(max_abs_diff(engine.hidden(0), h_two) < 1e-5 && max_abs_diff(engine.hidden(1), h_one) < 1e-5);
+
+        // latents or a voice of the checkpoint, not both and not neither
+        auto refused = [&](const Engine::Segment & segment) {
+            try {
+                engine.begin({segment});
+            } catch (const std::logic_error &) {
+                return true;
+            }
+            return false;
+        };
+        CHECK(refused({0, &text_a, nullptr, 2}));
+        CHECK(refused({0, &text_a, one.data(), 0}));
+        CHECK(refused({0, &text_a, nullptr, -1}));
+    }
+
     // two slots a frame at a time each: every slot's frames as when it runs alone. The
     // depth decoder's cache is one for all slots, the decoder's caches are a slot's own.
     const auto ref_b = generate(engine, 1, p, text_b, voice_b, 11, 12);
@@ -533,6 +573,19 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     GraphRunner gr(device);
     Engine engine(l->s, gr, 1);
     const size_t K = p.num_codebooks, n_want = want.size() / K;
+
+    // A voice of the checkpoint by its index gives what its latents give, the first time
+    // (run, and kept) and after (copied): the same operations on the same device.
+    for (size_t v = 0; v < l->s.voices.size(); ++v) {
+        engine.begin(0, ids, l->s.voices[v].latents.data());
+        const std::vector<float> by_latents = engine.hidden(0);
+        for (int pass = 0; pass < 2; ++pass) {
+            engine.begin({{0, &ids, nullptr, int(v)}});
+            CHECK(engine.hidden(0) == by_latents);
+        }
+    }
+    std::printf("zerotts: on %s, the %zu voices of the checkpoint by index: the hidden state of their latents\n",
+                ggml_backend_dev_name(device), l->s.voices.size());
 
     // on another device, the CPU beside it: the hidden state after every position
     const bool on_cpu = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
