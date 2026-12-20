@@ -396,14 +396,18 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 // OpenAI's Realtime transcription over a WebSocket, the part a live microphone needs:
 //   client  input_audio_buffer.append {audio: base64 PCM16}, or a binary frame of raw
 //           PCM16; input_audio_buffer.commit when the speaker is done; session.update
-//   server  transcription_session.created; ...updated, the session as it is (nothing a
-//           client sets is applied yet); conversation.item.input_audio_transcription.delta
-//           as text is decoded; ...completed with the whole transcript; error
+//   server  transcription_session.created; ...updated, the session as it is;
+//           conversation.item.input_audio_transcription.delta as text is decoded;
+//           ...completed with the whole transcript; error
+// A session.update sets the language of the audio, session.audio.input.transcription.language
+// (session.input_audio_transcription.language of the older transcription sessions): the
+// request's "language" parameter, which the model reads. The request is opened with the
+// first audio, so the language is set before it and cannot change after.
 // Every server event has an event_id; an error names the client event it answers. A
 // request error (a bad event) leaves the session open; a server error (busy, the model
 // failed) ends it. PCM16 is mono at the model's sample rate (session.created says which),
 // not OpenAI's 24 kHz, as the server does not resample yet. One utterance per connection.
-// TODO: several utterances per connection (server VAD), and language / prompt in session.update
+// TODO: several utterances per connection (server VAD), and the prompt in session.update
 void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
     std::atomic<uint64_t> next_event{0};
     auto send = [&](json event) { // from this thread and the one below
@@ -428,14 +432,17 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         ws.close();
         return;
     }
-    Client &          client  = *m->client;
-    const std::string id      = client.open_session();
-    const std::string item    = "item_" + id;
-    const json        session = {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}};
+    Client & client  = *m->client;
+    json     session = {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}};
     send({{"type", "transcription_session.created"}, {"session", session}});
 
+    std::string language; // of the audio, from a session.update; empty: the model's choice
+    std::string id;       // the request, once it is open
+    std::thread out;
+
     // text goes out as it is decoded, while audio keeps coming in
-    std::thread out([&] {
+    auto send_text = [&] {
+        const std::string item = "item_" + id;
         std::string text;
         for (;;) {
             const StreamItem it = client.recv(id);
@@ -456,13 +463,43 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
                 break;
             }
         }
-    });
+    };
+    // The request is opened with the first audio: its parameters are those the session
+    // has then.
+    auto open = [&] {
+        if (!id.empty()) return;
+        OmniRequest request;
+        if (!language.empty()) request.params["language"] = language;
+        id  = client.open_session(request);
+        out = std::thread(send_text);
+    };
 
     auto append = [&](std::vector<float> pcm) {
         if (pcm.empty()) return;
+        open();
         StagePayload chunk;
         chunk.pcm = std::move(pcm);
         client.append_session(id, chunk);
+    };
+    // the language a session.update gives, if it gives one
+    auto update_language = [&](const json & event) {
+        static const char * const kPaths[] = {"/session/audio/input/transcription/language",
+                                              "/session/input_audio_transcription/language"};
+        for (const char * path : kPaths) {
+            const json::json_pointer at(path);
+            if (!event.contains(at)) continue;
+            const json & value = event.at(at);
+            if (!value.is_null() && !value.is_string()) throw ProtocolError("'language' must be a string", "language", "invalid_event");
+            const std::string wanted = value.is_null() ? "" : value.get<std::string>();
+            if (wanted == language) continue;
+            if (!id.empty()) {
+                throw ProtocolError("the language of a session cannot change once audio has been sent", "language",
+                                    "cannot_update_language");
+            }
+            language = wanted;
+            if (language.empty()) session.erase("input_audio_transcription");
+            else                  session["input_audio_transcription"] = {{"language", language}};
+        }
     };
     std::string msg;
     bool committed = false;
@@ -500,6 +537,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
             } else if (type == "input_audio_buffer.commit") {
                 committed = true;
             } else if (type == "session.update" || type == "transcription_session.update") {
+                update_language(event);
                 send({{"type", type == "session.update" ? "session.updated" : "transcription_session.updated"},
                       {"session", session}});
             } else {
@@ -511,8 +549,11 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
             send(error(ProtocolError(e.what(), nullptr, "invalid_event"), client_event));
         }
     }
-    client.close_session(id); // committed, or the client went away: flush what was sent
-    out.join();
+    if (committed) open(); // without audio: an empty transcript
+    if (!id.empty()) {
+        client.close_session(id); // committed, or the client went away: flush what was sent
+        out.join();
+    }
     ws.close();
 }
 

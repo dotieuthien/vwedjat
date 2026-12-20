@@ -23,7 +23,8 @@ namespace vwedjat::serve {
 //   500 internal_error    the model failed; the server log has the details
 //   503 server_busy       the model's running and queued requests are full (Retry-After)
 //   503 request_aborted   the server stopped the request (shutting down)
-// and on /v1/realtime, sent as error events: invalid_event, unsupported_event.
+// and on /v1/realtime, sent as error events: invalid_event, unsupported_event,
+// cannot_update_language.
 struct ProtocolError : std::runtime_error {
     explicit ProtocolError(const std::string & message, const char * param = nullptr,
                            const char * code = "invalid_request", int status = 400)
