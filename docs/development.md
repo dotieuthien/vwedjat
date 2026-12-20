@@ -169,8 +169,11 @@ Checkpoints:
   weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a
   matrix times the vectors of 8 requests takes the time of one. The depth decoder decodes their
   frames in one graph per depth; the global decoder steps them in one graph, each request
-  attending to its own caches. A request's caches hold a segment of up to 30 s (some 50 MB,
-  and 30 MB more in the codec).
+  attending to its own caches. The vocoder decodes the chunks of its batch in one graph as well:
+  the products with the codec's weights take the tokens of every chunk, and each chunk attends to
+  the ring of its own slot; a call of the codec costs more than the frames it decodes, and the
+  chunks share it. A request's caches hold a segment of up to 30 s (some 50 MB, and 30 MB more
+  in the codec).
 
 ## Layout
 

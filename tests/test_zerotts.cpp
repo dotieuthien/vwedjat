@@ -645,7 +645,38 @@ static void test_reference_codec(const char * gguf, const char * frames_path, co
     std::printf("zerotts: codec, %zu frames on %s: max |difference| %.2e of a peak of %.3f, error %.1f dB below the signal\n",
                 n_frames, ggml_backend_dev_name(device), diff, peak, 10.0 * std::log10(power / std::max(err, 1e-30)));
     std::fflush(stdout);
-    CHECK(diff < (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ? 1e-4 : 1e-2) * peak);
+    const double tolerance = (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU ? 1e-4 : 1e-2) * peak;
+    CHECK(diff < tolerance);
+
+    // The same stream on two slots in one call of the codec, as a vocoder batch is
+    // decoded: slot 0 in the scheduler's chunks, slot 1 in chunks of 5 frames.
+    GraphRunner gr_two(device);
+    layers::MossCodecDecoder two(cp, l->s.codec_weights, gr_two, 2, 16);
+    std::vector<float> pcm_two[2];
+    size_t first_of[2] = {0, 0};
+    for (size_t chunk = 1; first_of[0] < n_frames || first_of[1] < n_frames; chunk = std::min<size_t>(16, chunk * 2)) {
+        const size_t sizes[2] = {std::min(chunk, n_frames - first_of[0]), std::min<size_t>(5, n_frames - first_of[1])};
+        std::vector<int32_t> part[2];
+        std::vector<layers::MossCodecDecoder::Chunk> chunks;
+        for (int slot = 0; slot < 2; ++slot) {
+            if (sizes[slot] == 0) continue;
+            part[slot].assign(codes.begin() + std::ptrdiff_t(first_of[slot] * K), codes.begin() + std::ptrdiff_t((first_of[slot] + sizes[slot]) * K));
+            chunks.push_back({slot, &part[slot]});
+            first_of[slot] += sizes[slot];
+        }
+        const std::vector<std::vector<float>> out = two.decode(chunks);
+        for (size_t j = 0; j < chunks.size(); ++j) {
+            pcm_two[chunks[j].slot].insert(pcm_two[chunks[j].slot].end(), out[j].begin(), out[j].end());
+        }
+    }
+    double diff_two = 0;
+    for (const std::vector<float> & got : pcm_two) {
+        CHECK(got.size() == want.size());
+        for (size_t i = 0; i < got.size(); ++i) diff_two = std::max(diff_two, double(std::fabs(got[i] - want[i])));
+    }
+    std::printf("zerotts: codec, two slots a call on %s: max |difference| %.2e\n", ggml_backend_dev_name(device), diff_two);
+    std::fflush(stdout);
+    CHECK(diff_two < tolerance);
 }
 
 int main(int argc, char ** argv) {

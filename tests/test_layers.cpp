@@ -195,6 +195,47 @@ static void test_moss_codec(const std::filesystem::path & dir) {
     CHECK(throws([&] { chunked.decode(0, {0, 0, int32_t(kCodebookSize)}); })); // no such code
     CHECK(throws([&] { chunked.decode(2, frames(codes, 0, 1)); }));           // no such slot
 
+    // Chunks of several slots in one call: each slot's samples are those of its stream
+    // decoded alone, whatever the other chunks of the call are and however long. Slot 0
+    // takes the stream in chunks of 1, 2, 4, 3 frames beside slot 1's chunks of 4, 1, 3, 2
+    // of another stream, then alone, then with the two the other way round.
+    {
+        GraphRunner gr_two(cpu);
+        MossCodecDecoder two(p, w, gr_two, 3, 4);
+        const std::vector<int> a_sizes = {1, 2, 4, 3}, b_sizes = {4, 1, 3, 2};
+        std::vector<float> pcm_one, pcm_two;
+        int a_first = 0, b_first = 0;
+        for (size_t i = 0; a_first < n_frames || b_first < n_frames; ++i) {
+            const int na = std::min(a_sizes[i % a_sizes.size()], n_frames - a_first);
+            const int nb = std::min(b_sizes[i % b_sizes.size()], n_frames - b_first);
+            const std::vector<int32_t> ca = frames(codes, a_first, na), cb = frames(other, b_first, nb);
+            std::vector<MossCodecDecoder::Chunk> chunks;
+            if (i % 3 == 2) { // slot 1 first
+                if (nb > 0) chunks.push_back({1, &cb});
+                if (na > 0) chunks.push_back({0, &ca});
+            } else {
+                if (na > 0) chunks.push_back({0, &ca});
+                if (nb > 0 && i % 3 == 0) chunks.push_back({1, &cb}); // i % 3 == 1: slot 0 alone
+            }
+            const std::vector<std::vector<float>> out_chunks = two.decode(chunks);
+            CHECK(out_chunks.size() == chunks.size());
+            for (size_t j = 0; j < chunks.size(); ++j) {
+                std::vector<float> & into = chunks[j].slot == 0 ? pcm_one : pcm_two;
+                CHECK(out_chunks[j].size() == chunks[j].codes->size() / kCodebooks * size_t(S));
+                into.insert(into.end(), out_chunks[j].begin(), out_chunks[j].end());
+                (chunks[j].slot == 0 ? a_first : b_first) += int(chunks[j].codes->size() / kCodebooks);
+            }
+        }
+        const double da = max_diff(pcm_one, ref), db = max_diff(pcm_two, ref_other_new);
+        std::printf("moss_codec: two slots a call, %.2e and %.2e from each stream alone\n", da, db);
+        CHECK(da < 1e-5 * peak && db < 1e-5 * peak);
+
+        // a slot once a call; no chunk, no samples
+        const std::vector<int32_t> one = frames(codes, 0, 1);
+        CHECK(throws([&] { two.decode({{2, &one}, {2, &one}}); }));
+        CHECK(two.decode(std::vector<MossCodecDecoder::Chunk>{}).empty());
+    }
+
     // The positions' rotation and the layer norms' epsilon are the file's: with other
     // values the same weights decode to other samples, and without them nothing loads.
     auto decoded = [&](const char * name, float rope_base, float norm_eps) {

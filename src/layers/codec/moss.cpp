@@ -31,6 +31,22 @@ ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, ggml_tensor * w, ggm
     return ggml_add(c, ggml_mul(c, ggml_norm(c, x, eps), w), b);
 }
 
+// The attention mask of a chunk of T tokens, the first at position `first` of its stream:
+// row t is the token at position p = first + t, which attends to the positions
+// p - context + 1 .. p. Position q is at place q % R of the ring, and the ring is long
+// enough (context - 1 + the largest chunk) for each of those places to hold that position
+// once the chunk is written. So a row is a run of zeros around the ring.
+void fill_mask(float * mask, int64_t R, int64_t T, int64_t first, int64_t context) {
+    std::fill(mask, mask + R * T, -INFINITY);
+    for (int64_t t = 0; t < T; ++t) {
+        const int64_t p = first + t, lo = std::max<int64_t>(0, p - context + 1);
+        const int64_t at = lo % R, n = p - lo + 1, n1 = std::min(n, R - at); // n1: before the ring wraps
+        float * row = mask + t * R;
+        std::fill(row + at, row + at + n1, 0.0f);
+        std::fill(row, row + (n - n1), 0.0f);
+    }
+}
+
 // One token becomes `patch` tokens: (d * patch, T) -> (d, T * patch). A token's vector is
 // d rows of `patch` values, and token j of its patch takes value j of every row.
 ggml_tensor * unpatch(ggml_context * c, ggml_tensor * x, int64_t patch) {
@@ -250,26 +266,57 @@ void MossCodecDecoder::reset_slot(int slot) {
 }
 
 std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t> & codes) {
-    metrics::Span span("codec_decode");
-    const int64_t K = p_.n_codebooks, n_frames = int64_t(codes.size()) / K;
-    if (codes.empty() || int64_t(codes.size()) != n_frames * K || n_frames > max_chunk_frames_) {
-        throw std::logic_error(std::string(kWhat) + ": " + std::to_string(codes.size()) + " codes, not 1 to " +
-                               std::to_string(max_chunk_frames_) + " frames of " + std::to_string(K));
-    }
-    for (int32_t code : codes) {
-        if (code < 0 || uint32_t(code) >= p_.codebook_size) {
-            throw std::runtime_error(std::string(kWhat) + ": code " + std::to_string(code) + " outside the codebook of " +
-                                     std::to_string(p_.codebook_size));
+    return std::move(decode({Chunk{slot, &codes}}).front());
+}
+
+std::vector<std::vector<float>> MossCodecDecoder::decode(const std::vector<Chunk> & chunks) {
+    // a graph holds so many nodes: a chunk's attention is some 20 of them a layer
+    const size_t most = 32;
+    if (chunks.size() > most) {
+        std::vector<std::vector<float>> pcm;
+        for (size_t first = 0; first < chunks.size(); first += most) {
+            const auto last = chunks.begin() + std::ptrdiff_t(std::min(chunks.size(), first + most));
+            for (auto & part : decode(std::vector<Chunk>(chunks.begin() + std::ptrdiff_t(first), last))) pcm.push_back(std::move(part));
         }
+        return pcm;
     }
-    Slot & st = slot_state(slot);
+    if (chunks.empty()) return {};
+
+    metrics::Span span("codec_decode");
+    const int64_t K = p_.n_codebooks, B = int64_t(chunks.size());
+    std::vector<int64_t> frames(chunks.size()); // of each chunk
+    std::vector<Slot *>  slots(chunks.size());
+    int64_t n_frames = 0;
+    for (size_t b = 0; b < chunks.size(); ++b) {
+        const std::vector<int32_t> & codes = *chunks[b].codes;
+        frames[b] = int64_t(codes.size()) / K;
+        if (codes.empty() || int64_t(codes.size()) != frames[b] * K || frames[b] > max_chunk_frames_) {
+            throw std::logic_error(std::string(kWhat) + ": " + std::to_string(codes.size()) + " codes, not 1 to " +
+                                   std::to_string(max_chunk_frames_) + " frames of " + std::to_string(K));
+        }
+        for (int32_t code : codes) {
+            if (code < 0 || uint32_t(code) >= p_.codebook_size) {
+                throw std::runtime_error(std::string(kWhat) + ": code " + std::to_string(code) + " outside the codebook of " +
+                                         std::to_string(p_.codebook_size));
+            }
+        }
+        for (size_t other = 0; other < b; ++other) {
+            if (chunks[other].slot == chunks[b].slot) {
+                throw std::logic_error(std::string(kWhat) + ": slot " + std::to_string(chunks[b].slot) + " twice in a call");
+            }
+        }
+        n_frames += frames[b];
+    }
+    for (size_t b = 0; b < chunks.size(); ++b) slots[b] = &slot_state(chunks[b].slot); // after the checks: it allocates
 
     const int64_t D = p_.d_model, H = p_.n_heads, dh = D / H;
     const size_t  es = sizeof(float);
     ggml_context * c  = gr_.begin();
     ggml_cgraph *  gf = nullptr;
 
-    // the frames' vectors: the sum over the codebooks of the chosen vector, projected
+    // The frames' vectors: the sum over the codebooks of the chosen vector, projected.
+    // The frames of the chunks follow each other, and so do their tokens in every stage:
+    // the products with the weights take them all at once.
     ggml_tensor * in_codes = ggml_new_tensor_2d(c, GGML_TYPE_I32, n_frames, K); // codebook after codebook
     ggml_set_input(in_codes);
     ggml_tensor * x = nullptr;
@@ -282,58 +329,72 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
     x = ggml_add(c, ggml_mul_mat(c, w_.out_w, x), w_.out_b); // (code_dim, n)
     x = unpatch(c, x, p_.first_patch);
 
-    struct MaskInput {
-        ggml_tensor * mask, * pos;
-        size_t        stage;
-        int64_t       T;
+    // A mask per chunk, (R, T), and not a view of one for all: on CUDA a softmax whose
+    // mask is a view takes a fifth more time.
+    struct StageInput {
+        std::vector<ggml_tensor *> masks; // of each chunk
+        ggml_tensor *              pos;   // (N), over the tokens of every chunk
     };
-    std::vector<MaskInput> inputs;
+    std::vector<StageInput> inputs;
 
     for (size_t s = 0; s < p_.stages.size(); ++s) {
         const MossCodecParams::Stage & stage = p_.stages[s];
-        const int64_t T = x->ne[1], R = ring(s);
-        const int64_t first = st.pos[s] % R;            // where the chunk goes in the ring
-        const int64_t n1    = std::min(T, R - first);   // tokens before the ring wraps
+        const int64_t N = x->ne[1], R = ring(s), per_frame = p_.tokens_per_frame(s);
 
-        ggml_tensor * mask = ggml_new_tensor_2d(c, GGML_TYPE_F32, R, T);
-        ggml_tensor * pos  = ggml_new_tensor_1d(c, GGML_TYPE_I32, T);
-        ggml_set_input(mask);
+        ggml_tensor * pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, N);
         ggml_set_input(pos);
-        inputs.push_back({mask, pos, s, T});
+        std::vector<ggml_tensor *> masks;
+        for (size_t b = 0; b < chunks.size(); ++b) {
+            masks.push_back(ggml_new_tensor_2d(c, GGML_TYPE_F32, R, frames[b] * per_frame));
+            ggml_set_input(masks.back());
+        }
+        inputs.push_back({masks, pos});
 
-        x = ggml_mul_mat(c, w_.stages[s].in, x); // (D, T)
+        x = ggml_mul_mat(c, w_.stages[s].in, x); // (D, N)
         for (size_t l = 0; l < w_.stages[s].layers.size(); ++l) {
             const MossCodecWeights::Layer & layer = w_.stages[s].layers[l];
-            ggml_tensor * k_ring = st.k[s][l], * v_ring = st.v[s][l];
 
             ggml_tensor * h   = layer_norm(c, x, layer.attn_norm_w, layer.attn_norm_b, stage.norm_eps);
-            ggml_tensor * qkv = ggml_mul_mat(c, layer.attn_qkv, h); // (3 D, T): q, k, v
-            ggml_tensor * q   = ggml_reshape_3d(c, rows(c, qkv, 0, D), dh, H, T);
-            ggml_tensor * k   = ggml_reshape_3d(c, rows(c, qkv, D, D), dh, H, T);
-            ggml_tensor * v   = rows(c, qkv, 2 * D, D); // (D, T)
-            // adjacent pairs rotated by the token's position in the stream
+            ggml_tensor * qkv = ggml_mul_mat(c, layer.attn_qkv, h); // (3 D, N): q, k, v
+            ggml_tensor * q   = ggml_reshape_3d(c, rows(c, qkv, 0, D), dh, H, N);
+            ggml_tensor * k   = ggml_reshape_3d(c, rows(c, qkv, D, D), dh, H, N);
+            ggml_tensor * v   = rows(c, qkv, 2 * D, D); // (D, N)
+            // adjacent pairs rotated by the token's position in its stream
             q = ggml_rope_ext(c, q, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             k = ggml_rope_ext(c, k, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_cont_2d(c, k, D, N);
 
-            // Into the ring, in two parts when it wraps. Keys position-major, values
-            // transposed, (R, D), so that the second product reads them in place.
-            k = ggml_cont_2d(c, k, D, T);
-            const int64_t parts[2][3] = {{0, first, n1}, {n1, 0, T - n1}}; // from, to, tokens
-            for (const auto & part : parts) {
-                const int64_t src = part[0], dst = part[1], n = part[2];
-                if (n == 0) continue;
-                ggml_tensor * k_src = ggml_view_2d(c, k, D, n, k->nb[1], size_t(src) * k->nb[1]);
-                ggml_tensor * v_src = ggml_view_2d(c, v, D, n, v->nb[1], size_t(src) * v->nb[1]);
-                add_root(gr_, gf, ggml_cpy(c, k_src, ggml_view_2d(c, k_ring, D, n, es * size_t(D), es * size_t(D) * size_t(dst))));
-                add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v_src), ggml_view_2d(c, v_ring, n, D, es * size_t(R), es * size_t(dst))));
+            // The attention of a chunk is its own, over the ring of its slot.
+            ggml_tensor * a = nullptr; // (D, N), chunk after chunk
+            int64_t at = 0;            // the chunk's first token
+            for (size_t b = 0; b < chunks.size(); ++b) {
+                const int64_t T = frames[b] * per_frame;
+                ggml_tensor * k_ring = slots[b]->k[s][l], * v_ring = slots[b]->v[s][l];
+                const int64_t first = slots[b]->pos[s] % R;    // where the chunk goes in the ring
+                const int64_t n1    = std::min(T, R - first);  // tokens before the ring wraps
+
+                // Into the ring, in two parts when it wraps. Keys position-major, values
+                // transposed, (R, D), so that the second product reads them in place.
+                const int64_t parts[2][3] = {{0, first, n1}, {n1, 0, T - n1}}; // from, to, tokens
+                for (const auto & part : parts) {
+                    const int64_t src = at + part[0], dst = part[1], n = part[2];
+                    if (n == 0) continue;
+                    ggml_tensor * k_src = ggml_view_2d(c, k, D, n, k->nb[1], size_t(src) * k->nb[1]);
+                    ggml_tensor * v_src = ggml_view_2d(c, v, D, n, v->nb[1], size_t(src) * v->nb[1]);
+                    add_root(gr_, gf, ggml_cpy(c, k_src, ggml_view_2d(c, k_ring, D, n, es * size_t(D), es * size_t(D) * size_t(dst))));
+                    add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v_src), ggml_view_2d(c, v_ring, n, D, es * size_t(R), es * size_t(dst))));
+                }
+
+                ggml_tensor * q_own = ggml_view_3d(c, q, dh, H, T, q->nb[1], q->nb[2], size_t(at) * q->nb[2]);
+                ggml_tensor * k_all = ggml_view_3d(c, k_ring, dh, R, H, es * size_t(D), es * size_t(dh), 0);
+                ggml_tensor * v_all = ggml_view_3d(c, v_ring, R, dh, H, es * size_t(R), es * size_t(R) * size_t(dh), 0);
+                ggml_tensor * kq    = ggml_mul_mat(c, k_all, ggml_permute(c, q_own, 0, 2, 1, 3)); // (R, T, H)
+                kq = ggml_soft_max_ext(c, kq, masks[b], 1.0f / std::sqrt(float(dh)), 0.0f);
+                ggml_tensor * own = ggml_mul_mat(c, v_all, kq); // (dh, T, H)
+                own = ggml_cont_2d(c, ggml_permute(c, own, 0, 2, 1, 3), D, T);
+                a   = a ? ggml_concat(c, a, own, 1) : own;
+                at += T;
             }
-
-            ggml_tensor * k_all = ggml_view_3d(c, k_ring, dh, R, H, es * size_t(D), es * size_t(dh), 0);
-            ggml_tensor * v_all = ggml_view_3d(c, v_ring, R, dh, H, es * size_t(R), es * size_t(R) * size_t(dh), 0);
-            ggml_tensor * kq    = ggml_mul_mat(c, k_all, ggml_permute(c, q, 0, 2, 1, 3)); // (R, T, H)
-            kq = ggml_soft_max_ext(c, kq, mask, 1.0f / std::sqrt(float(dh)), 0.0f);
-            ggml_tensor * a = ggml_mul_mat(c, v_all, kq); // (dh, T, H)
-            a = ggml_cont_2d(c, ggml_permute(c, a, 0, 2, 1, 3), D, T);
             a = ggml_mul_mat(c, layer.attn_output, a);
             x = ggml_add(c, x, ggml_mul(c, a, layer.attn_scale));
 
@@ -341,7 +402,7 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
             h = ggml_mul_mat(c, layer.ffn_down, ggml_gelu_erf(c, ggml_mul_mat(c, layer.ffn_up, h)));
             x = ggml_add(c, x, ggml_mul(c, h, layer.ffn_scale));
         }
-        x = ggml_mul_mat(c, w_.stages[s].out, x); // (output_dim, T)
+        x = ggml_mul_mat(c, w_.stages[s].out, x); // (output_dim, N)
         if (s + 1 < p_.stages.size()) x = unpatch(c, x, stage.patch);
         // the last stage: output_dim = patch, so its values in order are the samples
     }
@@ -350,43 +411,49 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
     gr_.alloc(gf);
 
     // codes: frame-major in, codebook-major to the graph
-    std::vector<int32_t> by_codebook(codes.size());
-    for (int64_t f = 0; f < n_frames; ++f) {
-        for (int64_t k = 0; k < K; ++k) by_codebook[size_t(k * n_frames + f)] = codes[size_t(f * K + k)];
+    std::vector<int32_t> by_codebook(size_t(n_frames * K));
+    for (int64_t k = 0; k < K; ++k) {
+        int64_t f = 0;
+        for (size_t b = 0; b < chunks.size(); ++b) {
+            const std::vector<int32_t> & codes = *chunks[b].codes;
+            for (int64_t i = 0; i < frames[b]; ++i) by_codebook[size_t(k * n_frames + f++)] = codes[size_t(i * K + k)];
+        }
     }
     ggml_backend_tensor_set(in_codes, by_codebook.data(), 0, by_codebook.size() * sizeof(int32_t));
 
-    // A token at position p attends to the positions p - context + 1 .. p. Place j of the
-    // ring holds, once the chunk is written, the last position that is j modulo the ring.
-    for (const MaskInput & in : inputs) {
-        const int64_t R = ring(in.stage), context = p_.stages[in.stage].context;
-        const int64_t first = st.pos[in.stage], last = first + in.T - 1;
-        std::vector<float>   mask(size_t(R * in.T));
-        std::vector<int32_t> pos(static_cast<size_t>(in.T));
-        for (int64_t t = 0; t < in.T; ++t) {
-            const int64_t p = first + t;
-            pos[size_t(t)] = int32_t(p);
-            for (int64_t j = 0; j < R; ++j) {
-                const int64_t held = last - ((last - j) % R + R) % R; // negative: nothing yet
-                const bool seen = held >= 0 && held <= p && p - held < context;
-                mask[size_t(t * R + j)] = seen ? 0.0f : -INFINITY;
-            }
+    for (size_t s = 0; s < p_.stages.size(); ++s) {
+        const int64_t R = ring(s), per_frame = p_.tokens_per_frame(s), N = n_frames * per_frame;
+        std::vector<float>   mask;
+        std::vector<int32_t> pos(static_cast<size_t>(N));
+        int64_t at = 0;
+        for (size_t b = 0; b < chunks.size(); ++b) {
+            const int64_t T = frames[b] * per_frame, first = slots[b]->pos[s];
+            mask.resize(size_t(R * T));
+            fill_mask(mask.data(), R, T, first, p_.stages[s].context);
+            ggml_backend_tensor_set(inputs[s].masks[b], mask.data(), 0, mask.size() * sizeof(float));
+            for (int64_t t = 0; t < T; ++t) pos[size_t(at + t)] = int32_t(first + t);
+            at += T;
         }
-        ggml_backend_tensor_set(in.mask, mask.data(), 0, mask.size() * sizeof(float));
-        ggml_backend_tensor_set(in.pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(inputs[s].pos, pos.data(), 0, pos.size() * sizeof(int32_t));
     }
 
     gr_.compute(gf);
-    for (const MaskInput & in : inputs) st.pos[in.stage] += in.T;
+    for (size_t b = 0; b < chunks.size(); ++b) {
+        for (size_t s = 0; s < p_.stages.size(); ++s) slots[b]->pos[s] += frames[b] * p_.tokens_per_frame(s);
+    }
 
     std::vector<float> interleaved(size_t(ggml_nelements(x)));
     ggml_backend_tensor_get(x, interleaved.data(), 0, ggml_nbytes(x));
     const size_t ch = p_.channels;
-    std::vector<float> pcm(interleaved.size() / ch);
-    for (size_t i = 0; i < pcm.size(); ++i) {
-        float sum = 0.0f;
-        for (size_t k = 0; k < ch; ++k) sum += interleaved[i * ch + k];
-        pcm[i] = sum / float(ch);
+    std::vector<std::vector<float>> pcm(chunks.size());
+    size_t at = 0; // in `interleaved`
+    for (int64_t b = 0; b < B; ++b) {
+        pcm[size_t(b)].resize(size_t(frames[size_t(b)]) * p_.samples_per_frame);
+        for (float & sample : pcm[size_t(b)]) {
+            float sum = 0.0f;
+            for (size_t k = 0; k < ch; ++k) sum += interleaved[at++];
+            sample = sum / float(ch);
+        }
     }
     return pcm;
 }

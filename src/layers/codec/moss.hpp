@@ -86,6 +86,14 @@ public:
     // their samples_per_frame mono samples each (the channels averaged).
     std::vector<float> decode(int slot, const std::vector<int32_t> & codes);
 
+    // The same for several slots in one graph, each slot once: a call costs more than the
+    // frames it decodes, and the chunks share it. They need not be as long as each other.
+    struct Chunk {
+        int                          slot;
+        const std::vector<int32_t> * codes; // the next frames of the slot's stream
+    };
+    std::vector<std::vector<float>> decode(const std::vector<Chunk> & chunks); // the samples of each chunk
+
     // the slot starts a new stream
     void reset_slot(int slot);
 

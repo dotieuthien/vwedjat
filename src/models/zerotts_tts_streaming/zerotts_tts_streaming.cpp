@@ -225,17 +225,23 @@ public:
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!codec_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
-        std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: the items of a batch in one graph
+        // the chunks of the batch in one call of the codec, which costs more than the frames it decodes
+        std::vector<layers::MossCodecDecoder::Chunk> chunks;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
             if (inputs[i].tokens.size() % s_.p.num_codebooks != 0) {
                 throw std::logic_error(std::string(kName) + ": " + std::to_string(inputs[i].tokens.size()) +
                                        " codes, not frames of " + std::to_string(s_.p.num_codebooks));
             }
             if (slots_.is_new(item.slot, item.id)) codec_->reset_slot(item.slot);
+            chunks.push_back({item.slot, &inputs[i].tokens});
+        }
+        std::vector<std::vector<float>> pcm = codec_->decode(chunks);
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
             StagePayload audio;
-            audio.pcm = codec_->decode(item.slot, inputs[i].tokens);
-            out.push_back({item.id, std::move(audio), false});
+            audio.pcm = std::move(pcm[i]);
+            out.push_back({batch.items[i].id, std::move(audio), false});
         }
         return out;
     }
