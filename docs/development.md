@@ -173,7 +173,7 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
-  layers/                     blocks shared by models: mel filterbank
+  layers/                     blocks shared by models: mel filterbank, MOSS audio tokenizer decoder (codes -> PCM)
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
