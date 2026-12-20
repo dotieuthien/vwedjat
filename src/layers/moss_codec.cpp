@@ -20,21 +20,15 @@ constexpr float kLayerNormEps = 1e-5f;
 constexpr float kRopePeriod   = 10000.0f;
 
 std::runtime_error bad(const ModelLoader & ml, const std::string & why) {
-    return std::runtime_error(ml.path() + ": " + kWhat + ": " + why);
+    return std::runtime_error(std::string(kWhat) + ": " + ml.path() + ": " + why);
 }
 
-// The graph being built. A copy into a cache is a root of its own, added before the
-// nodes that read the cache: ggml computes the nodes in the order they were added.
-struct Build {
-    GraphRunner &  gr;
-    ggml_context * c;
-    ggml_cgraph *  gf = nullptr;
-
-    void root(ggml_tensor * t) {
-        if (!gf) gf = gr.graph(t);
-        else ggml_build_forward_expand(gf, t);
-    }
-};
+// A copy into a cache is a root of the graph, added before the nodes that read the cache:
+// ggml computes the nodes in the order they were added.
+void add_root(GraphRunner & gr, ggml_cgraph *& gf, ggml_tensor * t) {
+    if (!gf) gf = gr.graph(t);
+    else     ggml_build_forward_expand(gf, t);
+}
 
 ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b) {
     return ggml_add(c, ggml_mul(c, ggml_norm(c, x, kLayerNormEps), w), b);
@@ -189,9 +183,9 @@ MossCodecWeights MossCodecWeights::declare(ModelLoader & ml, const MossCodecPara
 // decoder
 //
 
-MossCodecDecoder::MossCodecDecoder(const MossCodecParams & p, const MossCodecWeights & w, ggml_backend_dev_t device,
-                                   int max_slots, int max_chunk_frames)
-    : p_(p), w_(w), gr_(device), slots_(size_t(max_slots)), max_chunk_frames_(max_chunk_frames) {
+MossCodecDecoder::MossCodecDecoder(const MossCodecParams & p, const MossCodecWeights & w, GraphRunner & gr, int max_slots,
+                                   int max_chunk_frames)
+    : p_(p), w_(w), gr_(gr), slots_(size_t(max_slots)), max_chunk_frames_(max_chunk_frames) {
     if (max_chunk_frames < 1) throw std::logic_error(std::string(kWhat) + ": chunks of " + std::to_string(max_chunk_frames) + " frames");
 }
 
@@ -269,8 +263,8 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
 
     const int64_t D = p_.d_model, H = p_.n_heads, dh = D / H;
     const size_t  es = sizeof(float);
-    Build b{gr_, gr_.begin()};
-    ggml_context * c = b.c;
+    ggml_context * c  = gr_.begin();
+    ggml_cgraph *  gf = nullptr;
 
     // the frames' vectors: the sum over the codebooks of the chosen vector, projected
     ggml_tensor * in_codes = ggml_new_tensor_2d(c, GGML_TYPE_I32, n_frames, K); // codebook after codebook
@@ -327,8 +321,8 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
                 if (n == 0) continue;
                 ggml_tensor * k_src = ggml_view_2d(c, k, D, n, k->nb[1], size_t(src) * k->nb[1]);
                 ggml_tensor * v_src = ggml_view_2d(c, v, D, n, v->nb[1], size_t(src) * v->nb[1]);
-                b.root(ggml_cpy(c, k_src, ggml_view_2d(c, k_ring, D, n, es * size_t(D), es * size_t(D) * size_t(dst))));
-                b.root(ggml_cpy(c, ggml_transpose(c, v_src), ggml_view_2d(c, v_ring, n, D, es * size_t(R), es * size_t(dst))));
+                add_root(gr_, gf, ggml_cpy(c, k_src, ggml_view_2d(c, k_ring, D, n, es * size_t(D), es * size_t(D) * size_t(dst))));
+                add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v_src), ggml_view_2d(c, v_ring, n, D, es * size_t(R), es * size_t(dst))));
             }
 
             ggml_tensor * k_all = ggml_view_3d(c, k_ring, dh, R, H, es * size_t(D), es * size_t(dh), 0);
@@ -349,8 +343,8 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
         // the last stage: output_dim = patch, so its values in order are the samples
     }
     ggml_set_output(x);
-    b.root(x);
-    gr_.alloc(b.gf);
+    add_root(gr_, gf, x);
+    gr_.alloc(gf);
 
     // codes: frame-major in, codebook-major to the graph
     std::vector<int32_t> by_codebook(codes.size());
@@ -379,7 +373,7 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
         ggml_backend_tensor_set(in.pos, pos.data(), 0, pos.size() * sizeof(int32_t));
     }
 
-    gr_.compute(b.gf);
+    gr_.compute(gf);
     for (const MaskInput & in : inputs) st.pos[in.stage] += in.T;
 
     std::vector<float> interleaved(size_t(ggml_nelements(x)));

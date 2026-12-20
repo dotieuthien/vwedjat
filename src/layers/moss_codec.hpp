@@ -72,9 +72,10 @@ struct MossCodecWeights {
 
 class MossCodecDecoder {
 public:
-    // max_chunk_frames: the most frames one decode() takes; it sizes the slots' caches
-    MossCodecDecoder(const MossCodecParams & p, const MossCodecWeights & w, ggml_backend_dev_t device, int max_slots,
-                     int max_chunk_frames);
+    // gr: the graph runner of the stage that decodes, which outlives the decoder; the
+    // decoder builds its graph under the runner's default key. max_chunk_frames: the most
+    // frames one decode() takes; it sizes the slots' caches.
+    MossCodecDecoder(const MossCodecParams & p, const MossCodecWeights & w, GraphRunner & gr, int max_slots, int max_chunk_frames);
     ~MossCodecDecoder();
     MossCodecDecoder(const MossCodecDecoder &) = delete;
     MossCodecDecoder & operator=(const MossCodecDecoder &) = delete;
@@ -100,7 +101,7 @@ private:
 
     const MossCodecParams &  p_;
     const MossCodecWeights & w_;
-    GraphRunner              gr_;
+    GraphRunner &            gr_;
     std::vector<Slot>        slots_;
     int                      max_chunk_frames_;
 };
