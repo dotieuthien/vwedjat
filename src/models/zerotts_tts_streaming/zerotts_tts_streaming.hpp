@@ -164,6 +164,16 @@ public:
     // state that predicts frame 0. Throws std::runtime_error for a text longer than max_text.
     void begin(int slot, const std::vector<int32_t> & text_ids, const float * voice);
 
+    // The same for the segments of several slots, each slot once: their texts go through
+    // the text encoder together and their <soa> through the decoder together. Starting a
+    // segment costs more than its tokens, and the segments share it.
+    struct Segment {
+        int                          slot;
+        const std::vector<int32_t> * text_ids;
+        const float *                voice;
+    };
+    void begin(const std::vector<Segment> & segments);
+
     // One frame from the slot's hidden state: the control channel, then num_codebooks
     // codes into `codes`. `audio_u`: num_codebooks draws in [0, 1). Returns whether the
     // control channel drew <eoa>. With `forced`, each codebook is given these codes of the
@@ -206,7 +216,7 @@ private:
     };
 
     Slot & slot_state(int slot); // allocates its caches the first time
-    void   run_text(Slot & st, const std::vector<int32_t> & ids);
+    void   run_text(const std::vector<Slot *> & slots, const std::vector<const std::vector<int32_t> *> & ids);
     void   run_voice(Slot & st, const float * voice);
     void   run_steps(const std::vector<Slot *> & slots, const std::vector<const int32_t *> & codes); // null codes: <soa>
     void   local_step(int depth, size_t width_index, const float * hidden, const int32_t * ids, float * logits);
