@@ -136,7 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
-| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `engine.cpp`, `layers/codec/moss/decoder.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `engine.cpp`, `layers/codec/moss.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -190,7 +190,7 @@ src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank
-    codec/<name>/             audio codecs, a folder each: moss/ (MOSS audio tokenizer), its decoder (codes -> PCM)
+    codec/                    audio codecs, a file named after each: moss (MOSS audio tokenizer: its decoder, codes -> PCM)
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -294,7 +294,7 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.
 
 When two models share a block (attention, conformer, conv), move it to `src/layers/`; an audio codec
-goes to `src/layers/codec/<name>/`, a file for each of its parts (`decoder`, `encoder`).
+goes to `src/layers/codec/`, in a file named after it (`moss.cpp`).
 The pipeline, Client and server need no change for a new model.
 
 ## Customize a scheduler
