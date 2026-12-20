@@ -206,6 +206,16 @@ static void test_events() {
                             {"session", {{"audio", {{"input", {{"transcription", {{"language", language}}}}}}}}}}.dump();
             };
             expect_error(language_update(7), "invalid_event", "language", "c4");
+            // nothing of a refused update is applied: a good language beside a bad one, two that differ
+            for (const json & other : {json(7), json("fr")}) {
+                expect_error(json{{"type", "session.update"}, {"event_id", "c5"},
+                                  {"session", {{"audio", {{"input", {{"transcription", {{"language", "en"}}}}}}},
+                                               {"input_audio_transcription", {{"language", other}}}}}}.dump(),
+                             "invalid_event", "language", "c5");
+            }
+            CHECK(ws.send(json{{"type", "session.update"}, {"session", json::object()}}.dump()));
+            event = next_event(ws);
+            CHECK(event["type"] == "session.updated" && event["session"]["input_audio_transcription"]["language"] == "vi");
 
             // still a working session; before its audio the language can change
             CHECK(ws.send(language_update("en")));
