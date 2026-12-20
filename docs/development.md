@@ -136,6 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `engine.cpp`, `layers/moss_codec.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -155,6 +156,19 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **ZeroTTS:** one GGUF, written by `tools/convert/zerotts_to_gguf.py` from the parts the model is
+  published in: the backbone of [zeroweight-ai/ZeroTTS-GGUF](https://huggingface.co/zeroweight-ai/ZeroTTS-GGUF)
+  (its keys, names and bytes unchanged), that repo's `tokenizer.json` and voices, and the decoder of its codec from
+  [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano).
+  The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
+  A segment of text is a decode loop of its own in `tts_engine` (one frame of 16 codes a step); a
+  long text is several segments in one request, with frames of the codec's silence between them.
+  The requests of a round go through the weights together: a frame costs the reading of the
+  weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a
+  matrix times the vectors of 8 requests takes the time of one. The depth decoder decodes their
+  frames in one graph per depth; the global decoder steps them in one graph, each request
+  attending to its own caches. A request's caches hold a segment of up to 30 s (some 50 MB,
+  and 30 MB more in the codec).
 
 ## Layout
 

@@ -58,6 +58,55 @@ static std::string write_nemotron_gguf(const fs::path & dir) {
     return path;
 }
 
+// the hparams of zeroweight-ai/ZeroTTS-GGUF, and with `full` those our converter adds
+static std::string write_zerotts_gguf(const fs::path & dir, bool full) {
+    gguf_context * g = gguf_init_empty();
+    gguf_set_val_str (g, "general.architecture", "zerotts");
+    gguf_set_val_u32 (g, "zerotts.d_model", 768);
+    gguf_set_val_u32 (g, "zerotts.n_heads", 12);
+    gguf_set_val_u32 (g, "zerotts.n_layers", 9);
+    gguf_set_val_u32 (g, "zerotts.d_ff", 3072);
+    gguf_set_val_u32 (g, "zerotts.local_n_layers", 4);
+    gguf_set_val_u32 (g, "zerotts.local_n_heads", 8);
+    gguf_set_val_u32 (g, "zerotts.local_d_ff", 2048);
+    gguf_set_val_u32 (g, "zerotts.n_depth", 17);
+    gguf_set_val_u32 (g, "zerotts.num_codebooks", 16);
+    gguf_set_val_u32 (g, "zerotts.codebook_size", 1024);
+    gguf_set_val_u32 (g, "zerotts.vocab_size", 8192);
+    gguf_set_val_u32 (g, "zerotts.n_voice_queries", 10);
+    gguf_set_val_bool(g, "zerotts.cross_qk_norm", true);
+    if (full) { // the codec of MOSS-Audio-Tokenizer-Nano
+        auto u32 = [&](const std::string & key, uint32_t v) { gguf_set_val_u32(g, ("zerotts.codec." + key).c_str(), v); };
+        u32("sample_rate", 48000);
+        u32("frame_length", 3840);
+        u32("channel_count", 2);
+        u32("code_dim", 768);
+        u32("rvq_dim", 512);
+        u32("codebook_dim", 8);
+        u32("codebook_size", 1024);
+        u32("patch", 4);
+        u32("stage_count", 4);
+        gguf_set_val_str(g, "zerotts.codec.quantizer", "rlfq");
+        struct Stage { uint32_t in, out, layers, patch; float context_s; };
+        const Stage stages[] = {{192, 768, 4, 2, 10.0f}, {384, 768, 2, 2, 8.0f}, {384, 768, 2, 2, 6.0f}, {384, 240, 4, 240, 4.0f}};
+        for (int s = 0; s < 4; ++s) {
+            const std::string st = "stage." + std::to_string(s) + ".";
+            u32(st + "input_length", stages[s].in);
+            u32(st + "output_length", stages[s].out);
+            u32(st + "block_count", stages[s].layers);
+            u32(st + "patch", stages[s].patch);
+            u32(st + "embedding_length", 256);
+            u32(st + "feed_forward_length", 1024);
+            u32(st + "attention.head_count", 4);
+            gguf_set_val_f32(g, ("zerotts.codec." + st + "context_seconds").c_str(), stages[s].context_s);
+        }
+    }
+    const std::string path = (dir / (full ? "zerotts.gguf" : "zerotts_backbone.gguf")).string();
+    CHECK(gguf_write_to_file(g, path.c_str(), true));
+    gguf_free(g);
+    return path;
+}
+
 // the scheduler of each stage, by name: the model's own, <model>_<stage>_<core>
 static std::vector<std::string> scheduler_names(const Model & m) {
     std::vector<std::string> names;
@@ -335,6 +384,52 @@ int main(int argc, char ** argv) {
                                                              "cosyvoice3_vocoder_streaming_vocoder_scheduler"}));
     CHECK(tts->capabilities().speech && !tts->capabilities().transcription && !tts->capabilities().realtime);
     PipelineRunner runner(*tts);
+
+    // ZeroTTS, GGUF
+    {
+        const auto zero = load_model(write_zerotts_gguf(dir, true), header_only);
+        CHECK(std::string(zero->arch()) == "zerotts-tts-streaming");
+        CHECK(zero->task() == Task::TTS);
+        CHECK(zero->sample_rate() == 48000);
+        CHECK(zero->capabilities().speech && !zero->capabilities().transcription && !zero->capabilities().realtime);
+        const PipelineConfig zc = zero->pipeline_config();
+        CHECK(zc.stages.size() == 3);
+        CHECK(zc.stages[0].name == "preprocessing" && zc.stages[0].scheduler == SchedulerKind::Simple && zc.stages[0].next == "tts_engine");
+        CHECK(zc.stages[1].name == "tts_engine" && zc.stages[1].scheduler == SchedulerKind::Omni && zc.stages[1].next == "vocoder");
+        CHECK(zc.stages[2].name == "vocoder" && zc.stages[2].scheduler == SchedulerKind::StreamingVocoder && zc.stages[2].next.empty());
+        CHECK(scheduler_names(*zero) == (std::vector<std::string>{"zerotts_preprocessing_simple_scheduler",
+                                                                  "zerotts_tts_engine_omni_scheduler",
+                                                                  "zerotts_vocoder_streaming_vocoder_scheduler"}));
+        PipelineRunner zero_runner(*zero);
+
+        // the vocoder takes whole frames of 16 codes: one frame first, then as many as it
+        // has decoded so far, up to 16 frames; what is left when the input ends
+        const auto voc_ptr = stage_scheduler(*zero, zc.stages[2]);
+        Scheduler & voc = *voc_ptr;
+        const RequestId id = voc.submit();
+        ScheduleBatch batch;
+        CHECK(!voc.next_batch(batch));
+        const int64_t frame = 16;
+        voc.push_input(id, 100 * frame);
+        int64_t pos = 0;
+        for (int64_t frames : {1, 2, 4, 8, 16, 16, 16, 16, 16}) {
+            CHECK(voc.next_batch(batch));
+            CHECK(batch.items.size() == 1 && batch.items[0].pos == pos && batch.items[0].n_units == frames * frame);
+            voc.commit(batch);
+            pos += frames * frame;
+        }
+        CHECK(!voc.next_batch(batch)); // 5 frames left: less than a chunk
+        voc.push_input(id, 0, /*close =*/ true);
+        CHECK(voc.next_batch(batch));
+        CHECK(batch.items[0].n_units == 5 * frame);
+        voc.commit(batch);
+        CHECK(voc.pop_done().size() == 1);
+
+        // the published GGUF is the backbone only: it is described, and says so
+        const auto backbone = load_model(write_zerotts_gguf(dir, false), header_only);
+        CHECK(std::string(backbone->arch()) == "zerotts-tts-streaming");
+        CHECK(backbone->describe().find("backbone only") != std::string::npos);
+    }
 
     // unknown format
     bool threw = false;
