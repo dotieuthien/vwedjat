@@ -1,13 +1,24 @@
 // Blocks shared by models (src/layers/), against values from their reference.
 
+#include <vwedjat/model.hpp>
+
+#include "core/backend.hpp"
+#include "core/model_loader.hpp"
 #include "layers/mel.hpp"
+#include "layers/moss_codec.hpp"
+
+#include "moss_codec_fixture.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
 #include <vector>
 
+using namespace vwedjat;
 using namespace vwedjat::layers;
 
 #define CHECK(cond)                                                                \
@@ -57,8 +68,132 @@ static void test_mel_filter_bank() {
     CHECK(std::fabs(hertz_to_mel(600.0, MelScale::Slaney) - 9.0) < 1e-12);
 }
 
-int main() {
+//
+// MOSS audio tokenizer decoder, with small random weights
+//
+
+constexpr int kCodebooks = 3, kCodebookSize = 8;
+
+static std::string write_codec_gguf(const std::filesystem::path & dir) {
+    ggml_init_params params = {4 << 20, nullptr, false};
+    ggml_context * ctx = ggml_init(params);
+    gguf_context * g = gguf_init_empty();
+    moss_codec_fixture::set_keys(g, "test.", kCodebookSize);
+    moss_codec_fixture::add_tensors(g, ctx, kCodebooks, kCodebookSize);
+    const std::string path = (dir / "moss_codec.gguf").string();
+    CHECK(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+    ggml_free(ctx);
+    return path;
+}
+
+static double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::fabs(a[i] - b[i])));
+    return diff;
+}
+
+static void test_moss_codec(const std::filesystem::path & dir) {
+    init_backends();
+    ggml_backend_dev_t cpu = find_device("CPU");
+    const auto ml = ModelLoader::open(write_codec_gguf(dir));
+    const MossCodecParams p = MossCodecParams::load(*ml, "test.", kCodebooks);
+    CHECK(p.stages.size() == 2 && p.stages[0].context == 5 && p.stages[1].context == 7);
+    CHECK(p.tokens_per_frame(0) == 2 && p.tokens_per_frame(1) == 4);
+    const MossCodecWeights w = MossCodecWeights::declare(*ml, p);
+    const auto weights = ml->load(cpu);
+
+    const int n_frames = 40, S = moss_codec_fixture::kFrameSamples;
+    std::vector<int32_t> codes(size_t(n_frames) * kCodebooks);
+    for (size_t i = 0; i < codes.size(); ++i) codes[i] = int32_t((i * 7 + i / 5) % kCodebookSize);
+    auto frames = [&](const std::vector<int32_t> & all, int first, int n) {
+        return std::vector<int32_t>(all.begin() + first * kCodebooks, all.begin() + (first + n) * kCodebooks);
+    };
+
+    // the whole stream at once
+    MossCodecDecoder whole(p, w, cpu, 1, n_frames);
+    const std::vector<float> ref = whole.decode(0, codes);
+    CHECK(ref.size() == size_t(n_frames * S));
+    double peak = 0;
+    for (float x : ref) peak = std::max(peak, double(std::fabs(x)));
+    CHECK(peak > 1e-3 && std::isfinite(peak));
+
+    // The same stream in chunks: the same samples. The caches are rings a few tokens
+    // longer than the attention context, so 40 frames go around them several times.
+    MossCodecDecoder chunked(p, w, cpu, 2, 4);
+    auto in_chunks = [&](int slot, const std::vector<int32_t> & all, const std::vector<int> & sizes) {
+        std::vector<float> pcm;
+        int first = 0;
+        for (size_t i = 0; first < n_frames; ++i) {
+            const int n = std::min(sizes[i % sizes.size()], n_frames - first);
+            const std::vector<float> part = chunked.decode(slot, frames(all, first, n));
+            CHECK(part.size() == size_t(n * S));
+            pcm.insert(pcm.end(), part.begin(), part.end());
+            first += n;
+        }
+        return pcm;
+    };
+    const double d1 = max_diff(in_chunks(0, codes, {1}), ref);
+    chunked.reset_slot(0);
+    const double d2 = max_diff(in_chunks(0, codes, {1, 2, 4, 3}), ref);
+    std::printf("moss_codec: chunks of 1 frame %.2e, of 1, 2, 4, 3 frames %.2e from the whole stream (peak %.2f)\n", d1, d2, peak);
+    CHECK(d1 < 1e-5 * peak && d2 < 1e-5 * peak);
+
+    // without a reset the slot continues its stream: other samples
+    CHECK(max_diff(in_chunks(0, codes, {4}), ref) > 1e-3 * peak);
+    chunked.reset_slot(0);
+
+    // two streams, a chunk of each in turn: each as alone
+    std::vector<int32_t> other(codes.size());
+    for (size_t i = 0; i < other.size(); ++i) other[i] = int32_t((i * 3 + 1) % kCodebookSize);
+    const std::vector<float> ref_other = whole.decode(0, other); // `whole` has decoded 40 frames: not a new stream
+    whole.reset_slot(0);
+    const std::vector<float> ref_other_new = whole.decode(0, other);
+    CHECK(max_diff(ref_other, ref_other_new) > 1e-3 * peak);
+    std::vector<float> pcm_a, pcm_b;
+    for (int first = 0; first < n_frames; first += 4) {
+        const std::vector<float> a = chunked.decode(0, frames(codes, first, 4)), b = chunked.decode(1, frames(other, first, 4));
+        pcm_a.insert(pcm_a.end(), a.begin(), a.end());
+        pcm_b.insert(pcm_b.end(), b.begin(), b.end());
+    }
+    CHECK(max_diff(pcm_a, ref) < 1e-5 * peak && max_diff(pcm_b, ref_other_new) < 1e-5 * peak);
+
+    // Causal, with a bounded context: another code in frame 20 leaves the samples before
+    // it as they were, changes those of frame 20, and no longer reaches frame 30 (the
+    // three layers together see 4 + 4 tokens of 2 a frame and 6 of 4 a frame back).
+    std::vector<int32_t> changed = codes;
+    changed[size_t(20 * kCodebooks)] = (changed[size_t(20 * kCodebooks)] + 1) % kCodebookSize;
+    whole.reset_slot(0);
+    const std::vector<float> out = whole.decode(0, changed);
+    auto span_diff = [&](int first, int last) {
+        double diff = 0;
+        for (int i = first * S; i < last * S; ++i) diff = std::max(diff, double(std::fabs(out[size_t(i)] - ref[size_t(i)])));
+        return diff;
+    };
+    CHECK(span_diff(0, 20) == 0.0);
+    CHECK(span_diff(20, 21) > 1e-3 * peak);
+    CHECK(span_diff(30, n_frames) == 0.0);
+
+    // what decode() refuses
+    auto throws = [](const auto & fn) {
+        try {
+            fn();
+        } catch (const std::exception &) {
+            return true;
+        }
+        return false;
+    };
+    CHECK(throws([&] { chunked.decode(0, {}); }));
+    CHECK(throws([&] { chunked.decode(0, {1, 2}); }));                        // not whole frames
+    CHECK(throws([&] { chunked.decode(0, frames(codes, 0, 5)); }));           // more than its chunk
+    CHECK(throws([&] { chunked.decode(0, {0, 0, int32_t(kCodebookSize)}); })); // no such code
+    CHECK(throws([&] { chunked.decode(2, frames(codes, 0, 1)); }));           // no such slot
+}
+
+int main(int argc, char ** argv) {
     test_mel_filter_bank();
+    test_moss_codec(argc > 1 ? argv[1] : ".");
     std::printf("test_layers: ok\n");
     return 0;
 }
