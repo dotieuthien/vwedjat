@@ -86,9 +86,9 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         names the client event it answers (<code>error.event_id</code>). A bad event (<code>invalid_event</code>,
         <code>unsupported_event</code>, <code>invalid_audio</code>) leaves the session open; a server error ends it.
         <code>session.update</code> is answered with the session as it is. It sets the language of the audio
-        (<code>session.audio.input.transcription.language</code>), which the model gets as the request's
-        <code>language</code>; once audio has been sent the language cannot change
-        (<code>cannot_update_language</code>). The prompt is not applied yet.</p>
+        (<code>session.audio.input.transcription.language</code>), which is passed to the model with the request;
+        once audio has been sent the language cannot change (<code>cannot_update_language</code>). No model
+        applies the language yet, nor the prompt: Nemotron detects the language itself.</p>
 
       <h2>Text to speech</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \

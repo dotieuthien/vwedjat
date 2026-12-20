@@ -335,7 +335,8 @@ int main() {
 
     // Request parameters reach the runners of every stage, each request with its own:
     // "steps" is read in tts_engine and "voice" in vocoder. With one slot in those two
-    // stages the requests wait for it there, and their parameters with them.
+    // stages the requests wait for it there, and their parameters with them. The text "a"
+    // gives no token: all tts_engine gets of that request is its end, and its parameters.
     for (int slots : {0, 1}) {
         FakeTts model;
         model.slots = slots;
@@ -343,12 +344,13 @@ int main() {
         runner.start();
         Client client(runner);
 
-        struct Case { const char * steps, * voice; size_t samples; float value; };
-        const Case cases[] = {{"3", "loud", 30, 1.0f}, {nullptr, nullptr, 50, 0.5f}, {"7", nullptr, 70, 0.5f}, {nullptr, "loud", 50, 1.0f}};
+        struct Case { const char * text, * steps, * voice; size_t samples; float value; };
+        const Case cases[] = {{"abcd", "3", "loud", 30, 1.0f}, {"abcd", nullptr, nullptr, 50, 0.5f}, {"abcd", "7", nullptr, 70, 0.5f},
+                              {"abcd", nullptr, "loud", 50, 1.0f}, {"a", "4", "loud", 40, 1.0f}};
         std::vector<std::string> ids;
         for (const Case & c : cases) {
             OmniRequest request;
-            request.inputs.text = "abcd";
+            request.inputs.text = c.text;
             if (c.steps) request.params["steps"] = c.steps;
             if (c.voice) request.params["voice"] = c.voice;
             ids.push_back(client.submit(request));

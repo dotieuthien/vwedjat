@@ -400,9 +400,9 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 //           conversation.item.input_audio_transcription.delta as text is decoded;
 //           ...completed with the whole transcript; error
 // A session.update sets the language of the audio, session.audio.input.transcription.language
-// (session.input_audio_transcription.language of the older transcription sessions): the
-// request's "language" parameter, which the model reads. The request is opened with the
-// first audio, so the language is set before it and cannot change after.
+// (session.input_audio_transcription.language of the older transcription sessions): it is
+// the request's "language" parameter, for the model's runners to read. The request is
+// opened with the first audio, so the language is set before it and cannot change after.
 // Every server event has an event_id; an error names the client event it answers. A
 // request error (a bad event) leaves the session open; a server error (busy, the model
 // failed) ends it. PCM16 is mono at the model's sample rate (session.created says which),
@@ -481,25 +481,34 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         chunk.pcm = std::move(pcm);
         client.append_session(id, chunk);
     };
-    // the language a session.update gives, if it gives one
+    // The language a session.update gives, if it gives one. Nothing of an update that is
+    // refused is applied.
     auto update_language = [&](const json & event) {
         static const char * const kPaths[] = {"/session/audio/input/transcription/language",
                                               "/session/input_audio_transcription/language"};
+        bool        given = false;
+        std::string wanted;
         for (const char * path : kPaths) {
             const json::json_pointer at(path);
             if (!event.contains(at)) continue;
             const json & value = event.at(at);
             if (!value.is_null() && !value.is_string()) throw ProtocolError("'language' must be a string", "language", "invalid_event");
-            const std::string wanted = value.is_null() ? "" : value.get<std::string>();
-            if (wanted == language) continue;
-            if (!id.empty()) {
-                throw ProtocolError("the language of a session cannot change once audio has been sent", "language",
-                                    "cannot_update_language");
+            const std::string here = value.is_null() ? "" : value.get<std::string>();
+            if (given && here != wanted) {
+                throw ProtocolError("the session.update gives two languages: '" + wanted + "' and '" + here + "'", "language",
+                                    "invalid_event");
             }
-            language = wanted;
-            if (language.empty()) session.erase("input_audio_transcription");
-            else                  session["input_audio_transcription"] = {{"language", language}};
+            given  = true;
+            wanted = here;
         }
+        if (!given || wanted == language) return;
+        if (!id.empty()) {
+            throw ProtocolError("the language of a session cannot change once audio has been sent", "language",
+                                "cannot_update_language");
+        }
+        language = wanted;
+        if (language.empty()) session.erase("input_audio_transcription");
+        else                  session["input_audio_transcription"] = {{"language", language}};
     };
     std::string msg;
     bool committed = false;
