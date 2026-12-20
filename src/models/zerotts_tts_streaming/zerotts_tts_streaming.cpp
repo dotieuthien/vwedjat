@@ -122,6 +122,7 @@ public:
         // once its prefill has its <eot>, a later one when the one before it has ended.
         std::vector<std::vector<int32_t>> texts(batch.items.size());
         std::vector<Engine::Segment>      segments;
+        std::vector<char>                 begun(batch.items.size(), 0); // the item's request starts a segment in this round
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
             State & st = state_.at(size_t(item.slot));
@@ -140,12 +141,18 @@ public:
             }
             // TODO: the voice of the request ("voice"), once stages read request.params
             if (starts) segments.push_back({item.slot, &texts[i], nullptr, /*preset =*/ 0});
+            begun[i] = starts;
         }
         engine_->begin(segments);
 
-        std::vector<size_t> decoding; // the items that decode a frame
+        // The items that decode a frame: those of the requests that generate, and the prefill
+        // item that began a request's first segment. begin() left the state that predicts
+        // frame 0, and the request would wait a round for it: the frame comes with the
+        // others of this round, as a prompt's first token comes with its prefill.
+        std::vector<size_t> decoding;
         for (size_t i = 0; i < batch.items.size(); ++i) {
-            if (batch.items[i].phase == Phase::Decode && state_[size_t(batch.items[i].slot)].in_segment) decoding.push_back(i);
+            if (!state_[size_t(batch.items[i].slot)].in_segment) continue;
+            if (batch.items[i].phase == Phase::Decode || begun[i]) decoding.push_back(i);
         }
 
         for (size_t first = 0; first < decoding.size(); first += max_batch_) {
