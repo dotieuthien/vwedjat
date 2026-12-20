@@ -167,10 +167,15 @@ public:
     // The same for the segments of several slots, each slot once: their texts go through
     // the text encoder together and their <soa> through the decoder together. Starting a
     // segment costs more than its tokens, and the segments share it.
+    // The voice is latents, as above, or a voice of the checkpoint (Shared::voices) by its
+    // index: the voice latents attend to each other and to nothing of the request, so
+    // what they leave in a slot's caches is computed the first time the voice is used and
+    // copied after.
     struct Segment {
         int                          slot;
         const std::vector<int32_t> * text_ids;
-        const float *                voice;
+        const float *                voice;       // null with `preset`
+        int                          preset = -1; // a voice of the checkpoint
     };
     void begin(const std::vector<Segment> & segments);
 
@@ -215,7 +220,16 @@ private:
         ggml_tensor * in_h = nullptr, * in_id = nullptr, * in_ctrl_ids = nullptr, * logits = nullptr;
     };
 
+    // The decoder's keys and values of a checkpoint voice's positions, per layer
+    struct VoiceCache {
+        ggml_context *             ctx = nullptr;
+        ggml_backend_buffer_t      buf = nullptr;
+        std::vector<ggml_tensor *> k, v;
+    };
+
     Slot & slot_state(int slot); // allocates its caches the first time
+    // the voice positions between slots' caches and the voices' own: `save` from the slot, else to it
+    void   copy_voices(const std::vector<Slot *> & slots, const std::vector<int> & presets, bool save);
     void   run_text(const std::vector<Slot *> & slots, const std::vector<const std::vector<int32_t> *> & ids);
     void   run_voice(Slot & st, const float * voice);
     void   run_steps(const std::vector<Slot *> & slots, const std::vector<const int32_t *> & codes); // null codes: <soa>
@@ -224,6 +238,7 @@ private:
     const Shared &             s_;
     GraphRunner &              gr_;
     std::vector<Slot>          slots_;
+    std::vector<VoiceCache>    voices_;        // of the checkpoint's voices, those that have been used
     ggml_context *             local_ctx_ = nullptr;
     ggml_backend_buffer_t      local_buf_ = nullptr;
     std::vector<ggml_tensor *> lkv_k_, lkv_v_; // depth decoder, per layer: one frame of max_batch requests

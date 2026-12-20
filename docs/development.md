@@ -166,7 +166,9 @@ Checkpoints:
   The first segment's text is encoded in the request's prefill; a later one in the decode step
   after the segment before it, whose caches it takes over. The segments that start in a round
   are begun together: their texts go through the text encoder in one pass, each attending to
-  its own tokens, and their `<soa>` through the decoder in one step.
+  its own tokens, and their `<soa>` through the decoder in one step. A voice of the checkpoint is
+  run through the decoder the first time it is used and its positions are copied into a slot's
+  caches after: they attend to each other and to nothing of the request.
   The requests of a round go through the weights together: a frame costs the reading of the
   weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a
   matrix times the vectors of 8 requests takes the time of one. The depth decoder decodes their

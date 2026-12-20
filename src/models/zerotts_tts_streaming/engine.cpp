@@ -41,7 +41,7 @@ namespace {
 
 // graph keys of the engine's GraphRunner; the depth decoder's graphs, one per depth and
 // width, are from kLocalGraph on
-enum : uint64_t { kTextGraph = 1, kVoiceGraph, kStepGraph, kLocalGraph };
+enum : uint64_t { kTextGraph = 1, kVoiceGraph, kVoiceCopyGraph, kStepGraph, kLocalGraph };
 
 const char * const kArch = "zerotts-tts-streaming";
 
@@ -266,7 +266,8 @@ EngineWeights EngineWeights::declare(ModelLoader & ml, const Params & p) {
 // engine
 //
 
-Engine::Engine(const Shared & s, GraphRunner & gr, int max_slots, int max_batch) : s_(s), gr_(gr), slots_(size_t(max_slots)) {
+Engine::Engine(const Shared & s, GraphRunner & gr, int max_slots, int max_batch)
+    : s_(s), gr_(gr), slots_(size_t(max_slots)), voices_(s.voices.size()) {
     const Params & p = s_.p;
     if (max_batch < 1) throw std::logic_error(std::string(kArch) + ": batches of " + std::to_string(max_batch) + " requests");
     // a round of n requests runs at the first of these widths that holds them: a graph per
@@ -293,6 +294,10 @@ Engine::~Engine() {
     for (Slot & st : slots_) {
         if (st.buf) ggml_backend_buffer_free(st.buf);
         if (st.ctx) ggml_free(st.ctx);
+    }
+    for (VoiceCache & voice : voices_) {
+        if (voice.buf) ggml_backend_buffer_free(voice.buf);
+        if (voice.ctx) ggml_free(voice.ctx);
     }
     ggml_backend_buffer_free(local_buf_);
     ggml_free(local_ctx_);
@@ -359,6 +364,11 @@ void Engine::begin(const std::vector<Segment> & segments) {
                 throw std::logic_error(std::string(kArch) + ": slot " + std::to_string(segments[i].slot) + " twice in a begin()");
             }
         }
+        const int preset = segments[i].preset;
+        if (preset >= 0 ? size_t(preset) >= voices_.size() || segments[i].voice : !segments[i].voice) {
+            throw std::logic_error(std::string(kArch) + ": a segment takes latents or one of the checkpoint's " +
+                                   std::to_string(voices_.size()) + " voices (preset " + std::to_string(preset) + ")");
+        }
     }
     // a graph holds so many nodes: a segment's attention is some 20 of them a layer of the text encoder
     const size_t most = 32;
@@ -374,7 +384,24 @@ void Engine::begin(const std::vector<Segment> & segments) {
             ids.push_back(segments[i].text_ids);
         }
         run_text(slots, ids);
-        for (size_t i = first; i < last; ++i) run_voice(*slots[i - first], segments[i].voice);
+        // The voices: latents are run; a voice of the checkpoint is run the first time and
+        // kept, and copied into the slots that take it after.
+        std::vector<Slot *> copy_to;
+        std::vector<int>    copy_of;
+        for (size_t i = first; i < last; ++i) {
+            Slot & st = *slots[i - first];
+            const int preset = segments[i].preset;
+            if (preset < 0) {
+                run_voice(st, segments[i].voice);
+            } else if (!voices_[size_t(preset)].ctx) {
+                run_voice(st, s_.voices[size_t(preset)].latents.data());
+                copy_voices({&st}, {preset}, /*save =*/ true);
+            } else {
+                copy_to.push_back(&st);
+                copy_of.push_back(preset);
+            }
+        }
+        if (!copy_to.empty()) copy_voices(copy_to, copy_of, /*save =*/ false);
         // <soa>: the first position that sees the text; its hidden state predicts frame 0
         run_steps(slots, std::vector<const int32_t *>(slots.size(), nullptr));
     }
@@ -490,6 +517,49 @@ void Engine::run_voice(Slot & st, const float * voice) {
     set_i32(in_pos, iota(V));
     gr_.compute(gf);
     st.n_kv = V;
+}
+
+// The keys and values of the voice's positions are the first n_voice_queries of a layer's
+// caches: the keys position-major, the values transposed, as attn_cached() leaves them.
+void Engine::copy_voices(const std::vector<Slot *> & slots, const std::vector<int> & presets, bool save) {
+    const Params & p = s_.p;
+    const int64_t V = p.n_voice_queries, d_model = p.d_model;
+    const size_t  es = sizeof(float);
+    for (int preset : presets) {
+        VoiceCache & voice = voices_[size_t(preset)];
+        if (voice.ctx) continue;
+        ggml_init_params params = {ggml_tensor_overhead() * 2 * p.n_layers, nullptr, /*no_alloc =*/ true};
+        voice.ctx = ggml_init(params);
+        for (uint32_t l = 0; l < p.n_layers; ++l) {
+            voice.k.push_back(ggml_new_tensor_1d(voice.ctx, GGML_TYPE_F32, d_model * V));
+            voice.v.push_back(ggml_new_tensor_1d(voice.ctx, GGML_TYPE_F32, d_model * V));
+        }
+        voice.buf = ggml_backend_alloc_ctx_tensors_from_buft(voice.ctx, ggml_backend_dev_buffer_type(gr_.device()));
+        if (!voice.buf) {
+            ggml_free(voice.ctx);
+            voice = VoiceCache{};
+            throw std::runtime_error(std::string(kArch) + ": cannot allocate the caches of voice '" + s_.voices[size_t(preset)].name +
+                                     "' on " + ggml_backend_dev_name(gr_.device()));
+        }
+    }
+
+    ggml_context * c  = gr_.begin(kVoiceCopyGraph);
+    ggml_cgraph *  gf = nullptr;
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const VoiceCache & voice = voices_[size_t(presets[i])];
+        for (uint32_t l = 0; l < p.n_layers; ++l) {
+            ggml_tensor * k_slot  = ggml_view_1d(c, slots[i]->kv_k[l], d_model * V, 0);
+            ggml_tensor * v_slot  = ggml_view_2d(c, slots[i]->kv_v[l], V, d_model, es * size_t(p.n_ctx()), 0);
+            ggml_tensor * v_voice = ggml_view_2d(c, voice.v[l], V, d_model, es * size_t(V), 0);
+            add_root(gr_, gf, save ? ggml_cpy(c, k_slot, voice.k[l]) : ggml_cpy(c, voice.k[l], k_slot));
+            add_root(gr_, gf, save ? ggml_cpy(c, v_slot, v_voice) : ggml_cpy(c, v_voice, v_slot));
+        }
+    }
+    gr_.alloc(gf);
+    gr_.compute(gf);
+    if (!save) {
+        for (Slot * st : slots) st->n_kv = int(V);
+    }
 }
 
 // One decoder position of each of `slots`, at the slot's n_kv: <soa> when the `codes` are
