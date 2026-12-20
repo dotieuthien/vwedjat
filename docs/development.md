@@ -178,7 +178,9 @@ Checkpoints:
   the products with the codec's weights take the tokens of every chunk, and each chunk attends to
   the ring of its own slot; a call of the codec costs more than the frames it decodes, and the
   chunks share it. A request's caches hold a segment of up to 30 s (some 50 MB, and 30 MB more
-  in the codec).
+  in the codec), and are allocated when a request first runs in a slot: the model refuses limits
+  whose slots would not all fit in the device's free memory (`check_stages_fit()`), and names the
+  `--tts.engine.max_slots` that does.
 
 ## Layout
 

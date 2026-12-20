@@ -20,6 +20,7 @@
 #include <ggml-backend.h>
 #include <ggml.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -109,6 +110,22 @@ struct Rng {
 // The hparams of `ml` (zerotts_tts_streaming.cpp).
 Params load_params(const ModelLoader & ml);
 
+// What a stage takes on the device at its limits: the caches of its slots, when every
+// slot has run, and what the requests of a full batch take while it runs.
+struct StageMemory {
+    std::string stage;
+    int         slots = 0, batch = 0; // max_slots, max_batch_size
+    size_t      slot_bytes = 0;       // a slot's caches
+    size_t      batch_bytes = 0;      // a request of a batch, beside its caches
+
+    size_t bytes() const { return size_t(slots) * slot_bytes + size_t(std::min(slots, batch)) * batch_bytes; }
+};
+// Throws std::runtime_error when the stages together take more than `free_bytes` of
+// `device`: a slot's caches are allocated when a request first runs in it, and a request
+// that finds none fails with the others of its round, at the load the limits were set for.
+// The message gives the largest max_slots, the same for every stage, that fits.
+void check_stages_fit(const std::vector<StageMemory> & stages, size_t free_bytes, const std::string & device);
+
 // The hparams of `ml` and, with a device, its weights, tokenizer and voices onto it. Throws
 // std::runtime_error for a checkpoint that holds the backbone only.
 void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
@@ -158,6 +175,9 @@ public:
     ~Engine();
     Engine(const Engine &) = delete;
     Engine & operator=(const Engine &) = delete;
+
+    // what the caches of one slot take on the device once a segment has begun in it
+    static size_t slot_bytes(const Params & p);
 
     // Starts a segment: encodes `text_ids` (<bos> ... <eot>), runs the voice latents
     // (n_voice_queries * d_model floats, query by query) and <soa>, and leaves the hidden

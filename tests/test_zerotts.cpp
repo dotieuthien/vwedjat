@@ -763,6 +763,50 @@ static void test_reference_codec(const char * gguf, const char * frames_path, co
     CHECK(diff_two < tolerance);
 }
 
+// The limits of the stages against the device's memory: refused when they do not fit
+// together, with the largest max_slots that does.
+static void test_stage_memory(const std::string & path) {
+    const size_t MiB = size_t(1) << 20;
+    // 8 x 50 = 400 MiB, and 64 x 30 + 16 x 6 = 2016 MiB: a request of a batch takes 6 MiB more
+    const std::vector<StageMemory> stages = {{"tts_engine", 8, 8, 50 * MiB, 0}, {"vocoder", 64, 16, 30 * MiB, 6 * MiB}};
+    CHECK(stages[1].bytes() == 2016 * MiB);
+    check_stages_fit(stages, 2416 * MiB, "GPU0");
+    check_stages_fit({}, 0, "GPU0");
+    std::string why;
+    try {
+        check_stages_fit(stages, 2415 * MiB, "GPU0");
+    } catch (const std::runtime_error & e) {
+        why = e.what();
+    }
+    auto has = [&](const char * part) { return why.find(part) != std::string::npos; };
+    // sizes in the units of the device's tools: MiB below 1024 of them, GiB with a decimal from there
+    CHECK(has("zerotts-tts-streaming") && has("takes 2.4 GiB on GPU0") && has("8 slots of tts_engine 400 MiB"));
+    CHECK(has("64 slots of vocoder 2.0 GiB") && has("2.4 GiB are free"));
+    // the same slots in both stages: 28 x (50 + 30) + 16 x 6 = 2336 MiB fits, 29 does not
+    CHECK(has("--tts.engine.max_slots 28 fits"));
+    // fewer slots than the batch: every one of them can be in a batch
+    CHECK((StageMemory{"vocoder", 4, 16, 30 * MiB, 6 * MiB}).bytes() == 4 * 36 * MiB);
+
+    // a slot's caches as the stages allocate them: per layer the keys and values of every
+    // decoder position and text token, and of the codec's rings
+    auto l = load_checkpoint(path, find_device("CPU"));
+    const Params & p = l->s.p;
+    CHECK(Engine::slot_bytes(p) == size_t(p.n_layers) * 2 * p.d_model * (p.n_ctx() + p.max_text) * sizeof(float));
+    const layers::MossCodecParams & cp = l->s.codec;
+    size_t codec = 0;
+    for (size_t s = 0; s < cp.stages.size(); ++s) {
+        codec += size_t(cp.stages[s].n_layers) * 2 * cp.d_model * (cp.stages[s].context - 1 + 16 * cp.tokens_per_frame(s)) * sizeof(float);
+    }
+    CHECK(layers::MossCodecDecoder::slot_bytes(cp, 16) == codec && codec > 0);
+    CHECK(layers::MossCodecDecoder::slot_bytes(cp, 32) > codec); // a larger chunk, a longer ring
+    size_t masks = 0; // of a chunk of 16 frames: a row of the ring for each of its tokens
+    for (size_t s = 0; s < cp.stages.size(); ++s) {
+        const size_t tokens = 16 * cp.tokens_per_frame(s);
+        masks += (cp.stages[s].context - 1 + tokens) * tokens * sizeof(float);
+    }
+    CHECK(layers::MossCodecDecoder::chunk_bytes(cp, 16) == masks && masks > 0);
+}
+
 int main(int argc, char ** argv) {
     const fs::path dir = argc > 1 ? argv[1] : ".";
     init_backends();
@@ -770,6 +814,7 @@ int main(int argc, char ** argv) {
     const std::string backbone = write_tiny_gguf(dir, false);
     const std::string full = write_tiny_gguf(dir, true);
     test_engine(full);
+    test_stage_memory(full);
     test_tts_engine_stage(full);
     test_pipeline(full);
 
