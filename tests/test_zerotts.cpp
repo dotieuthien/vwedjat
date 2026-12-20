@@ -2,7 +2,7 @@
 // two slots interleaved, several slots a pass), the tts_engine stage, and text to PCM
 // through the three stages. With the real one, the frames of the
 // reference for the same ids, voice and draws:
-//   VWEDJAT_TEST_ZEROTTS=<zerotts-tts-f32.gguf>       (written by tools/convert/zerotts_to_gguf.py)
+//   VWEDJAT_TEST_ZEROTTS=<zerotts.f32.gguf>           (written by tools/convert/zerotts_to_gguf.py)
 //   VWEDJAT_TEST_ZEROTTS_VOICE=<voice.bin>            (n_voice_queries * d_model floats)
 //   VWEDJAT_TEST_ZEROTTS_IDS=<ids.txt>                (BPE ids with <bos> and <eot>, separated by spaces)
 //   VWEDJAT_TEST_ZEROTTS_FRAMES=<frames.json>         (the reference's frames for these, seed 1234)
