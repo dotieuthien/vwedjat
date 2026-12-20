@@ -303,6 +303,11 @@ Engine::~Engine() {
     ggml_free(local_ctx_);
 }
 
+size_t Engine::slot_bytes(const Params & p) {
+    // per layer: the decoder's keys and values, and the text's
+    return size_t(p.n_layers) * 2 * p.d_model * (size_t(p.n_ctx()) + p.max_text) * sizeof(float);
+}
+
 // A slot's caches are some 50 MB at the default sizes, so a slot that never runs has none.
 Engine::Slot & Engine::slot_state(int slot) {
     if (slot < 0 || size_t(slot) >= slots_.size()) {

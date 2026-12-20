@@ -97,6 +97,13 @@ public:
     // the slot starts a new stream
     void reset_slot(int slot);
 
+    // What the caches of one slot take on the device once it has decoded, for chunks of up
+    // to max_chunk_frames: a model checks its limits against the device's memory with it.
+    static size_t slot_bytes(const MossCodecParams & p, int max_chunk_frames);
+    // and what a chunk of that length takes beside them while a call decodes it: its
+    // attention masks, a row of a ring for each of its tokens
+    static size_t chunk_bytes(const MossCodecParams & p, int max_chunk_frames);
+
 private:
     struct Slot {
         ggml_context *        ctx = nullptr;

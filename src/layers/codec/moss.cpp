@@ -222,6 +222,24 @@ uint32_t MossCodecDecoder::ring(size_t stage) const {
     return p_.stages[stage].context - 1 + uint32_t(max_chunk_frames_) * p_.tokens_per_frame(stage);
 }
 
+size_t MossCodecDecoder::slot_bytes(const MossCodecParams & p, int max_chunk_frames) {
+    size_t bytes = 0; // the keys and the values of every layer's ring
+    for (size_t s = 0; s < p.stages.size(); ++s) {
+        const size_t ring = p.stages[s].context - 1 + size_t(max_chunk_frames) * p.tokens_per_frame(s);
+        bytes += size_t(p.stages[s].n_layers) * 2 * p.d_model * ring * sizeof(float);
+    }
+    return bytes;
+}
+
+size_t MossCodecDecoder::chunk_bytes(const MossCodecParams & p, int max_chunk_frames) {
+    size_t bytes = 0;
+    for (size_t s = 0; s < p.stages.size(); ++s) {
+        const size_t tokens = size_t(max_chunk_frames) * p.tokens_per_frame(s);
+        bytes += (p.stages[s].context - 1 + tokens) * tokens * sizeof(float);
+    }
+    return bytes;
+}
+
 MossCodecDecoder::Slot & MossCodecDecoder::slot_state(int slot) {
     if (slot < 0 || size_t(slot) >= slots_.size()) {
         throw std::logic_error(std::string(kWhat) + ": slot " + std::to_string(slot) + " of " + std::to_string(slots_.size()));

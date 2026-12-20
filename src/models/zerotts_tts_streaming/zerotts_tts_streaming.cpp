@@ -27,6 +27,7 @@
 #include <ggml-backend.h>
 
 #include <algorithm>
+#include <map>
 #include <random>
 #include <stdexcept>
 
@@ -75,6 +76,43 @@ constexpr int kMinFrames = 4; // <eoa> may not be drawn before
 // Frames of the codec's silence after a segment that another follows: a breath between
 // two sentences, and the codec's causal decoder does not run one into the next.
 constexpr int kSilenceFrames = 4;
+
+} // namespace
+
+void check_stages_fit(const std::vector<StageMemory> & stages, size_t free_bytes, const std::string & device) {
+    // "813 MiB", "19.8 GiB": the units of the device's own tools
+    auto size = [](size_t bytes) {
+        const size_t mib = (bytes + (size_t(1) << 19)) >> 20;
+        if (mib < 1024) return std::to_string(mib) + " MiB";
+        const size_t tenths = (bytes + (size_t(1) << 30) / 20) / ((size_t(1) << 30) / 10); // of a GiB, rounded
+        return std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " GiB";
+    };
+    size_t need = 0;
+    std::string what;
+    for (const StageMemory & st : stages) {
+        need += st.bytes();
+        what += (what.empty() ? "" : ", ") + std::to_string(st.slots) + " slots of " + st.stage + " " + size(st.bytes());
+    }
+    if (need <= free_bytes) return;
+
+    // the most slots, the same in every stage, that fit: the need grows with them
+    auto need_with = [&](int slots) {
+        size_t bytes = 0;
+        for (StageMemory st : stages) {
+            st.slots = slots;
+            bytes += st.bytes();
+        }
+        return bytes;
+    };
+    int fit = 0;
+    for (int step = 1 << 20; step > 0; step /= 2) {
+        if (need_with(fit + step) <= free_bytes) fit += step;
+    }
+    throw std::runtime_error(std::string(kName) + ": at its limits the model takes " + size(need) + " on " + device + " (" + what +
+                             ") and " + size(free_bytes) + " are free: --tts.engine.max_slots " + std::to_string(fit) + " fits");
+}
+
+namespace {
 
 //
 // stage runners
@@ -235,10 +273,13 @@ class ZeroTtsVocoderModelRunner : public ModelRunner {
 public:
     ZeroTtsVocoderModelRunner(const Shared & s, const SchedulerParams & params) : s_(s) {
         if (!s.device) return; // loaded without weights: run_batch fails
-        // the scheduler's largest chunk, in frames
-        const int max_frames = int(std::max(params.chunk, params.first_chunk) / s.p.num_codebooks);
         gr_    = std::make_unique<GraphRunner>(s.device);
-        codec_ = std::make_unique<layers::MossCodecDecoder>(s.codec, s.codec_weights, *gr_, params.max_slots, max_frames);
+        codec_ = std::make_unique<layers::MossCodecDecoder>(s.codec, s.codec_weights, *gr_, params.max_slots, chunk_frames(s, params));
+    }
+
+    // the scheduler's largest chunk, in frames
+    static int chunk_frames(const Shared & s, const SchedulerParams & params) {
+        return int(std::max(params.chunk, params.first_chunk) / s.p.num_codebooks);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -368,15 +409,41 @@ public:
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
         if (stage.name == "preprocessing") return std::make_unique<ZeroTtsPreprocessingModelRunner>(s_);
-        if (stage.name == "tts_engine")    return std::make_unique<ZeroTtsTtsEngineModelRunner>(s_, stage.params);
-        if (stage.name == "vocoder")       return std::make_unique<ZeroTtsVocoderModelRunner>(s_, stage.params);
+        const SchedulerParams & limits = stage.params;
+        if (stage.name == "tts_engine") {
+            check_memory({stage.name, limits.max_slots, limits.max_batch_size, Engine::slot_bytes(s_.p), 0});
+            return std::make_unique<ZeroTtsTtsEngineModelRunner>(s_, stage.params);
+        }
+        if (stage.name == "vocoder") {
+            const int frames = ZeroTtsVocoderModelRunner::chunk_frames(s_, stage.params);
+            check_memory({stage.name, limits.max_slots, limits.max_batch_size, layers::MossCodecDecoder::slot_bytes(s_.codec, frames),
+                          layers::MossCodecDecoder::chunk_bytes(s_.codec, frames)});
+            return std::make_unique<ZeroTtsVocoderModelRunner>(s_, stage.params);
+        }
         throw std::invalid_argument(std::string(kName) + " has no stage " + stage.name);
     }
 
 private:
+    // The limits of the two stages that keep state on the device against its free memory,
+    // once both are known: before the second is built with limits the device cannot hold
+    // at full load. The weights are on the device already; the graphs' own buffers, a few
+    // hundred MiB, are not counted.
+    void check_memory(const StageMemory & stage) const {
+        if (!s_.device) return; // loaded without weights: nothing runs
+        stage_memory_[stage.stage] = stage;
+        if (stage_memory_.size() < 2) return;
+        std::vector<StageMemory> stages;
+        for (const auto & entry : stage_memory_) stages.push_back(entry.second);
+        size_t free = 0, total = 0;
+        ggml_backend_dev_memory(s_.device, &free, &total);
+        if (total == 0) return; // the device does not say
+        check_stages_fit(stages, free, ggml_backend_dev_name(s_.device));
+    }
+
     Shared                   s_;
     std::unique_ptr<Weights> weights_;
     size_t                   n_tensors_;
+    mutable std::map<std::string, StageMemory> stage_memory_; // by stage, as create_model_runner() saw it last
 };
 
 } // namespace
