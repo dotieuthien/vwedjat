@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -27,6 +28,10 @@ struct IncomingMessage {
     std::string  request_id;
     Type         type;
     StagePayload data;
+    // The request's parameters; null when it has none. The Coordinator sends them with a
+    // NewRequest and a stage with all it routes, so that a stage has them with the first
+    // message of the request it gets.
+    std::shared_ptr<const RequestParams> params = nullptr;
 };
 
 // From the terminal stage to the Coordinator: a chunk of output.

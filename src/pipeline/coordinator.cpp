@@ -65,11 +65,15 @@ std::string Coordinator::submit(const OmniRequest & request, bool input_done) {
     metrics_.active.inc();
     count_input(*info, request.inputs, input_done);
 
-    // TODO: request.params for stages that read them (voice, language)
+    // the stages hand the parameters on with the request's output
+    std::shared_ptr<const RequestParams> params;
+    if (!request.params.empty()) {
+        params = std::make_shared<const RequestParams>(request.params);
+    }
     Stage * entry = stages_.front();
-    entry->submit({id, IncomingMessage::Type::NewRequest, request.inputs});
+    entry->submit({id, IncomingMessage::Type::NewRequest, request.inputs, params});
     if (input_done) {
-        entry->submit({id, IncomingMessage::Type::StreamDone, {}});
+        entry->submit({id, IncomingMessage::Type::StreamDone, {}, params});
     }
     return id;
 }
