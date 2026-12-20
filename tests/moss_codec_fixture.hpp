@@ -17,7 +17,8 @@ namespace moss_codec_fixture {
 constexpr int kSampleRate = 100, kFrameSamples = 12, kChannels = 2;
 constexpr int kCodeDim = 8, kRvqDim = 6, kCodebookDim = 4, kD = 8, kFf = 16;
 
-inline void set_keys(gguf_context * g, const std::string & prefix, int codebook_size) {
+inline void set_keys(gguf_context * g, const std::string & prefix, int codebook_size, float rope_base = 10000.0f,
+                     float norm_eps = 1e-5f) {
     const std::string base = prefix + "codec.";
     auto u32 = [&](const std::string & key, uint32_t v) { gguf_set_val_u32(g, (base + key).c_str(), v); };
     u32("sample_rate", kSampleRate);
@@ -42,6 +43,8 @@ inline void set_keys(gguf_context * g, const std::string & prefix, int codebook_
         u32(st + "feed_forward_length", kFf);
         u32(st + "attention.head_count", 2);
         gguf_set_val_f32(g, (base + st + "context_seconds").c_str(), stages[s].context_s);
+        gguf_set_val_f32(g, (base + st + "rope.freq_base").c_str(), rope_base);
+        gguf_set_val_f32(g, (base + st + "attention.layer_norm_epsilon").c_str(), norm_eps);
     }
 }
 

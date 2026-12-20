@@ -34,6 +34,8 @@ struct MossCodecParams {
         uint32_t n_layers   = 0;
         uint32_t context    = 0; // positions a token attends to
         uint32_t patch      = 0; // tokens out per token, after the output projection
+        float    rope_base  = 0; // the longest period of the positions' rotation
+        float    norm_eps   = 0; // of the layer norms
     };
 
     uint32_t sample_rate = 0, samples_per_frame = 0, channels = 0;
