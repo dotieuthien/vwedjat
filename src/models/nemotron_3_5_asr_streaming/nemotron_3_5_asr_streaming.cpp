@@ -493,7 +493,7 @@ public:
         gr_      = std::make_unique<GraphRunner>(s.device);
         encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_size);
 
-        // TODO: the language from the request ("language" param) once stages see request params
+        // TODO: the language of the request (BatchItem::param("language")), a prompt per stream
         const auto it = s.prompt_ids.find("auto");
         prompt_ = it == s.prompt_ids.end() ? -1 : it->second;
     }

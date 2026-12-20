@@ -57,16 +57,17 @@ private:
     void event_loop();
     bool process_input_requests(std::vector<IncomingMessage> & messages);
     bool admit_waiting();
-    void run_batch(const ScheduleBatch & batch);
+    void run_batch(ScheduleBatch & batch);
     bool retire_done();
 
     // output of a request: to the next stage, or to the Coordinator when terminal
-    void route(const std::string & request_id, const StagePayload & data, bool done);
+    void route(RequestId id, const StagePayload & data, bool done);
     void fail(const std::string & request_id, const std::string & error, ErrorKind kind);
 
     struct Waiting { // no free slot yet
-        StagePayload data;
-        bool         done = false;
+        StagePayload                         data;
+        bool                                 done = false;
+        std::shared_ptr<const RequestParams> params;
     };
 
     StageConfig                    config_;
@@ -84,6 +85,7 @@ private:
     std::map<std::string, RequestId> id_of_;      // request id -> scheduler id
     std::map<RequestId, std::string> request_of_; // scheduler id -> request id
     std::map<RequestId, StagePayload> input_;     // received, not scheduled yet
+    std::map<RequestId, std::shared_ptr<const RequestParams>> params_; // of the requests that have any
     std::deque<std::pair<std::string, Waiting>> waiting_queue_; // arrival order
 
     // vwedjat_stage_* series of this stage
