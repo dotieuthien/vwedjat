@@ -7,6 +7,7 @@
 //   cosyvoice-3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
 //   zipformer-asr-streaming:    asr [session]
 //   zipformer-asr-offline:      encoder [simple] -> decoder [simple]
+//   moshi-s2s-streaming:        mimi_encoder [session] -> lm [session] -> mimi_decoder [session]
 
 #include <vwedjat/scheduler.hpp>
 

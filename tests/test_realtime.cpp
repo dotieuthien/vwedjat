@@ -1,19 +1,34 @@
-// GET /v1/realtime: live transcription over a WebSocket. Without a checkpoint, the error
-// when no model that transcribes live audio is served (none, or an offline one). With VWEDJAT_TEST_NEMOTRON=<.gguf or folder> and
-// VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz WAV>, the WAV sent in 100 ms frames gives text before
-// it is committed, and the deltas add up to the final transcript (and to
-// VWEDJAT_TEST_NEMOTRON_TEXT when set).
+// GET /v1/realtime: live transcription (ASR) and live conversation (S2S) over a WebSocket.
+//
+// Without a checkpoint: the error when no model that transcribes or converses live is
+// served (none, or an offline one); with fake models, the events of a transcription (bad
+// events, a session update, the model failing), which flow each model gets, the
+// conversation's events, the busy refusal and the abort of a conversation the client leaves.
+//
+// With VWEDJAT_TEST_NEMOTRON=<.gguf or folder> and VWEDJAT_TEST_NEMOTRON_WAV=<16 kHz WAV>,
+// the WAV sent in 100 ms frames gives text before it is committed, and the deltas add up
+// to the final transcript (and to VWEDJAT_TEST_NEMOTRON_TEXT when set).
+//
+// With VWEDJAT_TEST_MOSHI=<GGUF> and VWEDJAT_TEST_MOSHI_REF=<folder with input.f32>
+// (see test_moshi.cpp; VWEDJAT_TEST_DEVICE picks the device), a conversation over the
+// WebSocket gives the text and the audio (as PCM16) of the same input sent through the
+// Client.
 
 #include <vwedjat/vwedjat.hpp>
 
+#include "serve/admission.hpp"
 #include "serve/audio.hpp"
 #include "serve/openai_api.hpp"
+#include "scheduling/chunked_session.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -101,7 +116,7 @@ static void expect_refused(std::vector<ServedModel> & models, const std::string 
         CHECK(ws.connect());
         const json event = next_event(ws);
         CHECK(event["type"] == "error" && event["event_id"].is_string());
-        CHECK(event["error"]["message"] == "no model that transcribes live audio is loaded");
+        CHECK(event["error"]["message"] == "no model that transcribes or converses over live audio is loaded");
         CHECK(event["error"]["type"] == "invalid_request_error" && event["error"]["code"] == "model_not_found");
         CHECK(event["error"]["param"] == "model");
     });
@@ -224,6 +239,226 @@ static void test_events() {
     models[0].runner->stop();
 }
 
+// S2S, as Moshi's frames: each whole frame of 4 samples gives them back at half the
+// level, with a letter on even frames only; a shorter tail gives nothing.
+constexpr int kEchoFrame = 4;
+
+struct EchoRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            const BatchItem & item = batch.items[i];
+            StagePayload frame;
+            if (item.phase != Phase::Decode && int(inputs[i].pcm.size()) == kEchoFrame) {
+                for (const float x : inputs[i].pcm) frame.pcm.push_back(0.5f * x);
+                const int64_t k = item.pos / kEchoFrame;
+                if (k % 2 == 0) frame.text = std::string(1, char('a' + k / 2 % 26));
+            }
+            out.push_back({item.id, frame, item.phase == Phase::Decode});
+        }
+        return out;
+    }
+};
+
+struct EchoS2sSessionScheduler : SessionScheduler {
+    using SessionScheduler::SessionScheduler;
+    const char * name() const override { return "echo_s2s_session_scheduler"; }
+
+protected:
+    bool    is_ready(const Request & r) const override { return chunked_session::is_ready(r, params().chunk); }
+    int64_t step_units(const Request & r) const override { return chunked_session::step_units(r, params().chunk); }
+};
+
+struct EchoS2s : Model {
+    const char * arch() const override { return "echo-s2s"; }
+    Task         task() const override { return Task::S2S; }
+    uint32_t     sample_rate() const override { return 24000; }
+    std::string  describe() const override { return ""; }
+    ModelCapabilities capabilities() const override {
+        ModelCapabilities c;
+        c.conversation = true;
+        return c;
+    }
+    PipelineConfig pipeline_config() const override {
+        SchedulerParams p;
+        p.chunk     = kEchoFrame;
+        p.max_slots = 2;
+        return {{{"s2s", SchedulerKind::Session, p, ""}}};
+    }
+    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
+        return std::make_unique<EchoS2sSessionScheduler>(stage.params);
+    }
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
+        return std::make_unique<EchoRunner>();
+    }
+};
+
+static ServedModel serve_model(std::unique_ptr<Model> model, const std::string & name) {
+    ServedModel m;
+    m.name   = name;
+    m.model  = std::move(model);
+    m.runner = std::make_unique<PipelineRunner>(*m.model);
+    m.runner->start();
+    m.client = std::make_unique<Client>(*m.runner);
+    return m;
+}
+
+static void stop(std::vector<ServedModel> & models) {
+    for (auto & m : models) {
+        m.client.reset();
+        m.runner->stop();
+    }
+}
+
+static std::string ws_url(int port, const std::string & query = "") {
+    return "ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime" + query;
+}
+
+// value of a counter of the model, 0 when it has none yet
+static double counter(const std::string & name, const std::string & model) {
+    for (const auto & s : metrics::snapshot()) {
+        if (s.name != name) continue;
+        for (const auto & [k, v] : s.labels) {
+            if (k == "model" && v == model) return s.value;
+        }
+    }
+    return 0.0;
+}
+
+// The conversation's output after the commit: audio, text deltas, transcript; checks the
+// event order and that the server closes after response.done.
+struct Conversation {
+    std::vector<float>       pcm;
+    std::string              deltas, transcript;
+    std::vector<std::string> errors; // error events on the way
+};
+
+static Conversation finish_conversation(httplib::ws::WebSocketClient & ws, const std::string & response_id) {
+    Conversation c;
+    for (;;) {
+        const json event = next_event(ws);
+        const std::string type = event["type"];
+        if (type == "response.output_audio.delta") {
+            CHECK(event["response_id"] == response_id);
+            const std::vector<float> part = decode_pcm16(decode_base64(event["delta"].get<std::string>()));
+            c.pcm.insert(c.pcm.end(), part.begin(), part.end());
+        } else if (type == "response.output_audio_transcript.delta") {
+            CHECK(!event["delta"].get<std::string>().empty());
+            c.deltas += event["delta"].get<std::string>();
+        } else if (type == "error") {
+            c.errors.push_back(event["error"]["message"]);
+        } else {
+            CHECK(type == "response.output_audio_transcript.done");
+            c.transcript = event["transcript"];
+            break;
+        }
+    }
+    const json done = next_event(ws);
+    CHECK(done["type"] == "response.done");
+    CHECK(done["response"]["id"] == response_id && done["response"]["status"] == "completed");
+    std::string msg;
+    CHECK(ws.read(msg) == httplib::ws::Fail); // the server closes
+    return c;
+}
+
+static void test_conversation() {
+    std::vector<ServedModel> models;
+    models.push_back(serve_model(std::make_unique<LiveAsr>(), "live"));
+    models.push_back(serve_model(std::make_unique<EchoS2s>(), "echo"));
+
+    with_server(models, [](int port) {
+        // without a model: the ASR flow; by name or architecture: the model's own
+        {
+            httplib::ws::WebSocketClient ws(ws_url(port));
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "transcription_session.created");
+        }
+        {
+            httplib::ws::WebSocketClient ws(ws_url(port, "?model=echo-s2s"));
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "session.created");
+        }
+
+        httplib::ws::WebSocketClient ws(ws_url(port, "?model=echo"));
+        ws.set_read_timeout(30);
+        CHECK(ws.connect());
+        const json created = next_event(ws);
+        CHECK(created["type"] == "session.created");
+        CHECK(created["session"]["model"] == "echo");
+        CHECK(created["session"]["input_sample_rate"] == 24000 && created["session"]["output_sample_rate"] == 24000);
+        CHECK(created["session"]["input_frame_samples"] == kEchoFrame);
+        const json response = next_event(ws);
+        CHECK(response["type"] == "response.created" && response["response"]["status"] == "in_progress");
+        const std::string response_id = response["response"]["id"];
+
+        // 5 whole frames and a tail of 2, in pieces that do not follow the frames: the
+        // first as base64 JSON, the rest binary
+        std::vector<float> input;
+        for (int i = 0; i < 5 * kEchoFrame + 2; ++i) input.push_back(float(i + 1) / 64.0f * (i % 2 ? 1.0f : -1.0f));
+        const std::vector<size_t> cuts = {0, 3, 9, 10, input.size()};
+        for (size_t k = 0; k + 1 < cuts.size(); ++k) {
+            const std::string pcm = encode_pcm16({input.begin() + std::ptrdiff_t(cuts[k]), input.begin() + std::ptrdiff_t(cuts[k + 1])});
+            CHECK(k == 0 ? ws.send(json{{"type", "input_audio_buffer.append"}, {"audio", base64(pcm)}}.dump())
+                         : ws.send(pcm.data(), pcm.size()));
+        }
+        // an unknown event gets an error and the conversation goes on
+        CHECK(ws.send(json{{"type", "response.cancel"}}.dump()));
+        CHECK(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+        const Conversation c = finish_conversation(ws, response_id);
+        CHECK(c.errors.size() == 1 && c.errors[0].find("response.cancel") != std::string::npos);
+        std::vector<float> want(input.begin(), input.begin() + 5 * kEchoFrame); // the tail gives nothing
+        for (float & x : want) x *= 0.5f;
+        CHECK(c.pcm == decode_pcm16(encode_pcm16(want)));
+        CHECK(c.deltas == "abc" && c.transcript == c.deltas); // frames 0, 2, 4
+    });
+    stop(models);
+}
+
+// Conversations take the model's places with no queue: one more is refused at once. A
+// client that leaves without a commit aborts its conversation and frees its place.
+static void test_busy_and_leave() {
+    std::vector<ServedModel> models;
+    models.push_back(serve_model(std::make_unique<EchoS2s>(), "echo"));
+    models[0].admission = Admission::for_model(models[0].model->pipeline_config(), Task::S2S, 1, 8);
+    CHECK(models[0].admission->max_running() == 1 && models[0].admission->max_queued() == 0);
+    Admission & admission = *models[0].admission;
+
+    with_server(models, [&](int port) {
+        const double aborted = counter("vwedjat_num_aborted_requests_total", "echo-s2s");
+        auto first = std::make_unique<httplib::ws::WebSocketClient>(ws_url(port));
+        first->set_read_timeout(30);
+        CHECK(first->connect());
+        CHECK(next_event(*first)["type"] == "session.created");
+        CHECK(next_event(*first)["type"] == "response.created");
+        const std::string frame = encode_pcm16(std::vector<float>(kEchoFrame, 0.25f));
+        CHECK(first->send(frame.data(), frame.size()));
+        CHECK(next_event(*first)["type"] == "response.output_audio.delta");
+
+        httplib::ws::WebSocketClient busy(ws_url(port));
+        busy.set_read_timeout(30);
+        CHECK(busy.connect());
+        const json refused = next_event(busy);
+        CHECK(refused["type"] == "error");
+        CHECK(refused["error"]["message"].get<std::string>().find("busy") != std::string::npos);
+
+        first->close(); // no commit
+        first.reset();
+        for (int i = 0; i < 5000 && admission.running() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(admission.running() == 0);
+        CHECK(counter("vwedjat_num_aborted_requests_total", "echo-s2s") == aborted + 1);
+
+        httplib::ws::WebSocketClient again(ws_url(port));
+        again.set_read_timeout(30);
+        CHECK(again.connect());
+        CHECK(next_event(again)["type"] == "session.created");
+        const std::string id = next_event(again)["response"]["id"];
+        CHECK(again.send(frame.data(), frame.size()));
+        CHECK(again.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+        CHECK(finish_conversation(again, id).pcm.size() == size_t(kEchoFrame));
+    });
+    stop(models);
+}
+
 static void test_nemotron(const char * model_path, const char * wav_path) {
     std::ifstream file(wav_path, std::ios::binary);
     CHECK(file);
@@ -283,9 +518,72 @@ static void test_nemotron(const char * model_path, const char * wav_path) {
     models[0].runner->stop();
 }
 
+
+static std::vector<float> read_f32(const std::string & path) {
+    std::ifstream file(path, std::ios::binary);
+    CHECK(file);
+    std::stringstream bytes;
+    bytes << file.rdbuf();
+    const std::string b = bytes.str();
+    std::vector<float> out(b.size() / sizeof(float));
+    std::memcpy(out.data(), b.data(), out.size() * sizeof(float));
+    return out;
+}
+
+static void test_moshi(const char * model_path, const char * ref_dir) {
+    // the input as the WebSocket carries it, so both paths see the same samples
+    const std::string pcm16 = encode_pcm16(read_f32(std::string(ref_dir) + "/input.f32"));
+    const std::vector<float> input = decode_pcm16(pcm16);
+
+    LoadOptions opts;
+    if (const char * device = std::getenv("VWEDJAT_TEST_DEVICE")) opts.device = device;
+    std::vector<ServedModel> models;
+    models.push_back(serve_model(load_model(model_path, opts), "moshi"));
+    CHECK(models[0].model->task() == Task::S2S);
+
+    // through the Client
+    Client & client = *models[0].client;
+    const std::string id = client.open_session();
+    StagePayload chunk;
+    chunk.pcm = input;
+    client.append_session(id, chunk);
+    client.close_session(id);
+    std::vector<float> want_pcm;
+    std::string        want_text;
+    for (;;) {
+        const StreamItem it = client.recv(id);
+        CHECK(it.error.empty());
+        want_pcm.insert(want_pcm.end(), it.data.pcm.begin(), it.data.pcm.end());
+        want_text += it.data.text;
+        if (it.done) break;
+    }
+
+    with_server(models, [&](int port) {
+        httplib::ws::WebSocketClient ws(ws_url(port, "?model=moshi"));
+        ws.set_read_timeout(600);
+        CHECK(ws.connect());
+        const json created = next_event(ws);
+        CHECK(created["type"] == "session.created" && created["session"]["input_frame_samples"] == 1920);
+        const std::string response_id = next_event(ws)["response"]["id"];
+        // 80 ms frames, as fast as they go
+        const size_t frame = 2 * 1920;
+        for (size_t i = 0; i < pcm16.size(); i += frame) {
+            CHECK(ws.send(pcm16.data() + i, std::min(frame, pcm16.size() - i)));
+        }
+        CHECK(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+        const Conversation c = finish_conversation(ws, response_id);
+        std::printf("moshi over /v1/realtime: %zu samples, text: %s\n", c.pcm.size(), c.transcript.c_str());
+        CHECK(c.transcript == want_text && c.deltas == want_text);
+        CHECK(c.pcm == decode_pcm16(encode_pcm16(want_pcm))); // the same samples, as PCM16
+    });
+    stop(models);
+}
+
 int main() {
     test_no_model();
     test_events();
+    test_conversation();
+    test_busy_and_leave();
     const char * model = std::getenv("VWEDJAT_TEST_NEMOTRON");
     const char * wav   = std::getenv("VWEDJAT_TEST_NEMOTRON_WAV");
     if (model && wav) {
@@ -293,6 +591,14 @@ int main() {
         test_nemotron(model, wav);
     } else {
         std::printf("skipped the live transcription (set VWEDJAT_TEST_NEMOTRON and VWEDJAT_TEST_NEMOTRON_WAV)\n");
+    }
+    const char * moshi     = std::getenv("VWEDJAT_TEST_MOSHI");
+    const char * moshi_ref = std::getenv("VWEDJAT_TEST_MOSHI_REF");
+    if (moshi && moshi_ref) {
+        if (!(model && wav)) init_backends();
+        test_moshi(moshi, moshi_ref);
+    } else {
+        std::printf("skipped the Moshi conversation (set VWEDJAT_TEST_MOSHI and VWEDJAT_TEST_MOSHI_REF)\n");
     }
     std::printf("test_realtime: ok\n");
     return 0;

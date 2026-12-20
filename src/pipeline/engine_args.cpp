@@ -1,4 +1,4 @@
-// Engine args of a task (--asr.engine.*, --tts.engine.*), applied to every stage of a
+// Engine args of a task (--asr.engine.*, --tts.engine.*, --s2s.engine.*), applied to every stage of a
 // model's pipeline before its schedulers and model runners are built: both size their
 // states from StageConfig::params.
 
@@ -11,9 +11,9 @@ namespace vwedjat {
 
 namespace {
 
-constexpr Task kTasks[] = {Task::ASR, Task::TTS};
+constexpr Task kTasks[] = {Task::ASR, Task::TTS, Task::S2S};
 
-const char * const kUsage = "per-task engine flags are --<task>.engine.<key> N, with task asr or tts and key "
+const char * const kUsage = "per-task engine flags are --<task>.engine.<key> N, with task asr, tts or s2s and key "
                             "max_slots or max_batch_size";
 
 std::optional<int> & field(EngineArgs & args, const std::string & key, const std::string & flag) {
@@ -59,9 +59,9 @@ void set_engine_arg(TaskEngineArgs & args, const std::string & flag, const std::
     const std::string task = name.substr(0, a), key = name.substr(b + 1);
     EngineArgs *      of   = nullptr;
     for (Task t : kTasks) {
-        if (task == to_string(t)) of = t == Task::ASR ? &args.asr : &args.tts;
+        if (task == to_string(t)) of = t == Task::ASR ? &args.asr : t == Task::TTS ? &args.tts : &args.s2s;
     }
-    if (!of) throw std::invalid_argument(flag + ": unknown task '" + task + "' (tasks: asr, tts)");
+    if (!of) throw std::invalid_argument(flag + ": unknown task '" + task + "' (tasks: asr, tts, s2s)");
     field(*of, key, flag) = positive(flag, value);
 }
 

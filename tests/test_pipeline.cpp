@@ -434,9 +434,11 @@ int main() {
         set_engine_arg(args, "--asr.engine.max_slots", "1024");
         set_engine_arg(args, "--asr.engine.max_batch_size", "256");
         set_engine_arg(args, "--tts.engine.max_batch_size", "4");
+        set_engine_arg(args, "--s2s.engine.max_slots", "3");
         CHECK(args.asr.max_slots == 1024 && args.asr.max_batch_size == 256);
         CHECK(!args.tts.max_slots && args.tts.max_batch_size == 4);
-        CHECK(&args.of(Task::ASR) == &args.asr && &args.of(Task::TTS) == &args.tts);
+        CHECK(args.s2s.max_slots == 3 && !args.s2s.max_batch_size);
+        CHECK(&args.of(Task::ASR) == &args.asr && &args.of(Task::TTS) == &args.tts && &args.of(Task::S2S) == &args.s2s);
 
         auto set = [&](const char * flag, const char * value) {
             return invalid([&] { set_engine_arg(args, flag, value); });
@@ -444,7 +446,7 @@ int main() {
         CHECK(has(set("--asr.engin.max_slots", "8"), "unknown option --asr.engin.max_slots; per-task engine flags"));
         CHECK(has(set("--asr.engine", "8"), "unknown option --asr.engine;"));
         CHECK(has(set("--asr.engine.max_slots.x", "8"), "unknown option --asr.engine.max_slots.x;"));
-        CHECK(has(set("--vad.engine.max_slots", "8"), "--vad.engine.max_slots: unknown task 'vad' (tasks: asr, tts)"));
+        CHECK(has(set("--vad.engine.max_slots", "8"), "--vad.engine.max_slots: unknown task 'vad' (tasks: asr, tts, s2s)"));
         CHECK(has(set("--asr.engine.max_batch_seqs", "8"),
                   "--asr.engine.max_batch_seqs: unknown key 'max_batch_seqs' (keys: max_slots, max_batch_size)"));
         CHECK(has(set("--asr.engine.max_batch_units", "8"), "unknown key 'max_batch_units'"));
@@ -453,8 +455,9 @@ int main() {
         }
         CHECK(args.asr.max_slots == 1024); // a refused value changes nothing
 
-        CHECK(invalid([&] { check_engine_args(args, {Task::ASR, Task::TTS}); }).empty());
-        CHECK(invalid([&] { check_engine_args(args, {Task::ASR}); }) == "--tts.engine.* is set, but no tts model is loaded");
+        CHECK(invalid([&] { check_engine_args(args, {Task::ASR, Task::TTS, Task::S2S}); }).empty());
+        CHECK(invalid([&] { check_engine_args(args, {Task::ASR, Task::S2S}); }) == "--tts.engine.* is set, but no tts model is loaded");
+        CHECK(invalid([&] { check_engine_args(args, {Task::ASR, Task::TTS}); }) == "--s2s.engine.* is set, but no s2s model is loaded");
         CHECK(invalid([&] { check_engine_args(args, {}); }) == "--asr.engine.* is set, but no asr model is loaded");
         CHECK(invalid([&] { check_engine_args(TaskEngineArgs{}, {}); }).empty());
     }

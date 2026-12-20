@@ -43,6 +43,16 @@ class Sample:
         audio, _ = sf.read(io.BytesIO(self.wav), dtype="int16")
         return audio.astype("<i2").tobytes()
 
+    def pcm16_at(self, rate: int) -> bytes:
+        """The samples at `rate` (linear interpolation), little-endian int16: a speech-to-speech
+        model takes 24 kHz, the sets are 16 kHz."""
+        if rate == self.rate:
+            return self.pcm16()
+        audio, _ = sf.read(io.BytesIO(self.wav), dtype="float32")
+        n = int(round(len(audio) * rate / self.rate))
+        x = np.interp(np.arange(n) * (self.rate / rate), np.arange(len(audio)), audio)
+        return np.round(np.clip(x, -1.0, 1.0) * 32767).astype("<i2").tobytes()
+
 
 def _to_wav(data: bytes) -> tuple[bytes, float, int]:
     audio, rate = sf.read(io.BytesIO(data), dtype="float32", always_2d=True)

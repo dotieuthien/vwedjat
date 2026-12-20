@@ -30,6 +30,7 @@
           <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-streaming-en">Streaming Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, streaming, English</td><td>safetensors F32, 262 MB (in review)</td></tr>
           <tr><td><a href="https://huggingface.co/dotieuthien/zipformer-en">Zipformer</a> (icefall, LibriSpeech)</td><td>speech recognition, whole utterance, English</td><td>safetensors F32, 260 MB (in review)</td></tr>
           <tr><td>CosyVoice3</td><td>text to speech</td><td>in progress</td></tr>
+          <tr><td><a href="https://huggingface.co/kyutai/moshiko-pytorch-bf16">Moshi</a></td><td>speech to speech, full duplex</td><td>kyutai's safetensors (BF16, 15 GB) with a <code>config.json</code>, or a Q8_0 GGUF (8.5 GB) from <code>tools/convert/moshi_to_gguf.py</code></td></tr>
         </tbody>
       </table></div>
 
@@ -39,6 +40,7 @@
         <tbody>
           <tr><td><code>nemotron-3.5-asr-streaming</code></td><td><code>asr</code> [session]</td></tr>
           <tr><td><code>cosyvoice-3-tts-streaming</code></td><td><code>preprocessing</code> [simple] → <code>tts_engine</code> [omni] → <code>vocoder</code> [streaming_vocoder]</td></tr>
+          <tr><td><code>moshi-s2s-streaming</code></td><td><code>mimi_encoder</code> [session] → <code>lm</code> [session] → <code>mimi_decoder</code> [session]</td></tr>
         </tbody>
       </table></div>
 
@@ -48,6 +50,8 @@
           model on Hugging Face use other schemas and do not load.</li>
         <li><strong>Nemotron, safetensors:</strong> the same repo's <code>model.safetensors</code> (F32) with transformers'
           configs; the transcripts match the GGUF's.</li>
+        <li><strong>Moshi, safetensors:</strong> kyutai's files as they are (LM, Mimi, SentencePiece model) in one folder with a
+          <code>config.json</code> of the LM's arguments and <code>"model_type": "moshi"</code>, which kyutai's repo does not have.</li>
       </ul>
       <p>Adding a model: see <a href="https://github.com/dotieuthien/vwedjat/blob/main/docs/development.md#add-a-model">the developer guide</a>.</p>
       <nav class="pager" data-docs-pager></nav>

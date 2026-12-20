@@ -3,11 +3,16 @@
 //
 //   ASR:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
 //   TTS:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [ENGINE ARGS] --text "..."
+//   S2S:  vwedjat bench --model M [--device D] [--streams N] [--rounds R] [--realtime] [ENGINE ARGS] AUDIO.wav
 //
 // Every stream of a round gets the same input. Streams that share a batch can still
 // give other outputs: a batch of another size rounds differently, which now and then
 // moves a borderline word. The report counts them; tests/ checks that streams keep
 // separate state.
+//
+// S2S streams are live conversations, fed one model step (the entry stage's chunk) at a
+// time. Output frame k answers once input frame k + 1 is in: its latency is the time
+// between the two, measured with --realtime (fed as fast as possible, it is queueing).
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -42,7 +47,7 @@ struct Options {
     int  rounds    = 3;
     bool realtime  = false;
     bool warmup    = true;
-    TaskEngineArgs engine; // --asr.engine.*, --tts.engine.*
+    TaskEngineArgs engine; // --asr.engine.*, --tts.engine.*, --s2s.engine.*
 };
 
 // One request as the client sees it.
@@ -51,7 +56,22 @@ struct Run {
     std::vector<float> pcm;
     Clock::time_point first_output, done, input_closed;
     bool              has_output = false;
+    std::vector<Clock::time_point> sent; // S2S: each whole input frame appended
+    std::vector<Clock::time_point> got;  // S2S: each output frame received
 };
+
+// Units of input per append: 160 ms of audio (ASR), one model step (S2S).
+size_t input_piece(const Model & model, int sample_rate) {
+    if (model.task() == Task::S2S) return size_t(model.pipeline_config().stages.front().params.chunk);
+    return size_t(sample_rate) * 160 / 1000;
+}
+
+// Live conversations an S2S model runs at once: its stages' slots.
+int conversation_slots(const PipelineConfig & config) {
+    int slots = 0;
+    for (const StageConfig & s : config.stages) slots = slots ? std::min(slots, s.params.max_slots) : s.params.max_slots;
+    return slots;
+}
 
 double percentile(std::vector<double> v, double q) {
     if (v.empty()) return 0.0;
@@ -70,14 +90,15 @@ std::string label(const metrics::Labels & labels, const std::string & key) {
     return "";
 }
 
-// One round: n_streams requests at once, fed in 160 ms pieces (ASR) or whole (TTS).
+// One round: n_streams requests at once, fed in pieces (ASR, S2S) or whole (TTS).
 std::vector<Run> run_round(Client & client, const Options & o, const std::vector<float> & audio, int sample_rate,
                            Clock::time_point & start) {
-    const bool asr = client.model().task() == Task::ASR;
+    const bool streamed = client.model().task() != Task::TTS;
+    const bool s2s      = client.model().task() == Task::S2S;
     std::vector<Run> runs(static_cast<size_t>(o.n_streams));
     start = Clock::now();
     for (auto & r : runs) {
-        if (asr) {
+        if (streamed) {
             r.id = client.open_session();
         } else {
             OmniRequest req;
@@ -88,14 +109,16 @@ std::vector<Run> run_round(Client & client, const Options & o, const std::vector
     }
     std::vector<std::thread> readers;
     for (auto & r : runs) {
-        readers.emplace_back([&client, &r] {
+        readers.emplace_back([&client, &r, s2s] {
             for (;;) {
                 const StreamItem item = client.recv(r.id);
+                const auto now = Clock::now();
                 if (!item.error.empty()) r.error = item.error;
                 if (!r.has_output && !item.data.empty()) {
                     r.has_output   = true;
-                    r.first_output = Clock::now();
+                    r.first_output = now;
                 }
+                if (s2s && !item.data.pcm.empty()) r.got.push_back(now);
                 r.text += item.data.text;
                 r.pcm.insert(r.pcm.end(), item.data.pcm.begin(), item.data.pcm.end());
                 if (item.done) break;
@@ -103,13 +126,19 @@ std::vector<Run> run_round(Client & client, const Options & o, const std::vector
             r.done = Clock::now();
         });
     }
-    if (asr) {
-        const size_t piece = size_t(sample_rate) * 160 / 1000;
+    if (streamed) {
+        const size_t piece = input_piece(client.model(), sample_rate);
         for (size_t i = 0, k = 0; i < audio.size(); i += piece, ++k) {
-            if (o.realtime) std::this_thread::sleep_until(start + std::chrono::milliseconds(160 * k));
+            if (o.realtime) { // a piece goes in once it has been spoken
+                std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
+                                                          std::chrono::duration<double>(double(i) / sample_rate)));
+            }
             StagePayload chunk;
             chunk.pcm.assign(audio.begin() + std::ptrdiff_t(i), audio.begin() + std::ptrdiff_t(std::min(audio.size(), i + piece)));
-            for (const auto & r : runs) client.append_session(r.id, chunk);
+            for (auto & r : runs) {
+                client.append_session(r.id, chunk);
+                if (s2s && chunk.pcm.size() == piece) r.sent.push_back(Clock::now());
+            }
         }
         if (o.realtime) { // the input ends when its audio does
             std::this_thread::sleep_until(start + std::chrono::duration_cast<Clock::duration>(
@@ -163,15 +192,21 @@ int bench(int argc, char ** argv) {
     const auto model = load_model(serve::resolve_model_path(o.source, o.revision, o.download_dir), lo);
     check_engine_args(o.engine, {model->task()});
     PipelineRunner runner(*model, o.engine);
+    if (model->task() == Task::S2S && o.n_streams > conversation_slots(runner.config())) {
+        throw std::invalid_argument(std::string(model->arch()) + " runs at most " + std::to_string(conversation_slots(runner.config())) +
+                                    " conversations at once (its stages' slots); --streams " + std::to_string(o.n_streams) +
+                                    " would make the others wait");
+    }
     runner.start();
     Client client(runner);
     const double load_s = seconds(Clock::now() - t_load);
     const bool   asr    = model->task() == Task::ASR;
+    const bool   s2s    = model->task() == Task::S2S;
     const int    sample_rate = int(model->sample_rate());
 
     std::vector<float> audio;
-    if (asr) {
-        if (o.audio_path.empty()) throw std::invalid_argument("an ASR bench needs AUDIO.wav");
+    if (asr || s2s) {
+        if (o.audio_path.empty()) throw std::invalid_argument(std::string("an ") + to_string(model->task()) + " bench needs AUDIO.wav");
         std::ifstream file(o.audio_path, std::ios::binary);
         if (!file) throw std::runtime_error("cannot open " + o.audio_path);
         std::stringstream bytes;
@@ -199,8 +234,9 @@ int bench(int argc, char ** argv) {
     if (!o.trace_path.empty()) trace::start(o.trace_path);
     const auto before = metrics::snapshot();
 
-    std::vector<double> first, final_, e2e, round_s;
+    std::vector<double> first, final_, e2e, round_s, frame_latency;
     double audio_in = 0.0, audio_out = 0.0;
+    size_t frames_in = 0, frames_out = 0;
     size_t n_runs = 0, n_differ = 0; // streams whose output is not the first stream's of their round
     std::string text;
     for (int r = 0; r < o.rounds; ++r) {
@@ -213,6 +249,11 @@ int bench(int argc, char ** argv) {
             last = std::max(last, seconds(x.done - start));
             audio_in  += double(audio.size()) / sample_rate;
             audio_out += double(x.pcm.size()) / sample_rate;
+            frames_in  += x.sent.size();
+            frames_out += x.got.size();
+            for (size_t k = 0; k < x.got.size() && k + 1 < x.sent.size(); ++k) {
+                frame_latency.push_back(seconds(x.got[k] - x.sent[k + 1]));
+            }
             n_runs    += 1;
             n_differ  += x.text != runs[0].text || x.pcm.size() != runs[0].pcm.size();
         }
@@ -224,9 +265,9 @@ int bench(int argc, char ** argv) {
 
     double busy = 0.0;
     for (double s : round_s) busy += s;
-    const double media = asr ? audio_in : audio_out; // seconds of audio handled
+    const double media = asr || s2s ? audio_in : audio_out; // seconds of audio handled
     char input[64];
-    if (asr) std::snprintf(input, sizeof(input), "%.2f s of audio", double(audio.size()) / sample_rate);
+    if (asr || s2s) std::snprintf(input, sizeof(input), "%.2f s of audio", double(audio.size()) / sample_rate);
     else     std::snprintf(input, sizeof(input), "%zu bytes of text", o.text.size());
     std::printf("input   %s, %d stream(s) x %d round(s), %s\n", input, o.n_streams, o.rounds,
                 o.realtime ? "fed at real time" : "as fast as possible");
@@ -236,7 +277,11 @@ int bench(int argc, char ** argv) {
     }
     std::printf("client  %-22s p50 %-10s p95 %-10s max %s\n", "first output", ms(percentile(first, .5)).c_str(),
                 ms(percentile(first, .95)).c_str(), ms(percentile(first, 1)).c_str());
-    std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", asr ? "end of audio -> final" : "end of input -> final",
+    if (s2s && o.realtime) {
+        std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", "frame latency", ms(percentile(frame_latency, .5)).c_str(),
+                    ms(percentile(frame_latency, .95)).c_str(), ms(percentile(frame_latency, 1)).c_str());
+    }
+    std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", asr || s2s ? "end of audio -> final" : "end of input -> final",
                 ms(percentile(final_, .5)).c_str(), ms(percentile(final_, .95)).c_str(), ms(percentile(final_, 1)).c_str());
     std::printf("        %-22s p50 %-10s p95 %-10s max %s\n", "whole request", ms(percentile(e2e, .5)).c_str(),
                 ms(percentile(e2e, .95)).c_str(), ms(percentile(e2e, 1)).c_str());
@@ -265,10 +310,14 @@ int bench(int argc, char ** argv) {
                     what.c_str(), (unsigned long long) n, ms(sum / double(n)).c_str(),
                     ms(metrics::quantile(s.bounds, c, 0.95)).c_str(), sum, 100.0 * sum / busy);
     }
+    if (s2s) {
+        std::printf("frames  %zu in, %zu out (one frame behind per stream)\n", frames_in / size_t(o.rounds),
+                    frames_out / size_t(o.rounds));
+    }
     if (n_differ > 0) {
         std::printf("differ  %zu of %zu streams gave another output than the first stream of their round\n", n_differ, n_runs);
     }
-    if (asr) std::printf("text    %s\n", text.c_str());
+    if (asr || s2s) std::printf("text    %s\n", text.c_str());
     if (!o.trace_path.empty()) std::printf("trace   %s (open in https://ui.perfetto.dev)\n", o.trace_path.c_str());
     return 0;
 }

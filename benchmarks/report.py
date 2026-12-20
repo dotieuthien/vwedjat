@@ -20,7 +20,7 @@ def q(xs, p):
 def throughput(mode: str, rows: list[dict]) -> tuple[float, float]:
     """(seconds of audio, requests) done per second of the level's measured time."""
     ok = [r for r in rows if r["ok"]]
-    if mode in ("closed", "realtime"):  # each repeat is one pass over the set: its wall clock
+    if mode in ("closed", "realtime", "s2s"):  # each repeat is one pass over the set: its wall clock
         reps = sorted({r["repeat"] for r in rows})
         per = [(sum(r["seconds"] for r in ok if r["repeat"] == k), sum(1 for r in ok if r["repeat"] == k),
                 next(r["wall_s"] for r in rows if r["repeat"] == k)) for k in reps]
@@ -37,13 +37,14 @@ def throughput(mode: str, rows: list[dict]) -> tuple[float, float]:
     return (sum(r["seconds"] for r in done) / (hi - lo), len(done) / (hi - lo)) if hi > lo else (0.0, 0.0)
 
 
-def score_rows(rows: list[dict], refs: dict[str, str], alone: dict[str, str] | None) -> None:
-    """Per request: WER fields against the transcript, and whether the text equals the one
-    the server gave for the same sample alone."""
+def score_rows(rows: list[dict], refs: dict[str, str] | None, alone: dict[str, str] | None) -> None:
+    """Per request: WER fields against the transcript (none without refs: s2s, whose text is
+    the assistant's), and whether the text equals the one the server gave for the same
+    sample alone."""
     for r in rows:
         if not r["ok"]:
             continue
-        e = wer.score(refs[r["id"]], r["text"])
+        e = wer.score(refs[r["id"]], r["text"]) if refs is not None else None
         if e is not None:
             r.update(substitutions=e.substitutions, deletions=e.deletions, insertions=e.insertions, hits=e.hits,
                      wer=e.wer)
@@ -83,7 +84,13 @@ def summarize(mode: str, concurrency: int, rows: list[dict], *, sla_s: float, ma
     if first or gaps:
         level.update(first_text_p50_s=q(first, 50), first_text_p90_s=q(first, 90),
                      inter_chunk_p50_s=q(gaps, 50), inter_chunk_p95_s=q(gaps, 95))
-    if mode == "realtime":
+    if mode == "s2s":  # the assistant's text has no reference; frame latency over the whole level
+        frames = [x for r in ok for x in r.get("frame_latency_s", [])]
+        audio = [r["first_audio_s"] for r in ok if r.get("first_audio_s") is not None]
+        level.update(wer=None, wer_below_50=None, n_above_50=None, scored=0,
+                     frame_latency_p50_s=q(frames, 50), frame_latency_p90_s=q(frames, 90),
+                     frame_latency_p99_s=q(frames, 99), first_audio_p90_s=q(audio, 90))
+    if mode in ("realtime", "s2s"):
         level["violations"] = sum(len(r.get("violations", [])) for r in counted)
     level["reject_rate"] = level["rejected"] / max(1, level["requests"])
     level["passed"] = (level["failed"] == 0 and level["reject_rate"] <= max_reject and not level.get("violations")
@@ -105,7 +112,7 @@ def _f(x, fmt):
 
 
 def table(levels: list[dict]) -> str:
-    head = ("| conc | ok/requests | failed | rejected | p50 (s) | p90 (s) | p95 (s) | p99 (s) | first text p90 (s) "
+    head = ("| conc | ok/requests | failed | rejected | p50 (s) | p90 (s) | p95 (s) | p99 (s) | first output p90 (s) "
             "| RTF p90 | RTFx | req/s | WER | match | batch | pass |")
     lines = [head, "|" + "---:|" * (head.count("|") - 1)]
     for lv in levels:
@@ -114,8 +121,9 @@ def table(levels: list[dict]) -> str:
         lines.append(
             f"| {lv['concurrency']} | {lv['ok']}/{lv['requests']} | {lv['failed']} | {lv['rejected']} "
             f"| {_f(lv['p50_s'], '.3f')} | {_f(lv['p90_s'], '.3f')} | {_f(lv['p95_s'], '.3f')} "
-            f"| {_f(lv['p99_s'], '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} | {_f(lv['rtf_p90'], '.4f')} | {lv['rtfx']:.1f} | {lv['requests_per_s']:.2f} "
-            f"| {lv['wer']:.2%} | {_f(lv['match'], '.1%')} | {batch} | {'yes' if lv['passed'] else 'no'} |")
+            f"| {_f(lv['p99_s'], '.3f')} | {_f(lv.get('first_text_p90_s', lv.get('first_audio_p90_s')), '.3f')} "
+            f"| {_f(lv['rtf_p90'], '.4f')} | {lv['rtfx']:.1f} | {lv['requests_per_s']:.2f} "
+            f"| {_f(lv['wer'], '.2%')} | {_f(lv['match'], '.1%')} | {batch} | {'yes' if lv['passed'] else 'no'} |")
     return "\n".join(lines)
 
 

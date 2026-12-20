@@ -3,7 +3,8 @@
   The page `vwedjat serve` shows at /: try the served models from a browser.
   One self-contained file (no CDN, no build step); CMake embeds it in the binary.
   It calls the server's public API only: /v1/models, /model_info,
-  /v1/audio/transcriptions, /v1/audio/speech.
+  /v1/audio/transcriptions, /v1/audio/speech, and the WebSocket /v1/realtime (live
+  transcription; live conversation with a speech-to-speech model).
 -->
 <html lang="en">
 <head>
@@ -148,6 +149,16 @@
   .send { width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; }
   .send:disabled { opacity: .25; cursor: default; }
 
+  /* speech to speech: a live conversation */
+  .talk { width: 100%; display: grid; gap: 14px; }
+  .talk .meter { display: grid; grid-template-columns: 72px 1fr; align-items: center; gap: 10px; font-size: 12px; color: var(--muted-fg); }
+  .talk .meter span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .talk canvas { width: 100%; height: 40px; }
+  .talk .row { display: flex; align-items: center; justify-content: center; gap: 14px; }
+  .talk .time { font: 15px var(--mono); }
+  .talk .answer { min-height: 1.65em; max-height: 9em; overflow-y: auto; }
+  .talk .meta { justify-content: center; }
+
   .veil { position: fixed; inset: 0; background: color-mix(in srgb, var(--bg) 80%, transparent); backdrop-filter: blur(2px); display: grid;
           place-items: center; z-index: 10; pointer-events: none; }
   .veil div { padding: 28px 40px; border: 2px dashed var(--fg); border-radius: 18px; font-size: 16px; font-weight: 500; background: var(--card); }
@@ -166,6 +177,7 @@
     <div class="seg" id="modes">
       <button data-mode="asr" class="on">Speech to text</button>
       <button data-mode="tts">Text to speech</button>
+      <button data-mode="s2s">Speech to speech</button>
     </div>
     <div class="spacer"></div>
     <div class="server" id="server"><span class="dot" id="dot"></span><span id="status">Connecting…</span></div>
@@ -209,6 +221,20 @@
       </div>
     </div>
   </main>
+
+  <main class="view" id="s2s-view" hidden>
+    <div class="wrap">
+      <div class="panel">
+        <div class="stage" id="talk"></div>
+        <div class="options">
+          <select class="pill" id="s2s-model" title="Model"></select>
+          <div class="spacer"></div>
+          <button class="btn primary" id="talk-start" disabled>Start</button>
+        </div>
+      </div>
+      <div class="results" id="talks"></div>
+    </div>
+  </main>
 </div>
 <input type="file" id="file" accept="audio/*" hidden>
 <div class="veil" id="veil" hidden><div>Drop audio to transcribe</div></div>
@@ -241,12 +267,13 @@ const store = {
 
 const state = {
   mode: "asr",
-  models: { asr: [], tts: [] },
+  models: { asr: [], tts: [], s2s: [] },
   info: {},      // model id -> /model_info entry
   input: null,   // {blob, name, seconds, peaks, decoded}: the audio to transcribe
   busy: false,
 };
 let live = null; // the live transcription while the microphone is on
+let talk = null; // the live conversation
 
 // --- theme -------------------------------------------------------------------
 
@@ -275,16 +302,17 @@ async function loadModels() {
     for (const m of details.models) state.info[m.id] = m;
     state.models.asr = models.data.filter((m) => m.task === "asr");
     state.models.tts = models.data.filter((m) => m.task === "tts");
+    state.models.s2s = models.data.filter((m) => m.task === "s2s");
     $("server").title = models.data.map((m) => m.id + " (" + m.task + ")").join("\n");
     $("dot").className = "dot ok";
     $("status").textContent = "Connected · " + models.data.length + (models.data.length === 1 ? " model" : " models");
-    for (const [mode, select] of [["asr", $("asr-model")], ["tts", $("tts-model")]]) {
+    for (const [mode, select] of [["asr", $("asr-model")], ["tts", $("tts-model")], ["s2s", $("s2s-model")]]) {
       select.replaceChildren(...state.models[mode].map((m) => new Option(m.id, m.id)));
       const tab = $("modes").querySelector(`[data-mode=${mode}]`);
       tab.disabled = state.models[mode].length === 0;
       tab.title = tab.disabled ? "No " + mode.toUpperCase() + " model is served" : "";
     }
-    setMode(state.models.asr.length || !state.models.tts.length ? "asr" : "tts");
+    setMode(["asr", "tts", "s2s"].find((m) => state.models[m].length) || "asr");
   } catch {
     $("dot").className = "dot down";
     $("status").textContent = "Server not reachable";
@@ -297,6 +325,7 @@ function setMode(mode) {
   for (const b of $("modes").children) b.classList.toggle("on", b.dataset.mode === mode);
   $("asr-view").hidden = mode !== "asr";
   $("tts-view").hidden = mode !== "tts";
+  $("s2s-view").hidden = mode !== "s2s";
   updateClear();
   updateButtons();
   if (mode === "tts") $("tts-text").focus();
@@ -306,12 +335,15 @@ $("modes").onclick = (e) => { const b = e.target.closest("button"); if (b && !b.
 function updateButtons() {
   $("transcribe").disabled = state.busy || !state.input || !!live || !$("asr-model").value;
   $("send").disabled = state.busy || !$("tts-text").value.trim() || !$("tts-model").value;
+  $("talk-start").disabled = !!talk || !$("s2s-model").value;
 }
 function updateClear() {
-  $("clear").hidden = state.mode === "asr" ? !$("results").children.length : !$("messages").children.length;
+  const list = { asr: $("results"), tts: $("messages"), s2s: $("talks") }[state.mode];
+  $("clear").hidden = !list.children.length;
 }
 $("clear").onclick = () => {
   if (state.mode === "asr") $("results").replaceChildren();
+  else if (state.mode === "s2s") $("talks").replaceChildren();
   else { $("messages").replaceChildren(); $("empty").hidden = false; }
   updateClear();
 };
@@ -498,13 +530,10 @@ const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
   process(inputs) { const c = inputs[0] && inputs[0][0]; if (c) this.port.postMessage(c.slice(0)); return true; }
 });`;
 
-async function startRecording() {
-  if (!navigator.mediaDevices) return stageIdle("The microphone needs https or localhost.");
-  const model = $("asr-model").value, rate = (state.info[model] && state.info[model].sample_rate) || 16000;
-  let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
-  catch (e) { return stageIdle("Microphone: " + e.message); }
-
+// The microphone as mono float PCM at `rate`: onSamples(samples, peak) for each piece the
+// browser hands over. Throws when the microphone is refused; close() releases it.
+async function openMic(rate, onSamples) {
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
   // capture at the model's rate when the browser can, else resample here (Firefox)
   let ctx, src;
   try { ctx = new AudioContext({ sampleRate: rate }); src = ctx.createMediaStreamSource(stream); }
@@ -513,6 +542,31 @@ async function startRecording() {
   const tap = new AudioWorkletNode(ctx, "tap");
   src.connect(tap);
   tap.connect(ctx.destination); // pulls the graph; the tap outputs silence
+  const ratio = ctx.sampleRate / rate;
+  let tail = new Float32Array(0), pos = 0;
+  tap.port.onmessage = (e) => {
+    let x = e.data;
+    if (ratio !== 1) { // linear interpolation to the model's rate
+      const v = new Float32Array(tail.length + x.length);
+      v.set(tail);
+      v.set(x, tail.length);
+      const out = [];
+      let p = pos;
+      for (; p + 1 < v.length; p += ratio) { const i = Math.floor(p), f = p - i; out.push(v[i] + (v[i + 1] - v[i]) * f); }
+      pos = p - (v.length - 1);
+      tail = v.slice(v.length - 1);
+      x = out;
+    }
+    let m = 0;
+    for (const s of x) m = Math.max(m, Math.abs(s));
+    onSamples(x, m);
+  };
+  return { close() { stream.getTracks().forEach((t) => t.stop()); if (ctx.state !== "closed") ctx.close(); } };
+}
+
+async function startRecording() {
+  if (!navigator.mediaDevices) return stageIdle("The microphone needs https or localhost.");
+  const model = $("asr-model").value, rate = (state.info[model] && state.info[model].sample_rate) || 16000;
 
   // the result card, filled as the text comes
   const card = el("div", "result"), head = el("div", "head"), when = el("span", "", "listening…");
@@ -522,8 +576,21 @@ async function startRecording() {
   $("results").prepend(card);
   updateClear();
 
-  const L = live = { stream, ctx, rate, ratio: ctx.sampleRate / rate, tail: new Float32Array(0), pos: 0,
-                     pcm: [], buf: [], queued: [], text: "", first: 0, t0: performance.now(), done: false };
+  const levels = new Array(90).fill(0.04);
+  const L = live = { rate, pcm: [], buf: [], queued: [], text: "", first: 0, t0: performance.now(), done: false };
+  try {
+    L.mic = await openMic(rate, (x, m) => {
+      for (const s of x) { L.pcm.push(s); L.buf.push(s); }
+      levels.push(Math.min(1, 0.04 + m * 1.6));
+      levels.shift();
+      flush(false);
+    });
+  } catch (e) {
+    live = null;
+    card.remove();
+    updateClear();
+    return stageIdle("Microphone: " + e.message);
+  }
   const url = new URL("/v1/realtime", location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   url.searchParams.set("model", model);
@@ -556,27 +623,6 @@ async function startRecording() {
       send(out.buffer);
     }
   };
-  const levels = new Array(90).fill(0.04);
-  tap.port.onmessage = (e) => {
-    let x = e.data;
-    if (L.ratio !== 1) { // linear interpolation to the model's rate
-      const v = new Float32Array(L.tail.length + x.length);
-      v.set(L.tail);
-      v.set(x, L.tail.length);
-      const out = [];
-      let p = L.pos;
-      for (; p + 1 < v.length; p += L.ratio) { const i = Math.floor(p), f = p - i; out.push(v[i] + (v[i + 1] - v[i]) * f); }
-      L.pos = p - (v.length - 1);
-      L.tail = v.slice(v.length - 1);
-      x = out;
-    }
-    let m = 0;
-    for (const s of x) { L.pcm.push(s); L.buf.push(s); m = Math.max(m, Math.abs(s)); }
-    levels.push(Math.min(1, 0.04 + m * 1.6));
-    levels.shift();
-    flush(false);
-  };
-
   // the stage: level meter, time, stop
   const meter = el("div", "live"), canvas = el("canvas"), row = el("div", "row"), time = el("span", "time", "0:00"), stop = el("button", "btn danger");
   stop.innerHTML = ICON.stop + "Stop";
@@ -594,8 +640,7 @@ async function startRecording() {
 
   const release = () => {
     cancelAnimationFrame(raf);
-    stream.getTracks().forEach((t) => t.stop());
-    if (ctx.state !== "closed") ctx.close();
+    L.mic.close();
   };
   stop.onclick = () => {
     release();
@@ -628,6 +673,180 @@ async function startRecording() {
   }
   updateButtons();
 }
+
+// --- speech to speech: a live conversation over /v1/realtime ------------------------
+// Full duplex: the microphone streams to the server without pause, in frames of the
+// model's step (session.created gives it), and the assistant's audio comes back frame by
+// frame and plays as it arrives. Output frame k answers once input frame k + 1 has been
+// sent: its latency is the time between the two.
+
+const TALK_SLACK = 0.1; // seconds of assistant audio buffered before it plays
+
+function pct(xs, q) {
+  if (!xs.length) return 0;
+  const v = [...xs].sort((a, b) => a - b);
+  return v[Math.min(v.length - 1, Math.floor(q * v.length))];
+}
+
+function talkStats(T) {
+  const ms = (s) => Math.round(s * 1000) + " ms";
+  const behind = Math.max(0, T.sentFrames - 1 - T.gotFrames) * T.frame / T.rate;
+  return [T.lat.length && "latency " + ms(T.lat[T.lat.length - 1]) + " · p50 " + ms(pct(T.lat, 0.5)) + " · p95 " + ms(pct(T.lat, 0.95)),
+          "behind " + ms(behind), "underruns " + T.under, T.gotFrames + " frames"].filter(Boolean);
+}
+
+function talkIdle(error) {
+  const box = el("div", "idle"), big = el("div", "big");
+  big.innerHTML = ICON.mic;
+  box.append(big, el("div", "title", "Talk with the model"),
+             el("div", "sub", "It listens and speaks at the same time. Use headphones: through speakers it hears its own voice."));
+  if (error) box.append(el("div", "err", error));
+  $("talk").replaceChildren(box);
+  updateButtons();
+}
+
+async function startTalk() {
+  if (!navigator.mediaDevices) return talkIdle("The microphone needs https or localhost.");
+  const model = $("s2s-model").value, rate = (state.info[model] && state.info[model].sample_rate) || 24000;
+  const out = new AudioContext(); // made on the click, so that it may play
+  const T = talk = { model, rate, outRate: rate, frame: 0, buf: [], sent: [], sentFrames: 0, gotFrames: 0, lat: [], under: 0,
+                     next: 0, text: "", t0: performance.now(), done: false };
+  updateButtons();
+
+  // the stage: two level meters, time, stop, the assistant's text, live stats
+  const you = new Array(90).fill(0.04), them = new Array(90).fill(0.04);
+  const box = el("div", "talk"), row = el("div", "row"), time = el("span", "time", "0:00"), stop = el("button", "btn danger");
+  const meters = [["You", you], [model, them]].map(([name, levels]) => {
+    const m = el("div", "meter"), c = el("canvas");
+    m.append(el("span", "", name), c);
+    return [m, c, levels];
+  });
+  const answer = el("div", "answer dim caret", "listening…"), stats = el("div", "meta");
+  stop.innerHTML = ICON.stop + "Stop";
+  stop.id = "talk-stop";
+  row.append(el("span", "pulse"), time, stop);
+  box.append(...meters.map((m) => m[0]), row, answer, stats);
+  $("talk").replaceChildren(box);
+  let raf = 0;
+  const frameLoop = () => {
+    for (const [, c, levels] of meters) drawWave(c, levels, 1);
+    time.textContent = fmtTime((performance.now() - T.t0) / 1000);
+    raf = requestAnimationFrame(frameLoop);
+  };
+  raf = requestAnimationFrame(frameLoop);
+
+  const url = new URL("/v1/realtime", location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  url.searchParams.set("model", model);
+  const ws = new WebSocket(url);
+  // whole frames of PCM16, once the session says how long a frame is
+  const flush = (all) => {
+    if (!T.frame || ws.readyState !== WebSocket.OPEN) return;
+    while (T.buf.length >= T.frame || (all && T.buf.length)) {
+      const part = T.buf.splice(0, T.frame), pcm = new Int16Array(part.length);
+      for (let i = 0; i < part.length; i++) pcm[i] = Math.max(-1, Math.min(1, part[i])) * 0x7fff;
+      ws.send(pcm.buffer);
+      if (part.length === T.frame) { T.sent.push(performance.now()); T.sentFrames++; }
+    }
+  };
+  const play = (b64) => {
+    const bytes = atob(b64), n = bytes.length >> 1;
+    if (!n) return;
+    const buf = out.createBuffer(1, n, T.outRate), ch = buf.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < n; i++) {
+      const v = bytes.charCodeAt(2 * i) | (bytes.charCodeAt(2 * i + 1) << 8);
+      ch[i] = (v >= 0x8000 ? v - 0x10000 : v) / 32768;
+      peak = Math.max(peak, Math.abs(ch[i]));
+    }
+    if (T.next < out.currentTime) { // the queue ran dry: start again after some slack
+      if (T.gotFrames > 1) T.under++;
+      T.next = out.currentTime + TALK_SLACK;
+    }
+    const src = out.createBufferSource();
+    src.buffer = buf;
+    src.connect(out.destination);
+    src.start(T.next);
+    T.next += buf.duration;
+    them.push(Math.min(1, 0.04 + peak * 1.6));
+    them.shift();
+  };
+  ws.onopen = () => flush(false);
+  ws.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === "session.created") {
+      T.frame = ev.session.input_frame_samples || Math.round(rate * 0.08);
+      T.outRate = ev.session.output_sample_rate || rate;
+      flush(false);
+    } else if (ev.type === "response.output_audio.delta") {
+      const now = performance.now(), k = T.gotFrames++;
+      if (T.sent[k + 1] != null) T.lat.push((now - T.sent[k + 1]) / 1000);
+      play(ev.delta);
+      stats.replaceChildren(...talkStats(T).map((x) => el("span", "", x)));
+    } else if (ev.type === "response.output_audio_transcript.delta") {
+      T.text += ev.delta;
+      answer.className = "answer caret";
+      answer.textContent = T.text;
+      answer.scrollTop = answer.scrollHeight;
+    } else if (ev.type === "response.output_audio_transcript.done") {
+      T.text = ev.transcript;
+    } else if (ev.type === "response.done") {
+      finish(null);
+    } else if (ev.type === "error") {
+      T.error = ev.error.message;
+    }
+  };
+  ws.onclose = () => finish(T.error || (T.stopping ? null : "The connection to the server closed."));
+
+  try {
+    T.mic = await openMic(rate, (x, m) => {
+      if (T.stopping) return;
+      for (const s of x) T.buf.push(s);
+      you.push(Math.min(1, 0.04 + m * 1.6));
+      you.shift();
+      flush(false);
+    });
+  } catch (e) {
+    T.error = "Microphone: " + e.message;
+    ws.close();
+    return;
+  }
+  if (T.done) return T.mic.close(); // refused (busy) while the microphone opened
+
+  stop.onclick = () => {
+    T.stopping = true;
+    T.mic.close();
+    flush(true);
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "input_audio_buffer.commit" }));
+    else ws.close();
+    stop.disabled = true;
+    answer.classList.remove("caret");
+  };
+  function finish(error) {
+    if (T.done) return;
+    T.done = true;
+    cancelAnimationFrame(raf);
+    if (T.mic) T.mic.close();
+    if (ws.readyState <= WebSocket.OPEN) ws.close();
+    setTimeout(() => out.close(), Math.max(0, T.next - out.currentTime) * 1000 + 200); // let the last frames play
+    talk = null;
+    talkIdle(error && !T.gotFrames ? error : null);
+    if (error && !T.gotFrames) return;
+
+    const card = el("div", "result"), head = el("div", "head"), text = el("div", "answer"), meta = el("div", "meta");
+    head.append(el("b", "", "Conversation " + clock()), el("span", "", fmtTime((performance.now() - T.t0) / 1000)));
+    text.className = "answer" + (T.text ? "" : " dim");
+    text.textContent = T.text || "(no text)";
+    card.append(head, text, meta);
+    if (error) card.append(el("div", "answer error", error));
+    if (T.text) meta.append(copyButton(T.text));
+    for (const x of talkStats(T)) meta.append(el("span", "", x));
+    meta.title = model;
+    $("talks").prepend(card);
+    updateClear();
+  }
+}
+$("talk-start").onclick = () => { if (!$("talk-start").disabled) startTalk(); };
 
 // --- speech to text: a request and its result card ----------------------------
 
@@ -745,10 +964,11 @@ function autosize() { const t = $("tts-text"); t.style.height = "auto"; t.style.
 $("tts-text").oninput = () => { autosize(); updateButtons(); };
 $("tts-text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").click(); } };
 addEventListener("keydown", (e) => { if (e.key === "Enter" && state.mode === "asr" && document.activeElement === document.body) $("transcribe").click(); });
-$("asr-model").onchange = $("tts-model").onchange = updateButtons;
+$("asr-model").onchange = $("tts-model").onchange = $("s2s-model").onchange = updateButtons;
 addEventListener("resize", redrawWaves);
 
 stageIdle();
+talkIdle();
 loadModels();
 </script>
 </body>

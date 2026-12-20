@@ -79,6 +79,25 @@ static void test_admission() {
     got[1].reset();
     CHECK(a->running() == 0);
 
+    // S2S: as many conversations as the stages have slots, none queued
+    PipelineConfig config;
+    SchedulerParams few, many;
+    few.max_slots  = 2;
+    many.max_slots = 8;
+    config.stages = {{"a", SchedulerKind::Session, many, "b"}, {"b", SchedulerKind::Session, few, ""}};
+    auto s2s = Admission::for_model(config, Task::S2S, 256, 256);
+    CHECK(s2s->max_running() == 2 && s2s->max_queued() == 0);
+    CHECK(Admission::for_model(config, Task::S2S, 1, 256)->max_running() == 1);
+    auto asr = Admission::for_model(config, Task::ASR, 256, 128);
+    CHECK(asr->max_running() == 256 && asr->max_queued() == 128);
+    refused = false;
+    try {
+        Admission::for_model(config, Task::S2S, 0, 0);
+    } catch (const std::invalid_argument &) {
+        refused = true;
+    }
+    CHECK(refused);
+
     // a place outlives the admission object's last other owner
     std::shared_ptr<void> kept = Admission::create(1, 0)->enter();
     CHECK(kept);

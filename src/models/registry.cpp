@@ -23,6 +23,7 @@ std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_ba
 std::unique_ptr<Model> load_zipformer_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_moshi_s2s_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
 
@@ -33,12 +34,18 @@ const Loader kModels[] = {
     load_zipformer_asr_streaming,
     load_zipformer_asr_offline,
     load_cosyvoice_3_tts_streaming,
+    load_moshi_s2s_streaming,
 };
 
 } // namespace
 
 const char * to_string(Task task) {
-    return task == Task::ASR ? "asr" : "tts";
+    switch (task) {
+        case Task::ASR: return "asr";
+        case Task::TTS: return "tts";
+        case Task::S2S: return "s2s";
+    }
+    return "unknown";
 }
 
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
@@ -46,6 +53,7 @@ std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
     if (capabilities.transcription) names.push_back("transcription");
     if (capabilities.realtime) names.push_back("realtime");
     if (capabilities.speech) names.push_back("speech");
+    if (capabilities.conversation) names.push_back("conversation");
     return names;
 }
 

@@ -43,6 +43,9 @@ int main() {
     CHECK(page.find("<title>vwedjat</title>") != std::string::npos);
     CHECK(page.find("/v1/audio/transcriptions") != std::string::npos);
     CHECK(page.find("/v1/audio/speech") != std::string::npos);
+    CHECK(page.find("\"/v1/realtime\"") != std::string::npos);
+    CHECK(page.find("data-mode=\"s2s\"") != std::string::npos);            // the conversation tab
+    CHECK(page.find("response.output_audio.delta") != std::string::npos);   // plays the assistant's audio
     CHECK(page.find("://") == std::string::npos); // nothing from the internet: works offline
 
     const auto on = get("/");

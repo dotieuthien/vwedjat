@@ -25,6 +25,13 @@ Through the WebSocket /v1/realtime (streaming models):
             --realtime-protocol sglang speaks SGLang-Omni's native session instead of the
             OpenAI transcription session; the times are taken at the same points.
 
+  s2s       Speech-to-speech models: N conversations always in flight, every sample once
+            per repeat, as the user's side. Each sends its audio, resampled to the model's
+            rate, in the model's frames at the pace of speech (x --pace), then commits.
+            Output frame k answers once input frame k + 1 is in; frame latency is the time
+            between the two. Latency = the conversation's P90 frame latency; also the first
+            audio, and frame latency pooled over the level.
+
 Both at once (--mode suite, its third table):
 
   mixed     realtime, while U whole files stay in flight through POST: a server that takes
@@ -40,6 +47,7 @@ import random
 import time
 
 import aiohttp
+import numpy as np
 
 from benchmarks.datasets import Sample
 
@@ -183,6 +191,86 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
         row["error"] = f"{type(e).__name__}: {e}"
     row["t_done"] = time.perf_counter() - t0
     row.setdefault("latency_s", row["t_done"] - row["t_send"])
+    return row
+
+
+async def conversation_session(session: aiohttp.ClientSession, url: str, sample: Sample, t0: float,
+                               pace: float) -> dict:
+    """One conversation over the realtime WebSocket with a speech-to-speech model, the sample
+    as the user's side, sent at `pace` times the speed of speech (0: as fast as possible).
+    Times relative to t0; the first audio relative to the connection."""
+    row = dict(id=sample.id, seconds=sample.seconds, ok=False, rejected=False, violations=[])
+    start = time.perf_counter()
+    row["t_send"] = start - t0
+    try:
+        async with await _ws_connect(session, url, row) as ws:
+            created = json.loads((await ws.receive()).data)
+            if created.get("type") == "error":  # a model with all its conversations taken
+                message = created.get("error", {}).get("message", "")
+                row["rejected"] = "busy" in message
+                raise ValueError(message)
+            if created.get("type") != "session.created":
+                raise ValueError(f"first event {created.get('type')!r}, not session.created")
+            info = created.get("session", {})
+            rate = info.get("input_sample_rate", sample.rate)
+            frame = 2 * (info.get("input_frame_samples") or round(rate * 0.08))  # bytes of PCM16
+            pcm = sample.pcm16_at(rate)
+            sent: list[float] = []  # each whole frame sent
+
+            async def send():
+                audio0 = time.perf_counter()
+                for i in range(0, len(pcm), frame):
+                    chunk = pcm[i:i + frame]
+                    if pace > 0:  # a frame leaves once its audio has been spoken
+                        due = audio0 + (i + len(chunk)) / 2 / rate / pace
+                        await asyncio.sleep(max(0.0, due - time.perf_counter()))
+                    await ws.send_bytes(chunk)
+                    if len(chunk) == frame:
+                        sent.append(time.perf_counter())
+                await ws.send_str(json.dumps({"type": "input_audio_buffer.commit"}))
+
+            sender = asyncio.create_task(send())
+            got, deltas, transcript, done = [], [], None, False
+            try:
+                async for msg in ws:
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        break
+                    event = json.loads(msg.data)
+                    kind = event.get("type", "")
+                    if kind == "response.output_audio.delta":
+                        got.append(time.perf_counter())
+                        if not event.get("delta"):
+                            row["violations"].append("an empty audio delta")
+                    elif kind == "response.output_audio_transcript.delta":
+                        deltas.append(event.get("delta", ""))
+                    elif kind == "response.output_audio_transcript.done":
+                        transcript = event.get("transcript", "")
+                    elif kind == "response.done":
+                        done = True
+                        break
+                    elif kind == "error":
+                        row["violations"].append(f"error event: {event.get('error', {}).get('message')}")
+                end = time.perf_counter()
+                if done:
+                    await sender
+            finally:
+                if not sender.done():
+                    sender.cancel()
+        if not done:
+            raise ValueError("the conversation closed without response.done")
+        if len(got) != max(0, len(sent) - 1):
+            row["violations"].append(f"{len(got)} output frames for {len(sent)} input frames, expected one fewer")
+        if transcript is None or "".join(deltas) != transcript:
+            row["violations"].append("the transcript deltas do not add up to the done transcript")
+        lat = [g - sent[k + 1] for k, g in enumerate(got) if k + 1 < len(sent)]
+        row.update(ok=True, text=transcript or "", frames_in=len(sent), frames_out=len(got), frame_latency_s=lat,
+                   latency_s=float(np.percentile(lat, 90)) if lat else None,
+                   first_audio_s=got[0] - start if got else None, rtf=(end - start) / sample.seconds)
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
+        row["error"] = f"{type(e).__name__}: {e}"
+    row["t_done"] = time.perf_counter() - t0
+    if row.get("latency_s") is None:
+        row["latency_s"] = row["t_done"] - row["t_send"]
     return row
 
 
@@ -347,6 +435,12 @@ class Client:
                 stop.set()
                 await asyncio.gather(*workers)  # the uploads in flight finish
         return rows, up_rows, (lo, hi)
+
+    async def s2s(self, samples: list[Sample], n: int, repeats: int, warmup: int, pace: float) -> list[dict]:
+        async def send(s, sample, t0):
+            return await conversation_session(s, self.ws_url, sample, t0, pace)
+
+        return await self._passes(samples, n, repeats, warmup, send)
 
     async def burst(self, samples: list[Sample], n: int, repeats: int) -> list[dict]:
         pick = lambda u, k: samples[(u + k * n) % len(samples)]  # noqa: E731 - users that send together send different samples

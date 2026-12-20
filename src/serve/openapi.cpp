@@ -95,25 +95,42 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     speech["responses"].update(error_responses());
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
+    const json realtime_models = [&] {
+        json ids = model_ids(models, &ModelCapabilities::realtime);
+        for (const auto & id : model_ids(models, &ModelCapabilities::conversation)) ids.push_back(id);
+        return ids;
+    }();
     const json realtime = {
-        {"summary", "Live transcription (WebSocket)"},
+        {"summary", "Live transcription and conversation (WebSocket)"},
         {"description",
-         "OpenAI Realtime transcription events over a WebSocket: `ws://HOST/v1/realtime?model=MODEL`. "
-         "Send audio while the speaker talks; the text comes back as it is decoded.\n\n"
-         "**Client to server**\n"
+         "OpenAI Realtime events over a WebSocket: `ws://HOST/v1/realtime?model=MODEL`. An ASR model transcribes "
+         "the user's speech as it comes; a speech-to-speech model (Moshi) talks back, full duplex.\n\n"
+         "**Client to server** (both kinds)\n"
          "- `{\"type\": \"input_audio_buffer.append\", \"audio\": \"<base64>\"}`, or a binary frame: mono 16-bit "
-         "little-endian PCM at the model's sample rate (16 kHz for Nemotron, given in `session.created`), e.g. every 100 ms\n"
-         "- `{\"type\": \"input_audio_buffer.commit\"}` when the speaker is done\n\n"
-         "**Server to client**\n"
+         "little-endian PCM at the model's sample rate (16 kHz for Nemotron, 24 kHz for Moshi; given in the "
+         "session's created event), e.g. every 100 ms\n"
+         "- `{\"type\": \"input_audio_buffer.commit\"}`: ASR, the speaker is done; S2S, the conversation ends\n\n"
+         "**Server to client, ASR**\n"
          "- `transcription_session.created`: `session.model`, `session.input_sample_rate`\n"
          "- `conversation.item.input_audio_transcription.delta`: `delta`, the new text\n"
-         "- `conversation.item.input_audio_transcription.completed`: `transcript`, the whole text; the server then closes\n"
-         "- `error`: `error.message`\n\n"
-         "One utterance per connection. Swagger UI cannot open a WebSocket: try it from the web UI at `/` (Record)."},
+         "- `conversation.item.input_audio_transcription.completed`: `transcript`, the whole text; the server then closes\n\n"
+         "One utterance per connection.\n\n"
+         "**Server to client, S2S**\n"
+         "- `session.created`: `session.model`, `session.input_sample_rate`, `session.output_sample_rate`, "
+         "`session.input_frame_samples` (the model's step: 1920 samples, 80 ms, for Moshi)\n"
+         "- `response.created`: the conversation is one response that lasts as long as the connection\n"
+         "- `response.output_audio.delta`: `delta`, base64 PCM16 of the assistant, one frame per step\n"
+         "- `response.output_audio_transcript.delta`: `delta`, the assistant's new text\n"
+         "- after the commit: `response.output_audio_transcript.done` (`transcript`), `response.done`; the server then closes\n\n"
+         "Send audio without pause, silence included: the assistant answers one frame for each frame it hears. "
+         "Live conversations are limited to the model's slots (2 for Moshi); one more gets the busy error at once. "
+         "A connection closed without a commit stops the conversation.\n\n"
+         "**Both:** `error`: `error.message`. Swagger UI cannot open a WebSocket: try it from the web UI at `/`."},
         {"parameters", {{
             {"name", "model"}, {"in", "query"}, {"required", false},
-            {"description", "A served ASR model (its served name or architecture); default: the first one"},
-            {"schema", {{"type", "string"}, {"example", asr_models.empty() ? json("whisper-1") : asr_models[0]}}},
+            {"description", "A served ASR or S2S model (its served name or architecture); default: the first ASR model, "
+                            "else the first S2S model"},
+            {"schema", {{"type", "string"}, {"example", realtime_models.empty() ? json("whisper-1") : realtime_models[0]}}},
         }}},
         {"responses", {{"101", {{"description", "Switching to the WebSocket protocol"}}}}},
     };
@@ -137,7 +154,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     return {
         {"openapi", "3.0.3"},
         {"info", {{"title", "vwedjat"}, {"version", "0.1.0"},
-                  {"description", "OpenAI-compatible speech API: transcription and speech synthesis."},
+                  {"description", "OpenAI-compatible speech API: transcription, speech synthesis and live conversation."},
                   {"license", {{"name", "MIT"}}}}},
         {"paths", paths},
         {"components", {{"schemas", {{"Error", {

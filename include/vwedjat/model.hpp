@@ -28,7 +28,11 @@ std::vector<Device> list_devices();
 // models
 //
 
-enum class Task { ASR, TTS };
+enum class Task {
+    ASR, // speech in, text out
+    TTS, // text in, speech out
+    S2S, // speech in, speech and text out, full duplex
+};
 
 const char * to_string(Task task);
 
@@ -38,9 +42,10 @@ struct ModelCapabilities {
     bool transcription = false; // a whole recording -> text (/v1/audio/transcriptions)
     bool realtime      = false; // audio as it comes -> text as it is decoded (/v1/realtime)
     bool speech        = false; // text -> audio (/v1/audio/speech)
+    bool conversation  = false; // live audio -> live audio and text, full duplex (/v1/realtime)
 };
 
-// the names of those it declares, in this order: {"transcription", "realtime"}
+// the names of those it declares, in this order: {"transcription", "realtime", "speech", "conversation"}
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
 
 // Every model implements this. Implementations live in src/models/<name>/:

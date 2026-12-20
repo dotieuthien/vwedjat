@@ -51,6 +51,7 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
           <tr><td><code>--asr.engine.max_slots N</code></td><td>the model's</td><td>Every stage of an ASR model: requests that hold a state (a slot) at once</td></tr>
           <tr><td><code>--asr.engine.max_batch_size N</code></td><td>the model's</td><td>Every stage of an ASR model: items in one batch</td></tr>
           <tr><td><code>--tts.engine.max_slots N</code>, <code>--tts.engine.max_batch_size N</code></td><td>the model's</td><td>The same for TTS models</td></tr>
+          <tr><td><code>--s2s.engine.max_slots N</code>, <code>--s2s.engine.max_batch_size N</code></td><td>the model's</td><td>The same for S2S models</td></tr>
         </tbody>
       </table></div>
       <p><code>HF_TOKEN</code> is sent to Hugging Face when set, for private repos.</p>
@@ -86,9 +87,9 @@ vwedjat devices                          # CPU, CUDA0, Metal, ...</code></pre>
       <div class="table-scroll"><table>
         <thead><tr><th>Option</th><th>Default</th><th></th></tr></thead>
         <tbody>
-          <tr><td><code>--streams N</code></td><td><code>1</code></td><td>Requests at once per round</td></tr>
+          <tr><td><code>--streams N</code></td><td><code>1</code></td><td>Requests at once per round; a speech-to-speech model takes at most as many as it has slots (2 for Moshi)</td></tr>
           <tr><td><code>--rounds R</code></td><td><code>3</code></td><td>Measured rounds, after one warm-up round</td></tr>
-          <tr><td><code>--realtime</code></td><td>off</td><td>ASR: feed the audio at its pace instead of as fast as possible</td></tr>
+          <tr><td><code>--realtime</code></td><td>off</td><td>ASR, speech to speech: feed the audio at its pace instead of as fast as possible; speech to speech also reports the latency of each 80 ms frame</td></tr>
           <tr><td><code>--no-warmup</code></td><td>off</td><td>Measure the first round too</td></tr>
           <tr><td><code>--text T</code></td><td></td><td>TTS: the text to speak, instead of a WAV file</td></tr>
           <tr><td><code>--trace FILE</code></td><td></td><td>Chrome trace of the measured rounds, for <a href="https://ui.perfetto.dev">Perfetto</a></td></tr>

@@ -26,9 +26,9 @@
       <div class="table-scroll"><table>
         <thead><tr><th>Endpoint</th><th></th></tr></thead>
         <tbody>
-          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
+          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served; a live conversation when a speech-to-speech model is.</td></tr>
           <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
-          <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
+          <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription (ASR) or live conversation (S2S) with OpenAI Realtime events</td></tr>
           <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
           <tr><td><code>GET /v1/models</code>, <code>/model_info</code>, <code>/health</code></td><td>What is served, and whether it is up</td></tr>
           <tr><td><code>GET /metrics</code></td><td>Prometheus, with <code>--enable-metrics</code></td></tr>
@@ -51,16 +51,26 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         <code>conversation.item.input_audio_transcription.delta</code> as you speak and <code>.completed</code> at the end.
         It takes a streaming model only (Nemotron, the streaming Zipformer); an offline one transcribes uploads.</p>
 
+      <h2>Live conversation</h2>
+      <p>With a speech-to-speech model (Moshi), <code>/v1/realtime?model=&lt;it&gt;</code> is a full-duplex conversation.
+        Send audio the same way, without pause and silence included, at the rate <code>session.created</code> gives
+        (24 kHz for Moshi). The model answers one frame (<code>session.input_frame_samples</code>, 80 ms) for each
+        frame it hears: <code>response.output_audio.delta</code> carries base64 PCM16 of the assistant, and
+        <code>response.output_audio_transcript.delta</code> its text. <code>input_audio_buffer.commit</code> ends the
+        conversation: the rest comes out, then <code>response.output_audio_transcript.done</code> and
+        <code>response.done</code>. Closing the connection without a commit stops the conversation at once.</p>
+
       <h2>Load control</h2>
       <p>Each model takes up to <code>--max-running-requests</code> requests in its pipeline at once (256 by default).
         Up to <code>--max-queued-requests</code> more (256) wait for a place, in arrival order. Past both, the server
         answers <code>503</code> at once with a <code>server is busy</code> error, so an overloaded client learns it
         right away and can retry, instead of waiting without end. A live session on <code>/v1/realtime</code>
-        holds a place for as long as it is open.</p>
+        holds a place for as long as it is open. A speech-to-speech model runs at most as many conversations as it
+        has slots (2 for Moshi) and queues none: a conversation that waited would hear nothing.</p>
       <p>Inside the pipeline, each stage runs as many requests at once as it has slots, and batches up to its
         batch size; the admitted requests past that wait in the stage. Both are the model's own unless
         <code>--asr.engine.max_slots</code> and <code>--asr.engine.max_batch_size</code> (or
-        <code>--tts.engine.*</code>) set them for every stage, as in <a href="../cli/">the command line</a>.
+        <code>--tts.engine.*</code>, <code>--s2s.engine.*</code>) set them for every stage, as in <a href="../cli/">the command line</a>.
         <code>GET /model_info</code> shows the values of each stage.</p>
 
       <h2>Errors</h2>

@@ -31,6 +31,8 @@ int main() {
     CHECK(form["properties"]["model"]["example"] == "whisper-1"); // no ASR model served
     CHECK(spec["paths"]["/v1/audio/transcriptions"]["post"]["responses"].contains("400"));
     CHECK(spec["paths"]["/v1/realtime"]["get"]["responses"].contains("101")); // a WebSocket upgrade
+    CHECK(spec["paths"]["/v1/realtime"]["get"]["description"].get<std::string>().find("response.output_audio.delta") !=
+          std::string::npos);
     CHECK(spec["components"]["schemas"].contains("Error"));
     CHECK(!openapi_spec(none, /*with_metrics =*/ false)["paths"].contains("/metrics"));
 

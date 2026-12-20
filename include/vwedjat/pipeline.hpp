@@ -34,9 +34,16 @@ struct EngineArgs {
 };
 
 struct TaskEngineArgs {
-    EngineArgs asr, tts;
+    EngineArgs asr, tts, s2s;
 
-    const EngineArgs & of(Task task) const { return task == Task::ASR ? asr : tts; }
+    const EngineArgs & of(Task task) const {
+        switch (task) {
+        case Task::ASR: return asr;
+        case Task::TTS: return tts;
+        case Task::S2S: return s2s;
+        }
+        return asr; // not reached
+    }
 };
 
 // true for a dotted flag ("--a.b..."), the --<task>.engine.<key> family, which

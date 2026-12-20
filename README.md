@@ -36,8 +36,8 @@ app, or behind an OpenAI-compatible server for a service with many users.
   Hugging Face repo, cached where vLLM and the Python tools find it.
 - **Many streams at once**: each model is a pipeline of stages, each batching on its own
   scheduler, after the design of [SGLang-Omni](https://github.com/sgl-project/sglang-omni).
-- **OpenAI-compatible API**: `/v1/audio/transcriptions`, live transcription on `/v1/realtime`,
-  `/v1/audio/speech`, and a web UI to try the models.
+- **OpenAI-compatible API**: `/v1/audio/transcriptions`, live transcription and live
+  conversation on `/v1/realtime`, `/v1/audio/speech`, and a web UI to try the models.
 - **Measured**: Prometheus metrics, a Grafana dashboard, and a load client for accuracy and
   capacity on public test sets.
 
@@ -73,6 +73,7 @@ Open http://localhost:8080 to upload audio, or record and see the text as you sp
 | [Streaming Zipformer](https://huggingface.co/dotieuthien/zipformer-streaming-en) (icefall, LibriSpeech) | speech recognition, streaming, English |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) (icefall, LibriSpeech) | speech recognition, whole utterance, English; long audio in chunks |
 | CosyVoice3 | text to speech (in progress) |
+| [Moshi](https://huggingface.co/kyutai/moshiko-pytorch-bf16) | speech to speech, full duplex, live on `/v1/realtime` |
 
 The [model list](https://dotieuthien.github.io/vwedjat/docs/models/) has the checkpoints and
 pipelines.

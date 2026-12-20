@@ -4,6 +4,7 @@ fake server (no model, no network)."""
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import threading
@@ -26,11 +27,15 @@ def sample(i: int, seconds: float = 0.3) -> Sample:
 
 
 class Fake:
-    """/v1/audio/transcriptions and /v1/realtime answering "sample number <i>" for s<i>."""
+    """/v1/audio/transcriptions and /v1/realtime answering "sample number <i>" for s<i>;
+    /v1/realtime?model=s2s, a conversation that answers each frame one frame later."""
+
+    FRAME = 1920  # samples at 24 kHz
 
     def __init__(self, fail_every: int = 0):
         self.fail_every, self.n, self.sglang = fail_every, 0, False
         self.busy_handshakes = 0  # realtime handshakes still to refuse with 503
+        self.drop_frame = False  # s2s: leave out one output frame
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
@@ -65,12 +70,38 @@ class Fake:
         await resp.write(f"data: {json.dumps({'type': 'transcript.text.done', 'text': text})}\n\n".encode())
         return resp
 
+    async def conversation(self, ws):
+        await ws.send_json({"type": "session.created", "session": {
+            "input_sample_rate": 24000, "output_sample_rate": 24000, "input_frame_samples": self.FRAME}})
+        await ws.send_json({"type": "response.created", "response": {"id": "resp", "status": "in_progress"}})
+        n_bytes, frames, text = 0, 0, ""
+        async for msg in ws:
+            if msg.type == web.WSMsgType.BINARY:
+                n_bytes += len(msg.data)
+                while n_bytes >= 2 * self.FRAME * (frames + 1):
+                    frames += 1
+                    if frames == 1 or (self.drop_frame and frames == 2):
+                        continue  # the first frame gives nothing
+                    audio = base64.b64encode(bytes(2 * self.FRAME)).decode()
+                    await ws.send_json({"type": "response.output_audio.delta", "delta": audio})
+                    if frames % 2 == 0:
+                        text += "a"
+                        await ws.send_json({"type": "response.output_audio_transcript.delta", "delta": "a"})
+            elif json.loads(msg.data)["type"] == "input_audio_buffer.commit":
+                await ws.send_json({"type": "response.output_audio_transcript.done", "transcript": text})
+                await ws.send_json({"type": "response.done", "response": {"id": "resp", "status": "completed"}})
+                break
+        await ws.close()
+        return ws
+
     async def realtime(self, request):
         if self.busy_handshakes > 0:
             self.busy_handshakes -= 1
             return web.Response(status=503, text="busy")
         ws = web.WebSocketResponse()
         await ws.prepare(request)
+        if request.query.get("model") == "s2s":
+            return await self.conversation(ws)
         if self.sglang:
             return await self.sglang_realtime(ws)
         await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
@@ -209,6 +240,28 @@ class Modes(unittest.TestCase):
         rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:2], 2, 1, 0, 100, 0))
         self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
         self.assertIsNotNone(rows[0]["first_text_s"])
+
+    def test_s2s_conversation(self):
+        # 0.3 s at 16 kHz is 7200 samples at 24 kHz: 3 whole frames in, 2 out
+        self.assertEqual(len(self.samples[0].pcm16_at(24000)), 2 * 7200)
+        rows = asyncio.run(Client(self.fake.url, "s2s", "en", 10).s2s(self.samples[:2], 2, 1, 0, 0))
+        for r in rows:
+            self.assertTrue(r["ok"] and not r["violations"], r)
+            self.assertEqual((r["frames_in"], r["frames_out"], len(r["frame_latency_s"]), r["text"]), (3, 2, 2, "a"))
+            self.assertIsNotNone(r["first_audio_s"])
+        report.score_rows(rows, None, {s.id: "a" for s in self.samples})
+        level = report.summarize("s2s", 2, rows, sla_s=1.0, max_reject=0.0)
+        self.assertEqual((level["ok"], level["violations"], level["match"], level["wer"]), (2, 0, 1.0, None))
+        self.assertIsNotNone(level["frame_latency_p90_s"])
+        self.assertTrue(level["passed"])
+        self.assertIn("| - |", report.table([dict(level, server=None)]))  # no WER
+
+    def test_s2s_missing_frame_is_a_violation(self):
+        self.fake.drop_frame = True
+        rows = asyncio.run(Client(self.fake.url, "s2s", "en", 10).s2s(self.samples[:1], 1, 1, 0, 0))
+        self.assertTrue(rows[0]["ok"])
+        self.assertIn("1 output frames for 3 input frames, expected one fewer", rows[0]["violations"])
+        self.assertFalse(report.summarize("s2s", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
 
     def test_realtime_session_sglang_protocol(self):
         self.fake.sglang = True

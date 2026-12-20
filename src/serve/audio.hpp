@@ -30,6 +30,9 @@ std::vector<float> decode_pcm16(const std::string & bytes);
 // Throws std::runtime_error on characters outside the alphabet.
 std::string decode_base64(const std::string & text);
 
+// bytes -> padded base64 (RFC 4648), as the realtime API sends the assistant's audio
+std::string encode_base64(const std::string & bytes);
+
 // TODO: resample(const Audio &, int sample_rate) so clients can send any rate
 
 } // namespace vwedjat
