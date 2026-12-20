@@ -139,9 +139,10 @@ Causes of wrong results found so far. Add one whenever you find another.
   angles come from `powf` there and from a running product on the CPU: 2e-4 apart at position
   1500. On an RTX 3060 ZeroTTS's hidden state is within 5e-4 of the CPU's, its codec 55 dB
   below the signal, and a sampled code near the edge of two falls on the other side: 8 of 640
-  draws with up to 3 requests in a pass of the depth decoder, 31 of 640 with 4 or 8. Compare a GPU with the reference
-  by giving it the reference's frames back (`Engine::frame(..., forced)`), not by letting it
-  run on.
+  draws with 1 or 2 requests in a round, 28 with 3 (the depth decoder's graph is then 4 wide)
+  and 42 with 4 or 8, where the global decoder's products are in TF32 too. Compare a GPU with
+  the reference by giving it the reference's frames back (`Engine::frame(..., forced)`), not by
+  letting it run on.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.
