@@ -84,7 +84,7 @@ def fold_weight_norm(g, v):
 
 
 def add_codec(writer, config, weights, num_codebooks):
-    """The decoder of the MOSS audio tokenizer, under the names of layers/moss_codec.
+    """The decoder of the MOSS audio tokenizer, under the names of layers/codec/moss.
     Returns how many tensors and parameters it wrote."""
     if config.get("quantizer_type") != "rlfq":
         raise SystemExit(f"codec: quantizer_type {config.get('quantizer_type')!r}, not rlfq")

@@ -9,13 +9,13 @@
 //   zerotts_tts_streaming.cpp  hparams, weights, pipeline, stage runners
 //   frontend.cpp  text -> segments -> BPE ids
 //   engine.cpp    text encoder, global decoder, depth decoder: one frame of codes per step
-// The codec that turns the frames into PCM is layers/moss_codec.
+// The codec that turns the frames into PCM is layers/codec/moss.
 
 #include <vwedjat/model_runner.hpp>
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
-#include "layers/moss_codec.hpp"
+#include "layers/codec/moss/decoder.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
