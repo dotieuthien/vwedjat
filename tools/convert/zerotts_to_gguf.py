@@ -40,6 +40,8 @@ from safetensors import safe_open
 ZEROTTS_REPO = "zeroweight-ai/ZeroTTS-GGUF"
 CODEC_REPO = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"
 CODEC_WEIGHTS = "model-00001-of-00001.safetensors"
+# of the codec's "layer_norm": its model code builds nn.LayerNorm(eps=1e-5); the config does not say
+LAYER_NORM_EPS = 1e-5
 
 
 def sha256(path):
@@ -102,10 +104,9 @@ def add_codec(writer, config, weights, num_codebooks):
         transformer, patch = modules[2 * s + 1], modules[2 * s + 2]
         if (transformer["module_type"] != "Transformer" or patch["module_type"] != "PatchedPretransform"
                 or not transformer["causal"] or transformer["norm"] != "layer_norm" or transformer["gating"] != "none"
-                or transformer["positional_embedding"] != "rope" or transformer.get("max_period", 10000) != 10000
-                or transformer.get("layer_scale") is None):
-            raise SystemExit(f"codec stage {s}: only causal layer_norm transformers with RoPE of period 10000, "
-                             "layer scale and no gating, each followed by a patch")
+                or transformer["positional_embedding"] != "rope" or transformer.get("layer_scale") is None):
+            raise SystemExit(f"codec stage {s}: only causal layer_norm transformers with RoPE, layer scale "
+                             "and no gating, each followed by a patch")
         stages.append((transformer, patch))
 
     key = "zerotts.codec."
@@ -128,6 +129,8 @@ def add_codec(writer, config, weights, num_codebooks):
         writer.add_uint32(stage + "feed_forward_length", transformer["dim_feedforward"])
         writer.add_uint32(stage + "attention.head_count", transformer["num_heads"])
         writer.add_float32(stage + "context_seconds", transformer["context_duration"])
+        writer.add_float32(stage + "rope.freq_base", transformer.get("max_period", 10000))
+        writer.add_float32(stage + "attention.layer_norm_epsilon", LAYER_NORM_EPS)
         writer.add_uint32(stage + "patch", patch["patch_size"])
 
     def get(name):

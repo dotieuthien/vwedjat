@@ -99,6 +99,8 @@ static std::string write_zerotts_gguf(const fs::path & dir, bool full) {
             u32(st + "feed_forward_length", 1024);
             u32(st + "attention.head_count", 4);
             gguf_set_val_f32(g, ("zerotts.codec." + st + "context_seconds").c_str(), stages[s].context_s);
+            gguf_set_val_f32(g, ("zerotts.codec." + st + "rope.freq_base").c_str(), 10000.0f);
+            gguf_set_val_f32(g, ("zerotts.codec." + st + "attention.layer_norm_epsilon").c_str(), 1e-5f);
         }
     }
     const std::string path = (dir / (full ? "zerotts.gguf" : "zerotts_backbone.gguf")).string();

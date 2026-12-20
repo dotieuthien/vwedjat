@@ -16,9 +16,6 @@ namespace {
 
 const char * const kWhat = "MOSS audio tokenizer";
 
-constexpr float kLayerNormEps = 1e-5f;
-constexpr float kRopePeriod   = 10000.0f;
-
 std::runtime_error bad(const ModelLoader & ml, const std::string & why) {
     return std::runtime_error(std::string(kWhat) + ": " + ml.path() + ": " + why);
 }
@@ -30,8 +27,8 @@ void add_root(GraphRunner & gr, ggml_cgraph *& gf, ggml_tensor * t) {
     else     ggml_build_forward_expand(gf, t);
 }
 
-ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b) {
-    return ggml_add(c, ggml_mul(c, ggml_norm(c, x, kLayerNormEps), w), b);
+ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b, float eps) {
+    return ggml_add(c, ggml_mul(c, ggml_norm(c, x, eps), w), b);
 }
 
 // One token becomes `patch` tokens: (d * patch, T) -> (d, T * patch). A token's vector is
@@ -98,6 +95,8 @@ MossCodecParams MossCodecParams::load(const ModelLoader & ml, const std::string 
         stage.n_layers   = u32(st + "block_count");
         stage.patch      = u32(st + "patch");
         stage.context    = uint32_t(std::lround(rate * double(f32(st + "context_seconds"))));
+        stage.rope_base  = f32(st + "rope.freq_base");
+        stage.norm_eps   = f32(st + "attention.layer_norm_epsilon");
         const uint32_t d = u32(st + "embedding_length"), ff = u32(st + "feed_forward_length"), h = u32(st + "attention.head_count");
         if (s > 0 && (d != p.d_model || ff != p.d_ff || h != p.n_heads)) {
             throw bad(ml, "stage " + std::to_string(s) + " has another width, feed-forward or head count than stage 0");
@@ -107,6 +106,10 @@ MossCodecParams MossCodecParams::load(const ModelLoader & ml, const std::string 
         p.n_heads = h;
         if (stage.patch == 0 || stage.context == 0 || stage.n_layers == 0 || stage.output_dim % stage.patch != 0) {
             throw bad(ml, "stage " + std::to_string(s) + ": invalid hparams");
+        }
+        if (!(stage.rope_base > 1.0f) || !(stage.norm_eps > 0.0f)) {
+            throw bad(ml, "stage " + std::to_string(s) + ": rope.freq_base " + std::to_string(stage.rope_base) +
+                              ", attention.layer_norm_epsilon " + std::to_string(stage.norm_eps));
         }
         p.stages.push_back(stage);
         rate *= stage.patch;
@@ -303,14 +306,14 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
             const MossCodecWeights::Layer & layer = w_.stages[s].layers[l];
             ggml_tensor * k_ring = st.k[s][l], * v_ring = st.v[s][l];
 
-            ggml_tensor * h   = layer_norm(c, x, layer.attn_norm_w, layer.attn_norm_b);
+            ggml_tensor * h   = layer_norm(c, x, layer.attn_norm_w, layer.attn_norm_b, stage.norm_eps);
             ggml_tensor * qkv = ggml_mul_mat(c, layer.attn_qkv, h); // (3 D, T): q, k, v
             ggml_tensor * q   = ggml_reshape_3d(c, rows(c, qkv, 0, D), dh, H, T);
             ggml_tensor * k   = ggml_reshape_3d(c, rows(c, qkv, D, D), dh, H, T);
             ggml_tensor * v   = rows(c, qkv, 2 * D, D); // (D, T)
             // adjacent pairs rotated by the token's position in the stream
-            q = ggml_rope_ext(c, q, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, kRopePeriod, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            k = ggml_rope_ext(c, k, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, kRopePeriod, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            q = ggml_rope_ext(c, q, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(c, k, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
             // Into the ring, in two parts when it wraps. Keys position-major, values
             // transposed, (R, D), so that the second product reads them in place.
@@ -334,7 +337,7 @@ std::vector<float> MossCodecDecoder::decode(int slot, const std::vector<int32_t>
             a = ggml_mul_mat(c, layer.attn_output, a);
             x = ggml_add(c, x, ggml_mul(c, a, layer.attn_scale));
 
-            h = layer_norm(c, x, layer.ffn_norm_w, layer.ffn_norm_b);
+            h = layer_norm(c, x, layer.ffn_norm_w, layer.ffn_norm_b, stage.norm_eps);
             h = ggml_mul_mat(c, layer.ffn_down, ggml_gelu_erf(c, ggml_mul_mat(c, layer.ffn_up, h)));
             x = ggml_add(c, x, ggml_mul(c, h, layer.ffn_scale));
         }

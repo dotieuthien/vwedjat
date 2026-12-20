@@ -75,13 +75,16 @@ static void test_mel_filter_bank() {
 
 constexpr int kCodebooks = 3, kCodebookSize = 8;
 
-static std::string write_codec_gguf(const std::filesystem::path & dir) {
+// without: a key to leave out
+static std::string write_codec_gguf(const std::filesystem::path & dir, const char * name = "moss_codec.gguf",
+                                    float rope_base = 10000.0f, float norm_eps = 1e-5f, const char * without = nullptr) {
     ggml_init_params params = {4 << 20, nullptr, false};
     ggml_context * ctx = ggml_init(params);
     gguf_context * g = gguf_init_empty();
-    moss_codec_fixture::set_keys(g, "test.", kCodebookSize);
+    moss_codec_fixture::set_keys(g, "test.", kCodebookSize, rope_base, norm_eps);
+    if (without) CHECK(gguf_remove_key(g, without) >= 0);
     moss_codec_fixture::add_tensors(g, ctx, kCodebooks, kCodebookSize);
-    const std::string path = (dir / "moss_codec.gguf").string();
+    const std::string path = (dir / name).string();
     CHECK(gguf_write_to_file(g, path.c_str(), false));
     gguf_free(g);
     ggml_free(ctx);
@@ -191,6 +194,30 @@ static void test_moss_codec(const std::filesystem::path & dir) {
     CHECK(throws([&] { chunked.decode(0, frames(codes, 0, 5)); }));           // more than its chunk
     CHECK(throws([&] { chunked.decode(0, {0, 0, int32_t(kCodebookSize)}); })); // no such code
     CHECK(throws([&] { chunked.decode(2, frames(codes, 0, 1)); }));           // no such slot
+
+    // The positions' rotation and the layer norms' epsilon are the file's: with other
+    // values the same weights decode to other samples, and without them nothing loads.
+    auto decoded = [&](const char * name, float rope_base, float norm_eps) {
+        const auto other = ModelLoader::open(write_codec_gguf(dir, name, rope_base, norm_eps));
+        const MossCodecParams po = MossCodecParams::load(*other, "test.", kCodebooks);
+        CHECK(po.stages[0].rope_base == rope_base && po.stages[1].norm_eps == norm_eps);
+        const MossCodecWeights wo = MossCodecWeights::declare(*other, po);
+        const auto held = other->load(cpu);
+        GraphRunner gr(cpu);
+        MossCodecDecoder decoder(po, wo, gr, 1, n_frames);
+        return decoder.decode(0, codes);
+    };
+    CHECK(max_diff(decoded("moss_codec_same.gguf", 10000.0f, 1e-5f), ref) == 0.0);
+    CHECK(max_diff(decoded("moss_codec_rope.gguf", 100.0f, 1e-5f), ref) > 1e-3 * peak);
+    CHECK(max_diff(decoded("moss_codec_eps.gguf", 10000.0f, 1e-1f), ref) > 1e-3 * peak);
+    auto refused = [&](float rope_base, float norm_eps, const char * without) {
+        const auto other = ModelLoader::open(write_codec_gguf(dir, "moss_codec_bad.gguf", rope_base, norm_eps, without));
+        return throws([&] { MossCodecParams::load(*other, "test.", kCodebooks); });
+    };
+    CHECK(refused(10000.0f, 1e-5f, "test.codec.stage.1.rope.freq_base"));
+    CHECK(refused(10000.0f, 1e-5f, "test.codec.stage.0.attention.layer_norm_epsilon"));
+    CHECK(refused(0.0f, 1e-5f, nullptr));
+    CHECK(refused(10000.0f, 0.0f, nullptr));
 }
 
 int main(int argc, char ** argv) {
