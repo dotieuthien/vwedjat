@@ -6,7 +6,7 @@
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
-#include "layers/codec/moss/decoder.hpp"
+#include "layers/codec/moss.hpp"
 
 #include "moss_codec_fixture.hpp"
 

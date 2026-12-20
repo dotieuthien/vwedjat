@@ -3,7 +3,7 @@
 //
 // Modified for vwedjat.
 
-#include "layers/codec/moss/decoder.hpp"
+#include "layers/codec/moss.hpp"
 
 #include <vwedjat/metrics.hpp>
 

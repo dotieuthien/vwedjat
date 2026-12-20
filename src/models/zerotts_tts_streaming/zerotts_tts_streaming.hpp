@@ -15,7 +15,7 @@
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
-#include "layers/codec/moss/decoder.hpp"
+#include "layers/codec/moss.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
