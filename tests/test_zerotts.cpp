@@ -2,12 +2,12 @@
 // two slots interleaved, several slots a pass), the tts_engine stage, and text to PCM
 // through the three stages. With the real one, the frames of the
 // reference for the same ids, voice and draws:
-//   VWEDJAT_TEST_ZEROTTS=<zerotts-f32.gguf>           (zeroweight-ai/ZeroTTS-GGUF, or a converted one)
+//   VWEDJAT_TEST_ZEROTTS=<zerotts-tts-f32.gguf>       (written by tools/convert/zerotts_to_gguf.py)
 //   VWEDJAT_TEST_ZEROTTS_VOICE=<voice.bin>            (n_voice_queries * d_model floats)
 //   VWEDJAT_TEST_ZEROTTS_IDS=<ids.txt>                (BPE ids with <bos> and <eot>, separated by spaces)
 //   VWEDJAT_TEST_ZEROTTS_FRAMES=<frames.json>         (the reference's frames for these, seed 1234)
 //   VWEDJAT_TEST_ZEROTTS_PCM=<frames.pcm>             (optional: those frames decoded by the reference
-//                                                      codec, mono float32; needs a converted GGUF)
+//                                                      codec, mono float32)
 //   VWEDJAT_TEST_DEVICE=<device, e.g. CPU>            (default: the CPU)
 // On the CPU the codes must be the reference's exactly, which float weights give
 // (quantized weights are expected to draw some codes differently), and the codec's
@@ -20,6 +20,7 @@
 #include <vwedjat/vwedjat.hpp>
 
 #include "core/backend.hpp"
+#include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
 
@@ -172,17 +173,11 @@ struct Loaded {
     std::unique_ptr<Weights> weights;
 };
 
-// the backbone of a checkpoint; the converter's other tensors are not read
-static std::unique_ptr<Loaded> load_backbone(const std::string & path, ggml_backend_dev_t device) {
+// a checkpoint as the model loads it
+static std::unique_ptr<Loaded> load_checkpoint(const std::string & path, ggml_backend_dev_t device) {
     auto ml = ModelLoader::open(path);
     auto l  = std::make_unique<Loaded>();
-    l->s.p      = load_params(*ml);
-    l->s.engine = EngineWeights::declare(*ml, l->s.p);
-    ml->ignore_prefix("voices.");
-    ml->ignore_prefix("codec.");
-    ml->ignore_prefix("silence_frame");
-    l->weights  = ml->load(device);
-    l->s.device = device;
+    load(*ml, device, l->s, l->weights);
     return l;
 }
 
@@ -210,7 +205,7 @@ static std::vector<std::vector<int32_t>> generate(Engine & engine, int slot, con
 
 static void test_engine(const std::string & path) {
     ggml_backend_dev_t cpu = find_device("CPU");
-    auto l = load_backbone(path, cpu);
+    auto l = load_checkpoint(path, cpu);
     const Params & p = l->s.p;
     CHECK(p.d_model == kD && p.n_depth == kCodebooks + 1 && p.cross_qk_norm);
 
@@ -221,7 +216,8 @@ static void test_engine(const std::string & path) {
     }
     const std::vector<int32_t> text_a = {kBos, 9, 10, 11, 12, 13, kEot}, text_b = {kBos, 14, 15, 9, kEot};
 
-    Engine engine(l->s, 2);
+    GraphRunner gr(cpu);
+    Engine engine(l->s, gr, 2);
     const auto ref = generate(engine, 0, p, text_a, voice_a, 7, 12);
     CHECK(ref.size() >= 5); // <eoa> is not drawn before frame 4
     const std::vector<float> h_ref = engine.hidden(0);
@@ -267,7 +263,8 @@ static void test_engine(const std::string & path) {
     // The depth decoder for several slots at once: every slot's frames as when it runs
     // alone, at each width (2 slots fill a width, 3 leave a column of 4 unused).
     for (int n_slots : {2, 3}) {
-        Engine batched(l->s, 3, 4);
+        GraphRunner gr_batched(cpu);
+        Engine batched(l->s, gr_batched, 3, 4);
         struct Run { const std::vector<int32_t> * text; const std::vector<float> * voice; Rng rng; const std::vector<std::vector<int32_t>> * want; };
         std::vector<Run> runs = {{&text_a, &voice_a, Rng{7}, &ref}, {&text_b, &voice_b, Rng{11}, &ref_b}, {&text_a, &voice_a, Rng{7}, &ref}};
         runs.resize(size_t(n_slots));
@@ -349,6 +346,19 @@ static void test_engine(const std::string & path) {
 // the tts_engine stage of the model
 //
 
+// how often a step of the model code has run (metrics::Span)
+static uint64_t span_count(const std::string & span) {
+    uint64_t n = 0;
+    for (const metrics::Sample & sample : metrics::snapshot()) {
+        if (sample.name != "vwedjat_model_span_seconds") continue;
+        for (const auto & label : sample.labels) {
+            if (label.first != "span" || label.second != span) continue;
+            for (uint64_t count : sample.counts) n += count;
+        }
+    }
+    return n;
+}
+
 static void test_tts_engine_stage(const std::string & path) {
     LoadOptions opts;
     opts.device = "CPU";
@@ -368,8 +378,11 @@ static void test_tts_engine_stage(const std::string & path) {
         batch.items.push_back({RequestId(100 + i), int(i), Phase::Prefill, 0, in.n_units()});
         inputs.push_back(std::move(in));
     }
+    const uint64_t encoded = span_count("text_encoder");
     std::vector<ModelRunnerOutput> out = runner->run_batch(batch, inputs);
     CHECK(out.size() == 2 && out[0].data.empty() && out[1].data.empty() && !out[0].finished && !out[1].finished);
+    // the first segment of each request is encoded in its prefill, not in a decode step
+    CHECK(span_count("text_encoder") == encoded + 2);
 
     // decode: a frame of num_codebooks codes a step, until the last segment's <eoa>
     std::vector<int> frames(texts.size(), 0);
@@ -398,6 +411,7 @@ static void test_tts_engine_stage(const std::string & path) {
         }
     }
     CHECK(finished[0] && finished[1] && silences == 1);
+    CHECK(span_count("text_encoder") == encoded + 3); // and the second segment, when the first ended
     CHECK(frames[0] >= 5);  // a segment has at least 5 frames
     CHECK(frames[1] >= 10); // two segments
 
@@ -475,7 +489,7 @@ static std::vector<int32_t> read_ints(const std::string & path) {
 static void test_reference(const char * gguf, const char * voice_path, const char * ids_path, const char * frames_path) {
     const char * dev_name = std::getenv("VWEDJAT_TEST_DEVICE");
     ggml_backend_dev_t device = find_device(dev_name ? dev_name : "CPU");
-    auto l = load_backbone(gguf, device);
+    auto l = load_checkpoint(gguf, device);
     const Params & p = l->s.p;
 
     std::ifstream file(voice_path, std::ios::binary);
@@ -487,16 +501,19 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     const std::vector<int32_t> ids = read_ints(ids_path), want = read_ints(frames_path);
     CHECK(!ids.empty() && !want.empty() && want.size() % p.num_codebooks == 0);
 
-    Engine engine(l->s, 1);
+    GraphRunner gr(device);
+    Engine engine(l->s, gr, 1);
     const size_t K = p.num_codebooks, n_want = want.size() / K;
 
     // on another device, the CPU beside it: the hidden state after every position
     const bool on_cpu = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
-    std::unique_ptr<Loaded> cpu_weights;
-    std::unique_ptr<Engine> cpu_engine;
+    std::unique_ptr<Loaded>      cpu_weights;
+    std::unique_ptr<GraphRunner> cpu_gr;
+    std::unique_ptr<Engine>      cpu_engine;
     if (!on_cpu) {
-        cpu_weights = load_backbone(gguf, find_device("CPU"));
-        cpu_engine  = std::make_unique<Engine>(cpu_weights->s, 1);
+        cpu_weights = load_checkpoint(gguf, find_device("CPU"));
+        cpu_gr      = std::make_unique<GraphRunner>(find_device("CPU"));
+        cpu_engine  = std::make_unique<Engine>(cpu_weights->s, *cpu_gr, 1);
     }
     double hidden_diff = 0;
     auto compare_hidden = [&] {
@@ -543,7 +560,8 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     size_t batched_differ = 0;
     {
         const int n_slots = 3;
-        Engine batched(l->s, n_slots, 4);
+        GraphRunner gr_batched(device);
+        Engine batched(l->s, gr_batched, n_slots, 4);
         std::vector<Rng> rngs(n_slots, Rng{1234});
         std::vector<std::vector<float>> us(n_slots, std::vector<float>(K));
         std::vector<std::vector<int32_t>> out(n_slots, std::vector<int32_t>(K));
@@ -594,14 +612,9 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
 static void test_reference_codec(const char * gguf, const char * frames_path, const char * pcm_path) {
     const char * dev_name = std::getenv("VWEDJAT_TEST_DEVICE");
     ggml_backend_dev_t device = find_device(dev_name ? dev_name : "CPU");
-    auto ml = ModelLoader::open(gguf);
-    const Params p = load_params(*ml);
-    const layers::MossCodecParams cp = layers::MossCodecParams::load(*ml, "zerotts.", p.num_codebooks);
-    const layers::MossCodecWeights cw = layers::MossCodecWeights::declare(*ml, cp);
-    for (const char * other : {"text_", "ln_f", "txt.", "dec.", "loc.", "local.", "audio_", "voices.", "silence_frame"}) {
-        ml->ignore_prefix(other);
-    }
-    const auto weights = ml->load(device);
+    const auto l = load_checkpoint(gguf, device);
+    const Params & p = l->s.p;
+    const layers::MossCodecParams & cp = l->s.codec;
 
     const std::vector<int32_t> codes = read_ints(frames_path);
     const size_t K = p.num_codebooks, n_frames = codes.size() / K;
@@ -611,7 +624,8 @@ static void test_reference_codec(const char * gguf, const char * frames_path, co
     file.read((char *) want.data(), std::streamsize(want.size() * sizeof(float)));
     CHECK(size_t(file.gcount()) == want.size() * sizeof(float));
 
-    layers::MossCodecDecoder codec(cp, cw, device, 1, 16);
+    GraphRunner gr(device);
+    layers::MossCodecDecoder codec(cp, l->s.codec_weights, gr, 1, 16);
     std::vector<float> pcm;
     for (size_t first = 0, chunk = 1; first < n_frames; chunk = std::min<size_t>(16, chunk * 2)) {
         const size_t n = std::min(chunk, n_frames - first);
@@ -639,8 +653,8 @@ int main(int argc, char ** argv) {
     init_backends();
 
     const std::string backbone = write_tiny_gguf(dir, false);
-    test_engine(backbone);
     const std::string full = write_tiny_gguf(dir, true);
+    test_engine(full);
     test_tts_engine_stage(full);
     test_pipeline(full);
 

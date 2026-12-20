@@ -109,6 +109,10 @@ struct Rng {
 // The hparams of `ml` (zerotts_tts_streaming.cpp).
 Params load_params(const ModelLoader & ml);
 
+// The hparams of `ml` and, with a device, its weights, tokenizer and voices onto it. Throws
+// std::runtime_error for a checkpoint that holds the backbone only.
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
+
 struct Sampling {
     float   text_temperature         = 1.0f; // control channel: <slot> or <eoa>
     int32_t text_topk                = 50;
@@ -148,8 +152,9 @@ public:
         const int32_t * codes;
     };
 
-    // max_batch: the most slots one frames() takes
-    Engine(const Shared & s, int max_slots, int max_batch = 1);
+    // gr: the stage's graph runner, which outlives the engine and runs no other graphs
+    // (the engine keys its own). max_batch: the most slots one frames() takes.
+    Engine(const Shared & s, GraphRunner & gr, int max_slots, int max_batch = 1);
     ~Engine();
     Engine(const Engine &) = delete;
     Engine & operator=(const Engine &) = delete;
@@ -207,7 +212,7 @@ private:
     void   local_step(int depth, size_t width_index, const float * hidden, const int32_t * ids, float * logits);
 
     const Shared &             s_;
-    GraphRunner                gr_;
+    GraphRunner &              gr_;
     std::vector<Slot>          slots_;
     ggml_context *             local_ctx_ = nullptr;
     ggml_backend_buffer_t      local_buf_ = nullptr;

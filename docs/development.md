@@ -163,6 +163,8 @@ Checkpoints:
   The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
   A segment of text is a decode loop of its own in `tts_engine` (one frame of 16 codes a step); a
   long text is several segments in one request, with frames of the codec's silence between them.
+  The first segment's text is encoded in the request's prefill; a later one in the decode step
+  after the segment before it, whose caches it takes over.
   The requests of a round go through the weights together: a frame costs the reading of the
   weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a
   matrix times the vectors of 8 requests takes the time of one. The depth decoder decodes their
