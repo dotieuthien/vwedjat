@@ -118,7 +118,10 @@ public:
         if (!engine_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
         const Params & p = s_.p;
         std::vector<ModelRunnerOutput> out(batch.items.size());
-        std::vector<size_t> decoding; // the items that decode a frame
+        // The segments that start in this round, in one begin(): the first one of a request
+        // once its prefill has its <eot>, a later one when the one before it has ended.
+        std::vector<std::vector<int32_t>> texts(batch.items.size());
+        std::vector<Engine::Segment>      segments;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
             State & st = state_.at(size_t(item.slot));
@@ -127,16 +130,22 @@ public:
                 st.rng.state = std::random_device{}(); // TODO: the request's seed
             }
             out[i] = {item.id, {}, false};
+            bool starts = false;
             if (item.phase == Phase::Prefill) {
                 st.text.insert(st.text.end(), inputs[i].tokens.begin(), inputs[i].tokens.end());
-                if (!st.in_segment && st.next == 0 && std::find(st.text.begin(), st.text.end(), kEot) != st.text.end()) {
-                    begin_segment(item, st);
-                }
-            } else if (st.in_segment || begin_segment(item, st)) {
-                decoding.push_back(i);
-            } else {
-                out[i].finished = true; // no text at all
+                starts = !st.in_segment && st.next == 0 && next_segment(st, texts[i], /*whole =*/ true);
+            } else if (!st.in_segment) {
+                starts = next_segment(st, texts[i], /*whole =*/ false);
+                if (!starts) out[i].finished = true; // no text at all
             }
+            // TODO: the voice of the request ("voice"), once stages read request.params
+            if (starts) segments.push_back({item.slot, &texts[i], s_.voices.at(0).latents.data()});
+        }
+        engine_->begin(segments);
+
+        std::vector<size_t> decoding; // the items that decode a frame
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            if (batch.items[i].phase == Phase::Decode && state_[size_t(batch.items[i].slot)].in_segment) decoding.push_back(i);
         }
 
         for (size_t first = 0; first < decoding.size(); first += max_batch_) {
@@ -190,14 +199,16 @@ private:
         Rng                  rng{0};
     };
 
-    // the next segment of the request, up to and including its <eot>; false when there is none
-    bool begin_segment(const BatchItem & item, State & st) {
+    // The ids of the request's next segment, up to and including its <eot>, for the engine
+    // to begin; false when there is none. `whole`: only a segment that has its <eot>, as
+    // the text may still be coming in.
+    static bool next_segment(State & st, std::vector<int32_t> & ids, bool whole) {
         const auto first = st.text.begin() + std::ptrdiff_t(st.next);
         auto last = std::find(first, st.text.end(), kEot);
         if (last != st.text.end()) ++last;
+        else if (whole) return false;
         if (first == last) return false;
-        // TODO: the voice of the request ("voice"), once stages read request.params
-        engine_->begin(item.slot, std::vector<int32_t>(first, last), s_.voices.at(0).latents.data());
+        ids.assign(first, last);
         st.next       = size_t(last - st.text.begin());
         st.in_segment = true;
         st.t          = 0;
@@ -322,10 +333,13 @@ public:
 
         SchedulerParams pre;        // units: text bytes in, BPE ids out
 
-        // TODO: tune from benchmarks
+        // 8 requests at once, each several times faster than real time on a mid-range GPU;
+        // --tts.engine.max_slots and max_batch_size raise both where the device has the
+        // speed for more. A request beyond the slots waits for one, without audio.
         SchedulerParams tts;        // units: BPE ids in, codes out
-        tts.max_slots      = 8;     // a slot's caches are some 50 MB on the device once it has run
-        tts.max_batch_size = 8;     // requests whose frame is decoded and fed back together
+        tts.max_slots      = 8;     // a slot's caches are some 80 MB on the device once it has run
+        tts.max_batch_size = 8;     // as many: the scheduler takes the decoding requests in arrival
+                                    // order, and with fewer the later ones would wait
 
         SchedulerParams voc;        // units: codes in, PCM samples out
         voc.first_chunk = K;        // audio after the first frame

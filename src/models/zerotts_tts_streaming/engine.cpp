@@ -77,25 +77,6 @@ ggml_tensor * merge_heads(ggml_context * c, const Attn & w, ggml_tensor * kqv, i
     return ggml_mul_mat(c, w.o, out);
 }
 
-// The whole sequence attends to itself: the text encoder.
-ggml_tensor * attn_full(ggml_context * c, const Attn & w, ggml_tensor * cur, ggml_tensor * pos, int n_tok, int n_heads,
-                        int d_model, float theta) {
-    const int d_head = d_model / n_heads;
-    ggml_tensor * q = ggml_reshape_3d(c, ggml_mul_mat(c, w.q, cur), d_head, n_heads, n_tok);
-    ggml_tensor * k = ggml_reshape_3d(c, ggml_mul_mat(c, w.k, cur), d_head, n_heads, n_tok);
-    ggml_tensor * v = ggml_reshape_3d(c, ggml_mul_mat(c, w.v, cur), d_head, n_heads, n_tok);
-    q = rope(c, q, pos, d_head, theta);
-    k = rope(c, k, pos, d_head, theta);
-
-    ggml_tensor * qp = ggml_permute(c, q, 0, 2, 1, 3); // (dh, T, H)
-    ggml_tensor * kp = ggml_permute(c, k, 0, 2, 1, 3);
-    ggml_tensor * kq = ggml_mul_mat(c, kp, qp);        // (T, T, H)
-    kq = ggml_soft_max_ext(c, kq, nullptr, 1.0f / std::sqrt(float(d_head)), 0.0f);
-
-    ggml_tensor * vt = ggml_cont(c, ggml_permute(c, v, 1, 2, 0, 3)); // (T, dh, H)
-    return merge_heads(c, w, ggml_mul_mat(c, vt, kq), d_model, n_tok);
-}
-
 // Self-attention through a cache: writes the keys and values of `cur` (n_tok tokens) at
 // position kv_head and attends over the first n_kv positions. `pos`: null for no RoPE.
 ggml_tensor * attn_cached(GraphRunner & gr, ggml_context * c, ggml_cgraph *& gf, const Attn & w, ggml_tensor * cur, ggml_tensor * k_cache, ggml_tensor * v_cache,
@@ -356,46 +337,94 @@ const std::vector<float> & Engine::hidden(int slot) const {
 }
 
 void Engine::begin(int slot, const std::vector<int32_t> & text_ids, const float * voice) {
+    begin(std::vector<Segment>{{slot, &text_ids, voice}});
+}
+
+void Engine::begin(const std::vector<Segment> & segments) {
     const Params & p = s_.p;
-    if (text_ids.empty() || text_ids.size() > p.max_text) {
-        throw std::runtime_error(std::string(kArch) + ": a segment of " + std::to_string(text_ids.size()) +
-                                 " text tokens, not 1 to " + std::to_string(p.max_text));
-    }
-    for (int32_t id : text_ids) {
-        if (id < 0 || uint32_t(id) >= p.vocab_size) {
-            throw std::runtime_error(std::string(kArch) + ": text token " + std::to_string(id) + " outside the vocabulary of " +
-                                     std::to_string(p.vocab_size));
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const std::vector<int32_t> & text_ids = *segments[i].text_ids;
+        if (text_ids.empty() || text_ids.size() > p.max_text) {
+            throw std::runtime_error(std::string(kArch) + ": a segment of " + std::to_string(text_ids.size()) +
+                                     " text tokens, not 1 to " + std::to_string(p.max_text));
+        }
+        for (int32_t id : text_ids) {
+            if (id < 0 || uint32_t(id) >= p.vocab_size) {
+                throw std::runtime_error(std::string(kArch) + ": text token " + std::to_string(id) + " outside the vocabulary of " +
+                                         std::to_string(p.vocab_size));
+            }
+        }
+        for (size_t other = 0; other < i; ++other) {
+            if (segments[other].slot == segments[i].slot) {
+                throw std::logic_error(std::string(kArch) + ": slot " + std::to_string(segments[i].slot) + " twice in a begin()");
+            }
         }
     }
-    Slot & st = slot_state(slot);
-    st.n_kv = 0;
-    std::fill(st.seen.begin(), st.seen.end(), uint8_t(0));
-
-    run_text(st, text_ids);
-    run_voice(st, voice);
-    run_steps(std::vector<Slot *>{&st}, std::vector<const int32_t *>{nullptr}); // <soa>: the first position that sees the text; its hidden state predicts frame 0
+    // a graph holds so many nodes: a segment's attention is some 20 of them a layer of the text encoder
+    const size_t most = 32;
+    for (size_t first = 0; first < segments.size(); first += most) {
+        const size_t last = std::min(segments.size(), first + most);
+        std::vector<Slot *> slots;
+        std::vector<const std::vector<int32_t> *> ids;
+        for (size_t i = first; i < last; ++i) {
+            Slot & st = slot_state(segments[i].slot);
+            st.n_kv = 0;
+            std::fill(st.seen.begin(), st.seen.end(), uint8_t(0));
+            slots.push_back(&st);
+            ids.push_back(segments[i].text_ids);
+        }
+        run_text(slots, ids);
+        for (size_t i = first; i < last; ++i) run_voice(*slots[i - first], segments[i].voice);
+        // <soa>: the first position that sees the text; its hidden state predicts frame 0
+        run_steps(slots, std::vector<const int32_t *>(slots.size(), nullptr));
+    }
 }
 
 // The text encoder, then the text projected once into every decoder layer's
-// cross-attention keys and values: they do not change within a segment.
-void Engine::run_text(Slot & st, const std::vector<int32_t> & ids) {
+// cross-attention keys and values: they do not change within a segment. The tokens of the
+// segments follow each other: the products with the weights take them all at once, and a
+// segment attends to its own tokens.
+void Engine::run_text(const std::vector<Slot *> & slots, const std::vector<const std::vector<int32_t> *> & ids) {
     metrics::Span span("text_encoder");
     const Params & p = s_.p;
     const EngineWeights & w = s_.engine;
-    const int    n_text = int(ids.size()), d_model = int(p.d_model), n_heads = int(p.n_heads), d_head = d_model / n_heads;
-    const size_t es     = sizeof(float);
+    const int    d_model = int(p.d_model), n_heads = int(p.n_heads), d_head = d_model / n_heads;
+    const size_t es      = sizeof(float);
+    int n_all = 0; // tokens of every segment
+    for (const std::vector<int32_t> * text : ids) n_all += int(text->size());
 
     ggml_context * c  = gr_.begin(kTextGraph);
     ggml_cgraph *  gf = nullptr;
-    ggml_tensor * in_ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_text);
-    ggml_tensor * in_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_text);
+    ggml_tensor * in_ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_all);
+    ggml_tensor * in_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_all); // a token's place in its own segment
     ggml_set_input(in_ids);
     ggml_set_input(in_pos);
 
-    ggml_tensor * x = ggml_get_rows(c, w.text_embed, in_ids); // (d, L)
+    // `n` tokens from token `at` of a (d_head, n_heads, tokens) tensor
+    auto tokens = [&](ggml_tensor * t, int at, int n) {
+        return ggml_view_3d(c, t, d_head, n_heads, n, t->nb[1], t->nb[2], size_t(at) * t->nb[2]);
+    };
+    const float scale = 1.0f / std::sqrt(float(d_head));
+
+    ggml_tensor * x = ggml_get_rows(c, w.text_embed, in_ids); // (d, tokens)
     for (const TextLayer & l : w.txt) {
         ggml_tensor * a = layer_norm(c, x, l.norm_attn, p.layer_norm_eps);
-        x = ggml_add(c, x, attn_full(c, l.attn, a, in_pos, n_text, n_heads, d_model, p.rope_theta));
+        ggml_tensor * q = rope(c, ggml_reshape_3d(c, ggml_mul_mat(c, l.attn.q, a), d_head, n_heads, n_all), in_pos, d_head, p.rope_theta);
+        ggml_tensor * k = rope(c, ggml_reshape_3d(c, ggml_mul_mat(c, l.attn.k, a), d_head, n_heads, n_all), in_pos, d_head, p.rope_theta);
+        ggml_tensor * v = ggml_reshape_3d(c, ggml_mul_mat(c, l.attn.v, a), d_head, n_heads, n_all);
+        ggml_tensor * all = nullptr; // (d_model, tokens), segment after segment
+        int at = 0;
+        for (const std::vector<int32_t> * text : ids) {
+            const int n = int(text->size());
+            ggml_tensor * qp = ggml_permute(c, tokens(q, at, n), 0, 2, 1, 3); // (dh, n, H)
+            ggml_tensor * kp = ggml_permute(c, tokens(k, at, n), 0, 2, 1, 3);
+            ggml_tensor * kq = ggml_soft_max_ext(c, ggml_mul_mat(c, kp, qp), nullptr, scale, 0.0f); // (n, n, H)
+            ggml_tensor * vt = ggml_cont(c, ggml_permute(c, tokens(v, at, n), 1, 2, 0, 3));         // (n, dh, H)
+            ggml_tensor * own = ggml_cont_2d(c, ggml_permute(c, ggml_mul_mat(c, vt, kq), 0, 2, 1, 3), d_model, n);
+            all = all ? ggml_concat(c, all, own, 1) : own;
+            at += n;
+        }
+        x = ggml_add(c, x, ggml_mul_mat(c, l.attn.o, all));
         ggml_tensor * f = layer_norm(c, x, l.norm_ffn, p.layer_norm_eps);
         x = ggml_add(c, x, feed_forward(c, f, l.ffn));
     }
@@ -404,22 +433,32 @@ void Engine::run_text(Slot & st, const std::vector<int32_t> & ids) {
     for (size_t i = 0; i < w.dec.size(); ++i) {
         const DecLayer & l = w.dec[i];
         ggml_tensor * ctx = layer_norm(c, states, l.norm_context, p.layer_norm_eps);
-        ggml_tensor * k   = ggml_reshape_3d(c, ggml_mul_mat(c, l.cross.k, ctx), d_head, n_heads, n_text);
+        ggml_tensor * k   = ggml_reshape_3d(c, ggml_mul_mat(c, l.cross.k, ctx), d_head, n_heads, n_all);
         if (p.cross_qk_norm) k = ggml_rms_norm(c, k, p.qk_norm_eps);
-        k = rope(c, k, in_pos, d_head, p.rope_theta);
-        ggml_tensor * v = ggml_mul_mat(c, l.cross.v, ctx); // (d, L)
+        k = ggml_reshape_2d(c, rope(c, k, in_pos, d_head, p.rope_theta), d_model, n_all);
+        ggml_tensor * v = ggml_mul_mat(c, l.cross.v, ctx); // (d, tokens)
 
-        ggml_tensor * k_dst = ggml_view_1d(c, st.cx_k[i], int64_t(n_text) * d_model, 0);
-        add_root(gr_, gf, ggml_cpy(c, ggml_reshape_2d(c, k, d_model, n_text), k_dst));
-        ggml_tensor * v_dst = ggml_view_2d(c, st.cx_v[i], n_text, d_model, es * p.max_text, 0);
-        add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v), v_dst));
+        int at = 0;
+        for (size_t b = 0; b < slots.size(); ++b) {
+            const int n = int(ids[b]->size());
+            ggml_tensor * k_own = ggml_view_2d(c, k, d_model, n, k->nb[1], size_t(at) * k->nb[1]);
+            ggml_tensor * v_own = ggml_view_2d(c, v, d_model, n, v->nb[1], size_t(at) * v->nb[1]);
+            add_root(gr_, gf, ggml_cpy(c, k_own, ggml_view_2d(c, slots[b]->cx_k[i], d_model, n, es * size_t(d_model), 0)));
+            add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v_own), ggml_view_2d(c, slots[b]->cx_v[i], n, d_model, es * p.max_text, 0)));
+            at += n;
+        }
     }
 
     gr_.alloc(gf);
-    set_i32(in_ids, ids);
-    set_i32(in_pos, iota(n_text));
+    std::vector<int32_t> all_ids, positions;
+    for (const std::vector<int32_t> * text : ids) {
+        all_ids.insert(all_ids.end(), text->begin(), text->end());
+        for (size_t i = 0; i < text->size(); ++i) positions.push_back(int32_t(i));
+    }
+    set_i32(in_ids, all_ids);
+    set_i32(in_pos, positions);
     gr_.compute(gf);
-    st.n_text = n_text;
+    for (size_t b = 0; b < slots.size(); ++b) slots[b]->n_text = int(ids[b]->size());
 }
 
 void Engine::run_voice(Slot & st, const float * voice) {

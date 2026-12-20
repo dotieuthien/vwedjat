@@ -181,6 +181,13 @@ static std::unique_ptr<Loaded> load_checkpoint(const std::string & path, ggml_ba
     return l;
 }
 
+static double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::fabs(a[i] - b[i])));
+    return diff;
+}
+
 // The frames of a segment, with the reference's loop: <eoa> not before frame 4, and the
 // frame it is drawn with is the last one. `max_frames` cuts a segment that does not end.
 static std::vector<std::vector<int32_t>> generate(Engine & engine, int slot, const Params & p, const std::vector<int32_t> & ids,
@@ -236,6 +243,27 @@ static void test_engine(const std::string & path) {
     CHECK(first_hidden(text_a, voice_a) == h_a);
     CHECK(first_hidden(text_b, voice_a) != h_a);
     CHECK(first_hidden(text_a, voice_b) != h_a);
+
+    // Segments of several slots begun together, their texts through the text encoder in
+    // one pass: each slot's hidden state as when it begins alone, whatever the other
+    // segments are, however long, and in whichever order.
+    {
+        const std::vector<float> h_b = first_hidden(text_b, voice_b);
+        const std::vector<int32_t> text_c = {kBos, 9, kEot};
+        const std::vector<float> h_c = first_hidden(text_c, voice_a);
+        engine.begin({{0, &text_a, voice_a.data()}, {1, &text_b, voice_b.data()}});
+        CHECK(max_abs_diff(engine.hidden(0), h_a) < 1e-5 && max_abs_diff(engine.hidden(1), h_b) < 1e-5);
+        engine.begin({{1, &text_c, voice_a.data()}, {0, &text_b, voice_b.data()}});
+        CHECK(max_abs_diff(engine.hidden(1), h_c) < 1e-5 && max_abs_diff(engine.hidden(0), h_b) < 1e-5);
+        bool refused = false; // a slot once
+        try {
+            engine.begin({{0, &text_a, voice_a.data()}, {0, &text_b, voice_b.data()}});
+        } catch (const std::logic_error &) {
+            refused = true;
+        }
+        CHECK(refused);
+        engine.begin(std::vector<Engine::Segment>{});                                                     // none: nothing
+    }
 
     // two slots a frame at a time each: every slot's frames as when it runs alone. The
     // depth decoder's cache is one for all slots, the decoder's caches are a slot's own.
@@ -381,8 +409,9 @@ static void test_tts_engine_stage(const std::string & path) {
     const uint64_t encoded = span_count("text_encoder");
     std::vector<ModelRunnerOutput> out = runner->run_batch(batch, inputs);
     CHECK(out.size() == 2 && out[0].data.empty() && out[1].data.empty() && !out[0].finished && !out[1].finished);
-    // the first segment of each request is encoded in its prefill, not in a decode step
-    CHECK(span_count("text_encoder") == encoded + 2);
+    // the first segment of each request is encoded in its prefill, not in a decode step:
+    // the two of this batch in one pass of the text encoder
+    CHECK(span_count("text_encoder") == encoded + 1);
 
     // decode: a frame of num_codebooks codes a step, until the last segment's <eoa>
     std::vector<int> frames(texts.size(), 0);
@@ -411,7 +440,7 @@ static void test_tts_engine_stage(const std::string & path) {
         }
     }
     CHECK(finished[0] && finished[1] && silences == 1);
-    CHECK(span_count("text_encoder") == encoded + 3); // and the second segment, when the first ended
+    CHECK(span_count("text_encoder") == encoded + 2); // and a pass for the second segment, when the first ended
     CHECK(frames[0] >= 5);  // a segment has at least 5 frames
     CHECK(frames[1] >= 10); // two segments
 
