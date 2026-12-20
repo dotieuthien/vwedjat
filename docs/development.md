@@ -173,7 +173,8 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
-  layers/                     blocks shared by models: mel filterbank, MOSS audio tokenizer decoder (codes -> PCM)
+  layers/                     blocks shared by models: mel filterbank
+    codec/<name>/             audio codecs, a folder each: moss/ (MOSS audio tokenizer), its decoder (codes -> PCM)
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -276,7 +277,8 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.
 
-When two models share a block (attention, conformer, conv), move it to `src/layers/`.
+When two models share a block (attention, conformer, conv), move it to `src/layers/`; an audio codec
+goes to `src/layers/codec/<name>/`, a file for each of its parts (`decoder`, `encoder`).
 The pipeline, Client and server need no change for a new model.
 
 ## Customize a scheduler
