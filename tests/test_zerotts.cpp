@@ -448,13 +448,15 @@ static void test_tts_engine_stage(const std::string & path) {
     }
     const uint64_t encoded = span_count("text_encoder");
     std::vector<ModelRunnerOutput> out = runner->run_batch(batch, inputs);
-    CHECK(out.size() == 2 && out[0].data.empty() && out[1].data.empty() && !out[0].finished && !out[1].finished);
+    // and its first frame comes with it: a request does not wait a round for it
+    CHECK(out.size() == 2 && !out[0].finished && !out[1].finished);
+    CHECK(out[0].data.tokens.size() == size_t(kCodebooks) && out[1].data.tokens.size() == size_t(kCodebooks));
     // the first segment of each request is encoded in its prefill, not in a decode step:
     // the two of this batch in one pass of the text encoder
     CHECK(span_count("text_encoder") == encoded + 1);
 
     // decode: a frame of num_codebooks codes a step, until the last segment's <eoa>
-    std::vector<int> frames(texts.size(), 0);
+    std::vector<int> frames(texts.size(), 1); // the one of the prefill
     std::vector<bool> finished(texts.size(), false);
     int silences = 0;
     for (int step = 0; step < 4000 && !(finished[0] && finished[1]); ++step) {

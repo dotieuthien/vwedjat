@@ -163,8 +163,9 @@ Checkpoints:
   The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
   A segment of text is a decode loop of its own in `tts_engine` (one frame of 16 codes a step); a
   long text is several segments in one request, with frames of the codec's silence between them.
-  The first segment's text is encoded in the request's prefill; a later one in the decode step
-  after the segment before it, whose caches it takes over. The segments that start in a round
+  The first segment's text is encoded in the request's prefill, and its first frame is decoded in
+  that round; a later one in the decode step after the segment before it, whose caches it takes
+  over. The segments that start in a round
   are begun together: their texts go through the text encoder in one pass, each attending to
   its own tokens, and their `<soa>` through the decoder in one step. A voice of the checkpoint is
   run through the decoder the first time it is used and its positions are copied into a slot's
