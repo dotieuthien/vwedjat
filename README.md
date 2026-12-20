@@ -36,7 +36,7 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) | Offline ASR · English | [Available](https://dotieuthien.github.io/vwedjat/docs/models/zipformer/) |
 | Cohere Transcribe 2 | ASR | Planned |
 | CosyVoice3 | Text to speech | In development |
-| ZeroTTS | Text to speech | Planned |
+| [ZeroTTS](https://huggingface.co/rootonchair/zerotts-vi) | Streaming text to speech · Vietnamese | Available |
 | Moshi | Full-duplex speech | Planned |
 
 ## Getting started
