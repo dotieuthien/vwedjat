@@ -56,7 +56,7 @@ const Key kCrossQkNorm   {"zerotts.cross_qk_norm",      nullptr};
 const Key kRopeTheta     {"zerotts.rope_theta",         nullptr};
 const Key kLayerNormEps  {"zerotts.layer_norm_eps",     nullptr};
 const Key kQkNormEps     {"zerotts.qk_norm_eps",        nullptr};
-// ours: the codec ("zerotts.codec.*", layers/moss_codec; tensors "codec.*"), the voices
+// ours: the codec ("zerotts.codec.*", layers/codec/moss; tensors "codec.*"), the voices
 // (tensors "voices.<name>", {d_model, n_voice_queries}), the frame the codec decodes to
 // silence (tensor "silence_frame") and the repo's tokenizer.json as it is
 const Key kCodecRate     {"zerotts.codec.sample_rate",  nullptr};
