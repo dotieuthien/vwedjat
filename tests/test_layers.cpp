@@ -3,6 +3,7 @@
 #include <vwedjat/model.hpp>
 
 #include "core/backend.hpp"
+#include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
 #include "layers/moss_codec.hpp"
@@ -112,7 +113,8 @@ static void test_moss_codec(const std::filesystem::path & dir) {
     };
 
     // the whole stream at once
-    MossCodecDecoder whole(p, w, cpu, 1, n_frames);
+    GraphRunner gr_whole(cpu), gr_chunked(cpu); // a runner each, as two stages would have
+    MossCodecDecoder whole(p, w, gr_whole, 1, n_frames);
     const std::vector<float> ref = whole.decode(0, codes);
     CHECK(ref.size() == size_t(n_frames * S));
     double peak = 0;
@@ -121,7 +123,7 @@ static void test_moss_codec(const std::filesystem::path & dir) {
 
     // The same stream in chunks: the same samples. The caches are rings a few tokens
     // longer than the attention context, so 40 frames go around them several times.
-    MossCodecDecoder chunked(p, w, cpu, 2, 4);
+    MossCodecDecoder chunked(p, w, gr_chunked, 2, 4);
     auto in_chunks = [&](int slot, const std::vector<int32_t> & all, const std::vector<int> & sizes) {
         std::vector<float> pcm;
         int first = 0;

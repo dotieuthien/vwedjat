@@ -457,7 +457,7 @@ std::u32string clean_segment_punctuation(const std::u32string & unstripped) {
 //
 
 [[noreturn]] void refuse(const std::string & what) {
-    throw std::runtime_error("zerotts-tts-streaming: tokenizer.json: " + what);
+    throw std::runtime_error("tokenizer.json: " + what);
 }
 
 // the value of a key; null when the file leaves it out, which is how the library reads one

@@ -21,6 +21,7 @@
 #include <vwedjat/model.hpp>
 #include <vwedjat/schedulers.hpp>
 
+#include "core/graph.hpp"
 #include "core/model_loader.hpp"
 
 #include <ggml-backend.h>
@@ -99,15 +100,18 @@ private:
     std::shared_ptr<const Frontend> frontend_;
 };
 
-// Prefill items: BPE ids, kept until the request decodes. Decode items: one frame each,
-// num_codebooks codes, the depth decoder run once for all the items of the batch; the
-// first frame of a segment also encodes its text and runs the voice.
+// Prefill items: BPE ids. Once the first segment's ids are all there, its text is encoded
+// and its voice run, so that the scheduler's prefill budget counts that work. Decode
+// items: one frame each, num_codebooks codes, the depth decoder run once and the global
+// decoder stepped once for all the items of the batch. A segment after the first starts
+// in the Decode step that follows the one before it: its slot's caches are in use until then.
 class ZeroTtsTtsEngineModelRunner : public ModelRunner {
 public:
     ZeroTtsTtsEngineModelRunner(const Shared & s, const SchedulerParams & params)
         : s_(s), state_(size_t(params.max_slots)), max_batch_(size_t(params.max_batch_size)) {
         if (!s.device) return; // loaded without weights: run_batch fails
-        engine_ = std::make_unique<Engine>(s, params.max_slots, params.max_batch_size);
+        gr_     = std::make_unique<GraphRunner>(s.device);
+        engine_ = std::make_unique<Engine>(s, *gr_, params.max_slots, params.max_batch_size);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -125,6 +129,9 @@ public:
             out[i] = {item.id, {}, false};
             if (item.phase == Phase::Prefill) {
                 st.text.insert(st.text.end(), inputs[i].tokens.begin(), inputs[i].tokens.end());
+                if (!st.in_segment && st.next == 0 && std::find(st.text.begin(), st.text.end(), kEot) != st.text.end()) {
+                    begin_segment(item, st);
+                }
             } else if (st.in_segment || begin_segment(item, st)) {
                 decoding.push_back(i);
             } else {
@@ -197,11 +204,12 @@ private:
         return true;
     }
 
-    const Shared &          s_;
-    std::unique_ptr<Engine> engine_;
-    std::vector<State>      state_;
-    size_t                  max_batch_;
-    SlotRequests            slots_;
+    const Shared &               s_;
+    std::unique_ptr<GraphRunner> gr_;
+    std::unique_ptr<Engine>      engine_;
+    std::vector<State>           state_;
+    size_t                       max_batch_;
+    SlotRequests                 slots_;
 };
 
 // Whole frames in, PCM out; item.slot holds the codec's attention context.
@@ -211,7 +219,8 @@ public:
         if (!s.device) return; // loaded without weights: run_batch fails
         // the scheduler's largest chunk, in frames
         const int max_frames = int(std::max(params.chunk, params.first_chunk) / s.p.num_codebooks);
-        codec_ = std::make_unique<layers::MossCodecDecoder>(s.codec, s.codec_weights, s.device, params.max_slots, max_frames);
+        gr_    = std::make_unique<GraphRunner>(s.device);
+        codec_ = std::make_unique<layers::MossCodecDecoder>(s.codec, s.codec_weights, *gr_, params.max_slots, max_frames);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -233,6 +242,7 @@ public:
 
 private:
     const Shared &                            s_;
+    std::unique_ptr<GraphRunner>              gr_;
     std::unique_ptr<layers::MossCodecDecoder> codec_;
     SlotRequests                              slots_;
 };
@@ -274,41 +284,7 @@ protected:
 class ZeroTts : public Model {
 public:
     ZeroTts(ModelLoader & ml, ggml_backend_dev_t device) : n_tensors_(ml.tensors().size()) {
-        s_.p = load_params(ml);
-        const Params & p = s_.p;
-        s_.has_codec = ml.get_u32(kCodecRate, 0) != 0;
-        if (s_.has_codec) {
-            s_.codec = layers::MossCodecParams::load(ml, "zerotts.", p.num_codebooks);
-            if (s_.codec.codebook_size != p.codebook_size) {
-                throw std::runtime_error(ml.path() + ": the codec's codebooks have " + std::to_string(s_.codec.codebook_size) +
-                                         " codes, the backbone draws from " + std::to_string(p.codebook_size));
-            }
-        }
-        if (!device) return;
-        if (!s_.has_codec) {
-            throw std::runtime_error(ml.path() + ": this GGUF holds the ZeroTTS backbone only (no '" + kCodecRate.gguf +
-                                     "'): tools/convert/zerotts_to_gguf.py adds the tokenizer, the voices and the codec");
-        }
-        try {
-            s_.frontend = std::make_shared<const Frontend>(ml.get_str(kTokenizerJson));
-        } catch (const std::runtime_error & e) { // a tokenizer the front end does not implement
-            throw std::runtime_error(ml.path() + ": '" + kTokenizerJson.gguf + "': " + e.what());
-        }
-        s_.engine         = EngineWeights::declare(ml, p);
-        s_.codec_weights  = layers::MossCodecWeights::declare(ml, s_.codec);
-        for (const std::string & name : ml.get_str_array(kVoices)) {
-            s_.voices.push_back({name, ml.read_host("voices." + name, {p.d_model, p.n_voice_queries})});
-        }
-        if (s_.voices.empty()) throw std::runtime_error(ml.path() + ": '" + kVoices.gguf + "' names no voice");
-        for (float code : ml.read_host("silence_frame", {p.num_codebooks})) {
-            if (code < 0 || code >= float(p.codebook_size)) {
-                throw std::runtime_error(ml.path() + ": tensor 'silence_frame': code " + std::to_string(code) +
-                                         " outside the codebook of " + std::to_string(p.codebook_size));
-            }
-            s_.silence_frame.push_back(int32_t(code));
-        }
-        weights_  = ml.load(device);
-        s_.device = device;
+        load(ml, device, s_, weights_);
     }
 
     const char * arch() const override { return kName; }
@@ -378,6 +354,14 @@ private:
 
 } // namespace
 
+namespace {
+
+std::runtime_error bad(const ModelLoader & ml, const std::string & why) {
+    return std::runtime_error(std::string(kName) + ": " + ml.path() + ": " + why);
+}
+
+} // namespace
+
 Params load_params(const ModelLoader & ml) {
     Params p;
     p.d_model         = ml.get_u32(kDModel);
@@ -397,9 +381,7 @@ Params load_params(const ModelLoader & ml) {
     p.layer_norm_eps  = ml.get_f32(kLayerNormEps, 1e-5f);
     p.qk_norm_eps     = ml.get_f32(kQkNormEps, 1e-6f);
 
-    auto refuse = [&](const std::string & what) {
-        throw std::runtime_error(ml.path() + ": " + kName + ": " + what);
-    };
+    auto refuse = [&](const std::string & what) { throw bad(ml, what); };
     if (p.d_model == 0 || p.n_heads == 0 || p.local_n_heads == 0 || p.n_layers == 0 || p.local_n_layers == 0 ||
         p.codebook_size < 2 || p.n_voice_queries == 0) {
         refuse("invalid hparams");
@@ -413,6 +395,44 @@ Params load_params(const ModelLoader & ml) {
     }
     if (uint32_t(kEoa) >= p.vocab_size) refuse("a vocabulary of " + std::to_string(p.vocab_size) + " has no <eoa>");
     return p;
+}
+
+void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
+    s.p = load_params(ml);
+    const Params & p = s.p;
+    s.has_codec = ml.get_u32(kCodecRate, 0) != 0;
+    if (s.has_codec) {
+        s.codec = layers::MossCodecParams::load(ml, "zerotts.", p.num_codebooks);
+        if (s.codec.codebook_size != p.codebook_size) {
+            throw bad(ml, "the codec's codebooks have " + std::to_string(s.codec.codebook_size) + " codes, the backbone draws from " +
+                              std::to_string(p.codebook_size));
+        }
+    }
+    if (!device) return;
+    if (!s.has_codec) {
+        throw bad(ml, std::string("this GGUF holds the ZeroTTS backbone only (no '") + kCodecRate.gguf +
+                          "'): tools/convert/zerotts_to_gguf.py adds the tokenizer, the voices and the codec");
+    }
+    try {
+        s.frontend = std::make_shared<const Frontend>(ml.get_str(kTokenizerJson));
+    } catch (const std::runtime_error & e) { // a tokenizer the front end does not implement
+        throw bad(ml, std::string("'") + kTokenizerJson.gguf + "': " + e.what());
+    }
+    s.engine        = EngineWeights::declare(ml, p);
+    s.codec_weights = layers::MossCodecWeights::declare(ml, s.codec);
+    for (const std::string & name : ml.get_str_array(kVoices)) {
+        s.voices.push_back({name, ml.read_host("voices." + name, {p.d_model, p.n_voice_queries})});
+    }
+    if (s.voices.empty()) throw bad(ml, std::string("'") + kVoices.gguf + "' names no voice");
+    for (float code : ml.read_host("silence_frame", {p.num_codebooks})) {
+        if (code < 0 || code >= float(p.codebook_size)) {
+            throw bad(ml, "tensor 'silence_frame': code " + std::to_string(code) + " outside the codebook of " +
+                              std::to_string(p.codebook_size));
+        }
+        s.silence_frame.push_back(int32_t(code));
+    }
+    weights  = ml.load(device);
+    s.device = device;
 }
 
 } // namespace zerotts_tts_streaming

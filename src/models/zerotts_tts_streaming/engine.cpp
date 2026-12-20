@@ -45,18 +45,12 @@ enum : uint64_t { kTextGraph = 1, kVoiceGraph, kStepGraph, kLocalGraph };
 
 const char * const kArch = "zerotts-tts-streaming";
 
-// The graph being built. A copy into a cache is a root of its own, added before the
-// nodes that read the cache: ggml computes the nodes in the order they were added.
-struct Build {
-    GraphRunner &  gr;
-    ggml_context * c;
-    ggml_cgraph *  gf = nullptr;
-
-    void root(ggml_tensor * t) {
-        if (!gf) gf = gr.graph(t);
-        else ggml_build_forward_expand(gf, t);
-    }
-};
+// A copy into a cache is a root of the graph, added before the nodes that read the cache:
+// ggml computes the nodes in the order they were added.
+void add_root(GraphRunner & gr, ggml_cgraph *& gf, ggml_tensor * t) {
+    if (!gf) gf = gr.graph(t);
+    else     ggml_build_forward_expand(gf, t);
+}
 
 ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, const Norm & n, float eps) {
     x = ggml_norm(c, x, eps);
@@ -104,10 +98,9 @@ ggml_tensor * attn_full(ggml_context * c, const Attn & w, ggml_tensor * cur, ggm
 
 // Self-attention through a cache: writes the keys and values of `cur` (n_tok tokens) at
 // position kv_head and attends over the first n_kv positions. `pos`: null for no RoPE.
-ggml_tensor * attn_cached(Build & b, const Attn & w, ggml_tensor * cur, ggml_tensor * k_cache, ggml_tensor * v_cache,
+ggml_tensor * attn_cached(GraphRunner & gr, ggml_context * c, ggml_cgraph *& gf, const Attn & w, ggml_tensor * cur, ggml_tensor * k_cache, ggml_tensor * v_cache,
                           ggml_tensor * pos, int n_tok, int kv_head, int n_kv, int n_heads, int d_model, int n_ctx,
                           float theta) {
-    ggml_context * c = b.c;
     const int    d_head = d_model / n_heads;
     const size_t es     = sizeof(float);
 
@@ -120,9 +113,9 @@ ggml_tensor * attn_cached(Build & b, const Attn & w, ggml_tensor * cur, ggml_ten
     }
 
     ggml_tensor * k_dst = ggml_view_1d(c, k_cache, int64_t(n_tok) * d_model, es * d_model * kv_head);
-    b.root(ggml_cpy(c, ggml_reshape_2d(c, k, d_model, n_tok), k_dst));
+    add_root(gr, gf, ggml_cpy(c, ggml_reshape_2d(c, k, d_model, n_tok), k_dst));
     ggml_tensor * v_dst = ggml_view_2d(c, v_cache, n_tok, d_model, es * n_ctx, es * kv_head);
-    b.root(ggml_cpy(c, ggml_transpose(c, v), v_dst));
+    add_root(gr, gf, ggml_cpy(c, ggml_transpose(c, v), v_dst));
 
     ggml_tensor * k_all = ggml_view_3d(c, k_cache, d_head, n_kv, n_heads, es * d_model, es * d_head, 0);
     ggml_tensor * v_all = ggml_view_3d(c, v_cache, n_kv, d_head, n_heads, es * n_ctx, es * n_ctx * d_head, 0);
@@ -136,9 +129,8 @@ ggml_tensor * attn_cached(Build & b, const Attn & w, ggml_tensor * cur, ggml_ten
 // Self-attention of the depth decoder for `width` requests at once, each at depth `depth`
 // of its own frame: one token a request. The caches hold n_depth positions a request,
 // request after request, laid out as attn_cached()'s. No RoPE.
-ggml_tensor * attn_local(Build & b, const Attn & w, ggml_tensor * cur, ggml_tensor * k_cache, ggml_tensor * v_cache, int depth,
+ggml_tensor * attn_local(GraphRunner & gr, ggml_context * c, ggml_cgraph *& gf, const Attn & w, ggml_tensor * cur, ggml_tensor * k_cache, ggml_tensor * v_cache, int depth,
                          int width, int n_heads, int d_model, int n_depth) {
-    ggml_context * c = b.c;
     const int    d_head = d_model / n_heads, n_kv = depth + 1;
     const size_t es = sizeof(float), per_request = es * size_t(d_model) * size_t(n_depth);
 
@@ -146,8 +138,8 @@ ggml_tensor * attn_local(Build & b, const Attn & w, ggml_tensor * cur, ggml_tens
     ggml_tensor * k = ggml_mul_mat(c, w.k, cur); // (d_model, width)
     ggml_tensor * v = ggml_mul_mat(c, w.v, cur);
 
-    b.root(ggml_cpy(c, k, ggml_view_2d(c, k_cache, d_model, width, per_request, es * size_t(d_model) * size_t(depth))));
-    b.root(ggml_cpy(c, ggml_reshape_3d(c, v, 1, d_model, width),
+    add_root(gr, gf, ggml_cpy(c, k, ggml_view_2d(c, k_cache, d_model, width, per_request, es * size_t(d_model) * size_t(depth))));
+    add_root(gr, gf, ggml_cpy(c, ggml_reshape_3d(c, v, 1, d_model, width),
                     ggml_view_3d(c, v_cache, 1, d_model, width, es * size_t(n_depth), per_request, es * size_t(depth))));
 
     ggml_tensor * k_all = ggml_view_4d(c, k_cache, d_head, n_kv, n_heads, width, es * size_t(d_model), es * size_t(d_head), per_request, 0);
@@ -293,7 +285,7 @@ EngineWeights EngineWeights::declare(ModelLoader & ml, const Params & p) {
 // engine
 //
 
-Engine::Engine(const Shared & s, int max_slots, int max_batch) : s_(s), gr_(s.device), slots_(size_t(max_slots)) {
+Engine::Engine(const Shared & s, GraphRunner & gr, int max_slots, int max_batch) : s_(s), gr_(gr), slots_(size_t(max_slots)) {
     const Params & p = s_.p;
     if (max_batch < 1) throw std::logic_error(std::string(kArch) + ": batches of " + std::to_string(max_batch) + " requests");
     // a round of n requests runs at the first of these widths that holds them: a graph per
@@ -393,8 +385,8 @@ void Engine::run_text(Slot & st, const std::vector<int32_t> & ids) {
     const int    n_text = int(ids.size()), d_model = int(p.d_model), n_heads = int(p.n_heads), d_head = d_model / n_heads;
     const size_t es     = sizeof(float);
 
-    Build b{gr_, gr_.begin(kTextGraph)};
-    ggml_context * c = b.c;
+    ggml_context * c  = gr_.begin(kTextGraph);
+    ggml_cgraph *  gf = nullptr;
     ggml_tensor * in_ids = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_text);
     ggml_tensor * in_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, n_text);
     ggml_set_input(in_ids);
@@ -418,15 +410,15 @@ void Engine::run_text(Slot & st, const std::vector<int32_t> & ids) {
         ggml_tensor * v = ggml_mul_mat(c, l.cross.v, ctx); // (d, L)
 
         ggml_tensor * k_dst = ggml_view_1d(c, st.cx_k[i], int64_t(n_text) * d_model, 0);
-        b.root(ggml_cpy(c, ggml_reshape_2d(c, k, d_model, n_text), k_dst));
+        add_root(gr_, gf, ggml_cpy(c, ggml_reshape_2d(c, k, d_model, n_text), k_dst));
         ggml_tensor * v_dst = ggml_view_2d(c, st.cx_v[i], n_text, d_model, es * p.max_text, 0);
-        b.root(ggml_cpy(c, ggml_transpose(c, v), v_dst));
+        add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, v), v_dst));
     }
 
-    gr_.alloc(b.gf);
+    gr_.alloc(gf);
     set_i32(in_ids, ids);
     set_i32(in_pos, iota(n_text));
-    gr_.compute(b.gf);
+    gr_.compute(gf);
     st.n_text = n_text;
 }
 
@@ -436,8 +428,8 @@ void Engine::run_voice(Slot & st, const float * voice) {
     const EngineWeights & w = s_.engine;
     const int V = int(p.n_voice_queries), d_model = int(p.d_model);
 
-    Build b{gr_, gr_.begin(kVoiceGraph)};
-    ggml_context * c = b.c;
+    ggml_context * c  = gr_.begin(kVoiceGraph);
+    ggml_cgraph *  gf = nullptr;
     ggml_tensor * in_x   = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_model, V);
     ggml_tensor * in_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, V);
     ggml_set_input(in_x);
@@ -447,17 +439,17 @@ void Engine::run_voice(Slot & st, const float * voice) {
     for (size_t i = 0; i < w.dec.size(); ++i) {
         const DecLayer & l = w.dec[i];
         ggml_tensor * a = layer_norm(c, x, l.norm_self, p.layer_norm_eps);
-        x = ggml_add(c, x, attn_cached(b, l.self, a, st.kv_k[i], st.kv_v[i], in_pos, V, /*kv_head =*/ 0, /*n_kv =*/ V,
+        x = ggml_add(c, x, attn_cached(gr_, c, gf, l.self, a, st.kv_k[i], st.kv_v[i], in_pos, V, /*kv_head =*/ 0, /*n_kv =*/ V,
                                        int(p.n_heads), d_model, int(p.n_ctx()), p.rope_theta));
         ggml_tensor * f = layer_norm(c, x, l.norm_ffn, p.layer_norm_eps);
         x = ggml_add(c, x, feed_forward(c, f, l.ffn));
     }
-    b.root(x);
+    add_root(gr_, gf, x);
 
-    gr_.alloc(b.gf);
+    gr_.alloc(gf);
     ggml_backend_tensor_set(in_x, voice, 0, size_t(d_model) * size_t(V) * sizeof(float));
     set_i32(in_pos, iota(V));
-    gr_.compute(b.gf);
+    gr_.compute(gf);
     st.n_kv = V;
 }
 
@@ -473,8 +465,8 @@ void Engine::run_steps(const std::vector<Slot *> & slots, const std::vector<cons
     const int    n = int(slots.size()), n_ctx = int(p.n_ctx());
     const size_t es = sizeof(float);
 
-    Build b{gr_, gr_.begin(kStepGraph)};
-    ggml_context * c = b.c;
+    ggml_context * c  = gr_.begin(kStepGraph);
+    ggml_cgraph *  gf = nullptr;
     ggml_tensor * in_ids = ggml_new_tensor_2d(c, GGML_TYPE_I32, n, 1 + K); // the control token, then a code per codebook
     ggml_tensor * in_pos = ggml_new_tensor_1d(c, GGML_TYPE_I32, n);
     ggml_set_input(in_ids);
@@ -518,8 +510,8 @@ void Engine::run_steps(const std::vector<Slot *> & slots, const std::vector<cons
         for (int i = 0; i < n; ++i) {
             const Slot & st = *slots[size_t(i)];
             const int at = st.n_kv, n_kv = st.n_kv + 1;
-            b.root(ggml_cpy(c, column(k, i), ggml_view_2d(c, st.kv_k[l], d_model, 1, es * size_t(d_model), es * size_t(d_model) * size_t(at))));
-            b.root(ggml_cpy(c, ggml_transpose(c, column(v, i)), ggml_view_2d(c, st.kv_v[l], 1, d_model, es * size_t(n_ctx), es * size_t(at))));
+            add_root(gr_, gf, ggml_cpy(c, column(k, i), ggml_view_2d(c, st.kv_k[l], d_model, 1, es * size_t(d_model), es * size_t(d_model) * size_t(at))));
+            add_root(gr_, gf, ggml_cpy(c, ggml_transpose(c, column(v, i)), ggml_view_2d(c, st.kv_v[l], 1, d_model, es * size_t(n_ctx), es * size_t(at))));
             ggml_tensor * k_all = ggml_view_3d(c, st.kv_k[l], d_head, n_kv, n_heads, es * size_t(d_model), es * size_t(d_head), 0);
             ggml_tensor * v_all = ggml_view_3d(c, st.kv_v[l], n_kv, d_head, n_heads, es * size_t(n_ctx), es * size_t(n_ctx) * size_t(d_head), 0);
             ggml_tensor * qp = ggml_permute(c, ggml_reshape_3d(c, column(q, i), d_head, n_heads, 1), 0, 2, 1, 3); // (dh, 1, H)
@@ -550,9 +542,9 @@ void Engine::run_steps(const std::vector<Slot *> & slots, const std::vector<cons
     }
     ggml_tensor * out = layer_norm(c, x, w.ln_f, p.layer_norm_eps);
     ggml_set_output(out);
-    b.root(out);
+    add_root(gr_, gf, out);
 
-    gr_.alloc(b.gf);
+    gr_.alloc(gf);
     std::vector<int32_t> ids(size_t(n) * size_t(1 + K), 0), positions(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
         const int32_t * frame = codes[size_t(i)];
@@ -562,7 +554,7 @@ void Engine::run_steps(const std::vector<Slot *> & slots, const std::vector<cons
     }
     set_i32(in_ids, ids);
     set_i32(in_pos, positions);
-    gr_.compute(b.gf);
+    gr_.compute(gf);
     std::vector<float> hidden(size_t(n) * size_t(d_model));
     ggml_backend_tensor_get(out, hidden.data(), 0, hidden.size() * sizeof(float));
     for (int i = 0; i < n; ++i) {
@@ -623,8 +615,8 @@ void Engine::local_step(int depth, size_t width_index, const float * hidden, con
     LocalStep & step = local_[width_index * p.n_depth + size_t(depth)];
 
     if (!step.gf || gr_.generation(key) != step.generation) {
-        Build b{gr_, gr_.begin(key, 1024)};
-        ggml_context * c = b.c;
+        ggml_context * c  = gr_.begin(key, 1024);
+        ggml_cgraph *  gf = nullptr;
         ggml_tensor * x = nullptr;
         if (depth == 0) {
             step.in_h = ggml_new_tensor_2d(c, GGML_TYPE_F32, d_model, width);
@@ -641,7 +633,7 @@ void Engine::local_step(int depth, size_t width_index, const float * hidden, con
         for (size_t i = 0; i < w.loc.size(); ++i) {
             const LocalLayer & l = w.loc[i];
             ggml_tensor * a = layer_norm(c, x, l.norm_attn, p.layer_norm_eps);
-            x = ggml_add(c, x, attn_local(b, l.attn, a, lkv_k_[i], lkv_v_[i], depth, width, int(p.local_n_heads), d_model, int(p.n_depth)));
+            x = ggml_add(c, x, attn_local(gr_, c, gf, l.attn, a, lkv_k_[i], lkv_v_[i], depth, width, int(p.local_n_heads), d_model, int(p.n_depth)));
             ggml_tensor * f = layer_norm(c, x, l.norm_ffn, p.layer_norm_eps);
             x = ggml_add(c, x, feed_forward(c, f, l.ffn));
         }
@@ -657,9 +649,9 @@ void Engine::local_step(int depth, size_t width_index, const float * hidden, con
             step.logits = ggml_mul_mat(c, w.audio_head[size_t(depth - 1)], hid); // (codebook_size, width)
         }
         ggml_set_output(step.logits);
-        b.root(step.logits);
-        gr_.alloc(b.gf);
-        step.gf         = b.gf;
+        add_root(gr_, gf, step.logits);
+        gr_.alloc(gf);
+        step.gf         = gf;
         step.generation = gr_.generation(key);
     }
 
