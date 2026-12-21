@@ -7,7 +7,7 @@
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
 #include "layers/codec/moss.hpp"
-#include "layers/text/unicode.hpp"
+#include "layers/tokenizer/unicode.hpp"
 
 #include "moss_codec_fixture.hpp"
 
