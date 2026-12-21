@@ -190,27 +190,27 @@ static double max_abs_diff(const std::vector<float> & a, const std::vector<float
 
 // The frames of a segment, with the reference's loop: <eoa> not before frame 4, and the
 // frame it is drawn with is the last one. `max_frames` cuts a segment that does not end.
-static std::vector<std::vector<int32_t>> generate(Engine & engine, int slot, const Params & p, const std::vector<int32_t> & ids,
+static std::vector<std::vector<int32_t>> generate(Backbone & backbone, int slot, const Params & p, const std::vector<int32_t> & ids,
                                                   const std::vector<float> & voice, uint32_t seed, int max_frames) {
     Rng rng{seed};
     std::vector<std::vector<int32_t>> frames;
     std::vector<float> audio_u(p.num_codebooks);
-    engine.begin(slot, ids, voice.data());
+    backbone.begin(slot, ids, voice.data());
     for (int t = 0; t < max_frames; ++t) {
         const float ctrl_u = rng.next();
         for (float & u : audio_u) u = rng.next();
         std::vector<int32_t> codes(p.num_codebooks);
-        const bool eoa = engine.frame(slot, t < 4, Sampling{}, ctrl_u, audio_u.data(), codes.data());
+        const bool eoa = backbone.frame(slot, t < 4, Sampling{}, ctrl_u, audio_u.data(), codes.data());
         for (int32_t c : codes) CHECK(c >= 0 && uint32_t(c) < p.codebook_size);
         frames.push_back(codes);
         if (eoa) break;
-        engine.advance(slot, codes.data());
-        CHECK(engine.n_frames(slot) == t + 1);
+        backbone.advance(slot, codes.data());
+        CHECK(backbone.n_frames(slot) == t + 1);
     }
     return frames;
 }
 
-static void test_engine(const std::string & path) {
+static void test_backbone(const std::string & path) {
     ggml_backend_dev_t cpu = find_device("CPU");
     auto l = load_checkpoint(path, cpu);
     const Params & p = l->s.p;
@@ -224,19 +224,19 @@ static void test_engine(const std::string & path) {
     const std::vector<int32_t> text_a = {kBos, 9, 10, 11, 12, 13, kEot}, text_b = {kBos, 14, 15, 9, kEot};
 
     GraphRunner gr(cpu);
-    Engine engine(l->s, gr, 2);
-    const auto ref = generate(engine, 0, p, text_a, voice_a, 7, 12);
+    Backbone backbone(l->s, gr, 2);
+    const auto ref = generate(backbone, 0, p, text_a, voice_a, 7, 12);
     CHECK(ref.size() >= 5); // <eoa> is not drawn before frame 4
-    const std::vector<float> h_ref = engine.hidden(0);
+    const std::vector<float> h_ref = backbone.hidden(0);
 
     // the same segment again in the slot it ran in, and in another slot: the same frames
-    CHECK(generate(engine, 0, p, text_a, voice_a, 7, 12) == ref);
-    CHECK(generate(engine, 1, p, text_a, voice_a, 7, 12) == ref);
+    CHECK(generate(backbone, 0, p, text_a, voice_a, 7, 12) == ref);
+    CHECK(generate(backbone, 1, p, text_a, voice_a, 7, 12) == ref);
 
     // the text and the voice both reach the hidden state that predicts frame 0
     auto first_hidden = [&](const std::vector<int32_t> & text, const std::vector<float> & voice) {
-        engine.begin(0, text, voice.data());
-        return engine.hidden(0);
+        backbone.begin(0, text, voice.data());
+        return backbone.hidden(0);
     };
     const std::vector<float> h_a = first_hidden(text_a, voice_a);
     CHECK(h_a.size() == size_t(kD));
@@ -251,18 +251,18 @@ static void test_engine(const std::string & path) {
         const std::vector<float> h_b = first_hidden(text_b, voice_b);
         const std::vector<int32_t> text_c = {kBos, 9, kEot};
         const std::vector<float> h_c = first_hidden(text_c, voice_a);
-        engine.begin({{0, &text_a, voice_a.data()}, {1, &text_b, voice_b.data()}});
-        CHECK(max_abs_diff(engine.hidden(0), h_a) < 1e-5 && max_abs_diff(engine.hidden(1), h_b) < 1e-5);
-        engine.begin({{1, &text_c, voice_a.data()}, {0, &text_b, voice_b.data()}});
-        CHECK(max_abs_diff(engine.hidden(1), h_c) < 1e-5 && max_abs_diff(engine.hidden(0), h_b) < 1e-5);
+        backbone.begin({{0, &text_a, voice_a.data()}, {1, &text_b, voice_b.data()}});
+        CHECK(max_abs_diff(backbone.hidden(0), h_a) < 1e-5 && max_abs_diff(backbone.hidden(1), h_b) < 1e-5);
+        backbone.begin({{1, &text_c, voice_a.data()}, {0, &text_b, voice_b.data()}});
+        CHECK(max_abs_diff(backbone.hidden(1), h_c) < 1e-5 && max_abs_diff(backbone.hidden(0), h_b) < 1e-5);
         bool refused = false; // a slot once
         try {
-            engine.begin({{0, &text_a, voice_a.data()}, {0, &text_b, voice_b.data()}});
+            backbone.begin({{0, &text_a, voice_a.data()}, {0, &text_b, voice_b.data()}});
         } catch (const std::logic_error &) {
             refused = true;
         }
         CHECK(refused);
-        engine.begin(std::vector<Engine::Segment>{});                                                     // none: nothing
+        backbone.begin(std::vector<Backbone::Segment>{});                                                     // none: nothing
     }
 
     // A voice of the checkpoint by its index: what its latents give, the first time (run,
@@ -274,27 +274,27 @@ static void test_engine(const std::string & path) {
         std::vector<float> draws(p.num_codebooks, 0.5f);
         std::vector<int32_t> frame(p.num_codebooks);
         auto after_a_frame = [&](int slot) {
-            engine.frame(slot, true, Sampling{}, 0.5f, draws.data(), frame.data());
-            engine.advance(slot, frame.data());
-            return engine.hidden(slot);
+            backbone.frame(slot, true, Sampling{}, 0.5f, draws.data(), frame.data());
+            backbone.advance(slot, frame.data());
+            return backbone.hidden(slot);
         };
         const std::vector<float> h_one = first_hidden(text_a, one), h_one_next = after_a_frame(0);
         const std::vector<float> h_two = first_hidden(text_b, two);
         for (int pass = 0; pass < 2; ++pass) { // run, then copied
-            engine.begin({{0, &text_a, nullptr, 0}});
-            CHECK(engine.hidden(0) == h_one);
+            backbone.begin({{0, &text_a, nullptr, 0}});
+            CHECK(backbone.hidden(0) == h_one);
             CHECK(after_a_frame(0) == h_one_next);
         }
-        engine.begin({{1, &text_a, nullptr, 0}, {0, &text_b, nullptr, 1}}); // copied beside a first use
-        CHECK(max_abs_diff(engine.hidden(1), h_one) < 1e-5 && max_abs_diff(engine.hidden(0), h_two) < 1e-5);
+        backbone.begin({{1, &text_a, nullptr, 0}, {0, &text_b, nullptr, 1}}); // copied beside a first use
+        CHECK(max_abs_diff(backbone.hidden(1), h_one) < 1e-5 && max_abs_diff(backbone.hidden(0), h_two) < 1e-5);
         CHECK(max_abs_diff(after_a_frame(1), h_one_next) < 1e-5);
-        engine.begin({{0, &text_b, nullptr, 1}, {1, &text_a, one.data()}}); // copied beside latents
-        CHECK(max_abs_diff(engine.hidden(0), h_two) < 1e-5 && max_abs_diff(engine.hidden(1), h_one) < 1e-5);
+        backbone.begin({{0, &text_b, nullptr, 1}, {1, &text_a, one.data()}}); // copied beside latents
+        CHECK(max_abs_diff(backbone.hidden(0), h_two) < 1e-5 && max_abs_diff(backbone.hidden(1), h_one) < 1e-5);
 
         // latents or a voice of the checkpoint, not both and not neither
-        auto refused = [&](const Engine::Segment & segment) {
+        auto refused = [&](const Backbone::Segment & segment) {
             try {
-                engine.begin({segment});
+                backbone.begin({segment});
             } catch (const std::logic_error &) {
                 return true;
             }
@@ -307,10 +307,10 @@ static void test_engine(const std::string & path) {
 
     // two slots a frame at a time each: every slot's frames as when it runs alone. The
     // depth decoder's cache is one for all slots, the decoder's caches are a slot's own.
-    const auto ref_b = generate(engine, 1, p, text_b, voice_b, 11, 12);
+    const auto ref_b = generate(backbone, 1, p, text_b, voice_b, 11, 12);
     Rng rng_a{7}, rng_b{11};
-    engine.begin(0, text_a, voice_a.data());
-    engine.begin(1, text_b, voice_b.data());
+    backbone.begin(0, text_a, voice_a.data());
+    backbone.begin(1, text_b, voice_b.data());
     std::vector<float> u(p.num_codebooks);
     std::vector<int32_t> codes(p.num_codebooks);
     for (size_t t = 0; t < std::max(ref.size(), ref_b.size()); ++t) {
@@ -319,11 +319,11 @@ static void test_engine(const std::string & path) {
             if (t >= r.want->size()) continue;
             const float ctrl_u = r.rng->next();
             for (float & x : u) x = r.rng->next();
-            const bool eoa = engine.frame(r.slot, t < 4, Sampling{}, ctrl_u, u.data(), codes.data());
+            const bool eoa = backbone.frame(r.slot, t < 4, Sampling{}, ctrl_u, u.data(), codes.data());
             CHECK(codes == (*r.want)[t]);
             if (t + 1 < r.want->size()) {
                 CHECK(!eoa);
-                engine.advance(r.slot, codes.data());
+                backbone.advance(r.slot, codes.data());
             }
         }
     }
@@ -332,7 +332,7 @@ static void test_engine(const std::string & path) {
     // alone, at each width (2 slots fill a width, 3 leave a column of 4 unused).
     for (int n_slots : {2, 3}) {
         GraphRunner gr_batched(cpu);
-        Engine batched(l->s, gr_batched, 3, 4);
+        Backbone batched(l->s, gr_batched, 3, 4);
         struct Run { const std::vector<int32_t> * text; const std::vector<float> * voice; Rng rng; const std::vector<std::vector<int32_t>> * want; };
         std::vector<Run> runs = {{&text_a, &voice_a, Rng{7}, &ref}, {&text_b, &voice_b, Rng{11}, &ref_b}, {&text_a, &voice_a, Rng{7}, &ref}};
         runs.resize(size_t(n_slots));
@@ -340,11 +340,11 @@ static void test_engine(const std::string & path) {
         std::vector<std::vector<float>> us(runs.size(), std::vector<float>(p.num_codebooks));
         std::vector<std::vector<int32_t>> out(runs.size(), std::vector<int32_t>(p.num_codebooks));
         for (size_t t = 0;; ++t) {
-            std::vector<Engine::FrameItem> items;
+            std::vector<Backbone::FrameItem> items;
             std::vector<size_t> who;
             for (size_t i = 0; i < runs.size(); ++i) {
                 if (t >= runs[i].want->size()) continue; // its segment has ended: the batch goes on without it
-                Engine::FrameItem item{};
+                Backbone::FrameItem item{};
                 item.slot       = int(i);
                 item.forbid_eoa = t < 4;
                 item.ctrl_u     = runs[i].rng.next();
@@ -356,7 +356,7 @@ static void test_engine(const std::string & path) {
             }
             if (items.empty()) break;
             batched.frames(items, Sampling{});
-            std::vector<Engine::StepItem> steps; // the slots that go on feed their frames back in one step
+            std::vector<Backbone::StepItem> steps; // the slots that go on feed their frames back in one step
             for (size_t j = 0; j < items.size(); ++j) {
                 const Run & r = runs[who[j]];
                 CHECK(out[who[j]] == (*r.want)[t]);
@@ -364,16 +364,16 @@ static void test_engine(const std::string & path) {
                 if (t + 1 < r.want->size()) steps.push_back({int(who[j]), out[who[j]].data()});
             }
             batched.advance(steps);
-            for (const Engine::StepItem & step : steps) CHECK(batched.n_frames(step.slot) == int(t) + 1);
+            for (const Backbone::StepItem & step : steps) CHECK(batched.n_frames(step.slot) == int(t) + 1);
         }
-        // a slot twice in a frame, and more slots than the engine was built for
-        std::vector<Engine::FrameItem> twice(2);
+        // a slot twice in a frame, and more slots than the backbone was built for
+        std::vector<Backbone::FrameItem> twice(2);
         batched.begin(0, text_a, voice_a.data());
-        for (Engine::FrameItem & item : twice) item = Engine::FrameItem{0, true, 0.5f, us[0].data(), out[0].data(), nullptr, false};
+        for (Backbone::FrameItem & item : twice) item = Backbone::FrameItem{0, true, 0.5f, us[0].data(), out[0].data(), nullptr, false};
         bool threw = false;
         try { batched.frames(twice, Sampling{}); } catch (const std::logic_error &) { threw = true; }
         CHECK(threw);
-        std::vector<Engine::FrameItem> many(5, twice[0]);
+        std::vector<Backbone::FrameItem> many(5, twice[0]);
         threw = false;
         try { batched.frames(many, Sampling{}); } catch (const std::logic_error &) { threw = true; }
         CHECK(threw);
@@ -383,13 +383,13 @@ static void test_engine(const std::string & path) {
     }
 
     // <eoa> is never drawn while it is forbidden
-    engine.begin(0, text_a, voice_a.data());
+    backbone.begin(0, text_a, voice_a.data());
     Rng rng{3};
     for (int t = 0; t < 40; ++t) {
         const float ctrl_u = rng.next();
         for (float & x : u) x = rng.next();
-        CHECK(!engine.frame(0, true, Sampling{}, ctrl_u, u.data(), codes.data()));
-        engine.advance(0, codes.data());
+        CHECK(!backbone.frame(0, true, Sampling{}, ctrl_u, u.data(), codes.data()));
+        backbone.advance(0, codes.data());
     }
 
     // what begin() and advance() refuse
@@ -401,13 +401,13 @@ static void test_engine(const std::string & path) {
         }
         return false;
     };
-    CHECK(throws([&] { engine.begin(0, {}, voice_a.data()); }));
-    CHECK(throws([&] { engine.begin(0, std::vector<int32_t>(p.max_text + 1, 9), voice_a.data()); }));
-    CHECK(throws([&] { engine.begin(0, {kBos, int32_t(kVocab), kEot}, voice_a.data()); }));
-    CHECK(throws([&] { engine.begin(2, text_a, voice_a.data()); }));
-    engine.begin(0, text_a, voice_a.data());
+    CHECK(throws([&] { backbone.begin(0, {}, voice_a.data()); }));
+    CHECK(throws([&] { backbone.begin(0, std::vector<int32_t>(p.max_text + 1, 9), voice_a.data()); }));
+    CHECK(throws([&] { backbone.begin(0, {kBos, int32_t(kVocab), kEot}, voice_a.data()); }));
+    CHECK(throws([&] { backbone.begin(2, text_a, voice_a.data()); }));
+    backbone.begin(0, text_a, voice_a.data());
     codes.assign(p.num_codebooks, int32_t(kCodebookSize));
-    CHECK(throws([&] { engine.advance(0, codes.data()); }));
+    CHECK(throws([&] { backbone.advance(0, codes.data()); }));
 }
 
 //
@@ -573,17 +573,17 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     CHECK(!ids.empty() && !want.empty() && want.size() % p.num_codebooks == 0);
 
     GraphRunner gr(device);
-    Engine engine(l->s, gr, 1);
+    Backbone backbone(l->s, gr, 1);
     const size_t K = p.num_codebooks, n_want = want.size() / K;
 
     // A voice of the checkpoint by its index gives what its latents give, the first time
     // (run, and kept) and after (copied): the same operations on the same device.
     for (size_t v = 0; v < l->s.voices.size(); ++v) {
-        engine.begin(0, ids, l->s.voices[v].latents.data());
-        const std::vector<float> by_latents = engine.hidden(0);
+        backbone.begin(0, ids, l->s.voices[v].latents.data());
+        const std::vector<float> by_latents = backbone.hidden(0);
         for (int pass = 0; pass < 2; ++pass) {
-            engine.begin({{0, &ids, nullptr, int(v)}});
-            CHECK(engine.hidden(0) == by_latents);
+            backbone.begin({{0, &ids, nullptr, int(v)}});
+            CHECK(backbone.hidden(0) == by_latents);
         }
     }
     std::printf("zerotts: on %s, the %zu voices of the checkpoint by index: the hidden state of their latents\n",
@@ -593,16 +593,16 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     const bool on_cpu = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU;
     std::unique_ptr<Loaded>      cpu_weights;
     std::unique_ptr<GraphRunner> cpu_gr;
-    std::unique_ptr<Engine>      cpu_engine;
+    std::unique_ptr<Backbone>      cpu_backbone;
     if (!on_cpu) {
         cpu_weights = load_checkpoint(gguf, find_device("CPU"));
         cpu_gr      = std::make_unique<GraphRunner>(find_device("CPU"));
-        cpu_engine  = std::make_unique<Engine>(cpu_weights->s, *cpu_gr, 1);
+        cpu_backbone  = std::make_unique<Backbone>(cpu_weights->s, *cpu_gr, 1);
     }
     double hidden_diff = 0;
     auto compare_hidden = [&] {
-        if (!cpu_engine) return;
-        const std::vector<float> & a = engine.hidden(0), & b = cpu_engine->hidden(0);
+        if (!cpu_backbone) return;
+        const std::vector<float> & a = backbone.hidden(0), & b = cpu_backbone->hidden(0);
         double diff = 0, scale = 0;
         for (size_t i = 0; i < a.size(); ++i) {
             diff  = std::max(diff, double(std::fabs(a[i] - b[i])));
@@ -617,23 +617,23 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     std::vector<float> audio_u(K);
     std::vector<int32_t> codes(K);
     size_t forced_differ = 0;
-    engine.begin(0, ids, voice.data());
-    if (cpu_engine) cpu_engine->begin(0, ids, voice.data());
+    backbone.begin(0, ids, voice.data());
+    if (cpu_backbone) cpu_backbone->begin(0, ids, voice.data());
     compare_hidden();
     for (size_t t = 0; t < n_want; ++t) {
         const float ctrl_u = rng.next();
         for (float & u : audio_u) u = rng.next();
         const int32_t * frame = want.data() + t * K;
-        const bool eoa = engine.frame(0, t < 4, Sampling{}, ctrl_u, audio_u.data(), codes.data(), frame);
+        const bool eoa = backbone.frame(0, t < 4, Sampling{}, ctrl_u, audio_u.data(), codes.data(), frame);
         for (size_t k = 0; k < K; ++k) forced_differ += codes[k] != frame[k];
         forced_differ += eoa != (t + 1 == n_want); // the reference ends on the frame <eoa> is drawn with
         if (t + 1 < n_want) {
-            engine.advance(0, frame);
-            if (cpu_engine) cpu_engine->advance(0, frame);
+            backbone.advance(0, frame);
+            if (cpu_backbone) cpu_backbone->advance(0, frame);
             compare_hidden();
         }
     }
-    if (cpu_engine) {
+    if (cpu_backbone) {
         std::printf("zerotts: on %s the hidden state is within %.1e of the CPU's (largest difference over the largest value), "
                     "over %zu positions\n", ggml_backend_dev_name(device), hidden_diff, n_want);
     }
@@ -645,21 +645,21 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     {
         const int n_slots = 3;
         GraphRunner gr_batched(device);
-        Engine batched(l->s, gr_batched, n_slots, 4);
+        Backbone batched(l->s, gr_batched, n_slots, 4);
         std::vector<Rng> rngs(n_slots, Rng{1234});
         std::vector<std::vector<float>> us(n_slots, std::vector<float>(K));
         std::vector<std::vector<int32_t>> out(n_slots, std::vector<int32_t>(K));
         for (int i = 0; i < n_slots; ++i) batched.begin(i, ids, voice.data());
         for (size_t t = 0; t < n_want; ++t) {
             const int32_t * frame = want.data() + t * K;
-            std::vector<Engine::FrameItem> items(n_slots);
+            std::vector<Backbone::FrameItem> items(n_slots);
             for (int i = 0; i < n_slots; ++i) {
                 const float ctrl_u = rngs[size_t(i)].next();
                 for (float & u : us[size_t(i)]) u = rngs[size_t(i)].next();
-                items[size_t(i)] = Engine::FrameItem{i, t < 4, ctrl_u, us[size_t(i)].data(), out[size_t(i)].data(), frame, false};
+                items[size_t(i)] = Backbone::FrameItem{i, t < 4, ctrl_u, us[size_t(i)].data(), out[size_t(i)].data(), frame, false};
             }
             batched.frames(items, Sampling{});
-            std::vector<Engine::StepItem> steps;
+            std::vector<Backbone::StepItem> steps;
             for (int i = 0; i < n_slots; ++i) {
                 for (size_t k = 0; k < K; ++k) batched_differ += out[size_t(i)][k] != frame[k];
                 batched_differ += items[size_t(i)].eoa != (t + 1 == n_want);
@@ -672,7 +672,7 @@ static void test_reference(const char * gguf, const char * voice_path, const cha
     }
 
     // on its own: the same frames only if no draw differs
-    const auto frames = generate(engine, 0, p, ids, voice, 1234, int(p.max_frames));
+    const auto frames = generate(backbone, 0, p, ids, voice, 1234, int(p.max_frames));
     size_t differ = 0;
     for (size_t i = 0; i < std::min(frames.size() * K, want.size()); ++i) differ += frames[i / K][i % K] != want[i];
     std::printf("zerotts: on %s, %zu of %zu draws differ from the reference's when given its frames; on its own %zu frames "
@@ -791,7 +791,7 @@ static void test_stage_memory(const std::string & path) {
     // decoder position and text token, and of the codec's rings
     auto l = load_checkpoint(path, find_device("CPU"));
     const Params & p = l->s.p;
-    CHECK(Engine::slot_bytes(p) == size_t(p.n_layers) * 2 * p.d_model * (p.n_ctx() + p.max_text) * sizeof(float));
+    CHECK(Backbone::slot_bytes(p) == size_t(p.n_layers) * 2 * p.d_model * (p.n_ctx() + p.max_text) * sizeof(float));
     const layers::MossCodecParams & cp = l->s.codec;
     size_t codec = 0;
     for (size_t s = 0; s < cp.stages.size(); ++s) {
@@ -813,7 +813,7 @@ int main(int argc, char ** argv) {
 
     const std::string backbone = write_tiny_gguf(dir, false);
     const std::string full = write_tiny_gguf(dir, true);
-    test_engine(full);
+    test_backbone(full);
     test_stage_memory(full);
     test_tts_engine_stage(full);
     test_pipeline(full);
@@ -827,7 +827,7 @@ int main(int argc, char ** argv) {
     } catch (const std::runtime_error & e) {
         CHECK(std::string(e.what()).find("backbone only") != std::string::npos);
     }
-    // a tokenizer the front end does not implement is refused when the checkpoint loads,
+    // a tokenizer the Tokenizer does not implement is refused when the checkpoint loads,
     // with the key it is under
     try {
         LoadOptions opts;

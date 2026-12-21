@@ -136,7 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
-| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `engine.cpp`, `layers/codec/moss.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `chunking.cpp`, `tokenizer.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -167,8 +167,8 @@ Checkpoints:
   that round; a later one in the decode step after the segment before it, whose caches it takes
   over. The segments that start in a round
   are begun together: their texts go through the text encoder in one pass, each attending to
-  its own tokens, and their `<soa>` through the decoder in one step. A voice of the checkpoint is
-  run through the decoder the first time it is used and its positions are copied into a slot's
+  its own tokens, and their `<soa>` through the global decoder in one step. A voice of the checkpoint is
+  run through the global decoder the first time it is used and its positions are copied into a slot's
   caches after: they attend to each other and to nothing of the request.
   The requests of a round go through the weights together: a frame costs the reading of the
   weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a

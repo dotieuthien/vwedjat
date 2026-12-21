@@ -47,8 +47,13 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/hift.cpp
 
     models/zerotts_tts_streaming/zerotts_tts_streaming.cpp
-    models/zerotts_tts_streaming/frontend.cpp
-    models/zerotts_tts_streaming/engine.cpp
+    models/zerotts_tts_streaming/unicode.cpp
+    models/zerotts_tts_streaming/chunking.cpp
+    models/zerotts_tts_streaming/tokenizer.cpp
+    models/zerotts_tts_streaming/backbone.cpp
+    models/zerotts_tts_streaming/text_encoder.cpp
+    models/zerotts_tts_streaming/global_decoder.cpp
+    models/zerotts_tts_streaming/depth_decoder.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

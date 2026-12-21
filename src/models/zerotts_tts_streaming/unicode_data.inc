@@ -1,4 +1,4 @@
-// Unicode tables of the ZeroTTS text front end. Generated, do not edit.
+// Unicode tables of the ZeroTTS text (unicode.cpp). Generated, do not edit.
 //
 // From the Unicode Character Database 15.1.0 (Python's unicodedata): the canonical
 // combining classes, the canonical decompositions, the primary composites, and two classes
