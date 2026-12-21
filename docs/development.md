@@ -95,13 +95,16 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 | `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `fits`, `hold` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `arrange`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
 | `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
 | `Omni` | `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget | `prefill_units` |
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
+`arrange()` chooses and orders the ready requests of a `SimpleScheduler`'s step, for a
+scheduler that batches whole requests by shape; the batch still ends at the first of them
+that does not fit.
 `plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
 step between them (Nemotron's encoder gives each uploaded file the same power of two of
 chunks).

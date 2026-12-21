@@ -41,7 +41,8 @@ class Model;
 struct StageConfig;
 
 // Whole requests in arrival order: preprocessing, one-shot encoders. Each step takes the
-// ready requests in arrival order, all of each one's input, until one does not fit.
+// ready requests in arrival order, all of each one's input, until one does not fit. A
+// model that batches by shape chooses and orders a step's requests in arrange().
 class SimpleScheduler : public Scheduler {
 public:
     explicit SimpleScheduler(const SchedulerParams & params) : Scheduler(params) {}
@@ -50,9 +51,15 @@ public:
 protected:
     // may run: all its input has come
     virtual bool is_ready(const Request & r) const { return r.input_closed; }
-    // whether `n` units of `r` join `batch`, which is never empty: the first ready request
-    // always runs. Here the first request that does not ends the batch, so a long one is
-    // not passed over. Default: within max_batch_units.
+    // The requests a step takes and their order. `ready` holds the requests that may run,
+    // in arrival order, never empty: remove and reorder them, leaving at least one
+    // (std::logic_error otherwise). The batch takes them in that order until one does not
+    // fit. A scheduler that batches by shape keeps the requests that go together; one
+    // that keeps leaving the oldest out starves it. Default: all of them, in arrival order.
+    virtual void arrange(std::vector<const Request *> & /*ready*/) const {}
+    // whether `n` units of `r` join `batch`, which is never empty: the first request of
+    // the step always runs. Here the first request that does not ends the batch, so a
+    // long one is not passed over. Default: within max_batch_units.
     virtual bool fits(const ScheduleBatch & batch, const Request & r, int64_t n) const;
     // `ready`: the requests that may run, never empty. How long to wait for more before
     // running them; zero runs now.
