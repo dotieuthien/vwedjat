@@ -1,0 +1,265 @@
+{"text": "Case-by-case checks for text_norm/vi_normalizer.py — one section per\nsupported form, plus a section for the forms that must be left ALONE (money,\nunits, percentages, Roman numerals, ranges, URLs, English text), which is where\na regex normalizer with no tagger is most likely to do damage.\n\nRun:  pytest tests/test_vi_normalizer.py   (or run this file directly)\n", "norm": "Case-by-case checks for text_norm/vi_normalizer.py — one section per\nsupported form, plus a section for the forms that must be left ALONE (money,\nunits, percentages, Roman numerals, ranges, UR Ls, English text), which is where\na regex normalizer with no tagger is most likely to do damage.\n\nRun: pytest tests/test_vi_normalizer.py (or run this file directly)\n"}
+{"text": "A form with no case is a form nobody notices breaking.", "norm": "A form with no case is a form nobody notices breaking."}
+{"text": "text,expected", "norm": "text,expected"}
+{"text": "text,expected", "norm": "text,expected"}
+{"text": "text,expected", "norm": "text,expected"}
+{"text": "number", "norm": "number"}
+{"text": "5", "norm": "năm"}
+{"text": "năm", "norm": "năm"}
+{"text": "number", "norm": "number"}
+{"text": "15", "norm": "mười lăm"}
+{"text": "mười lăm", "norm": "mười lăm"}
+{"text": "number", "norm": "number"}
+{"text": "21", "norm": "hai mươi mốt"}
+{"text": "hai mươi mốt", "norm": "hai mươi mốt"}
+{"text": "number", "norm": "number"}
+{"text": "24", "norm": "hai mươi tư"}
+{"text": "hai mươi tư", "norm": "hai mươi tư"}
+{"text": "number", "norm": "number"}
+{"text": "104", "norm": "một trăm linh tư"}
+{"text": "một trăm linh tư", "norm": "một trăm linh tư"}
+{"text": "number", "norm": "number"}
+{"text": "2024", "norm": "hai nghìn không trăm hai mươi tư"}
+{"text": "hai nghìn không trăm hai mươi tư", "norm": "hai nghìn không trăm hai mươi tư"}
+{"text": "number", "norm": "number"}
+{"text": "1000000", "norm": "một triệu"}
+{"text": "một triệu", "norm": "một triệu"}
+{"text": "number", "norm": "number"}
+{"text": "1.250.000", "norm": "một triệu hai trăm năm mươi nghìn"}
+{"text": "một triệu hai trăm năm mươi nghìn", "norm": "một triệu hai trăm năm mươi nghìn"}
+{"text": "number", "norm": "number"}
+{"text": "12.000", "norm": "mười hai nghìn"}
+{"text": "mười hai nghìn", "norm": "mười hai nghìn"}
+{"text": "number", "norm": "number"}
+{"text": "12,5", "norm": "mười hai phẩy năm"}
+{"text": "mười hai phẩy năm", "norm": "mười hai phẩy năm"}
+{"text": "number", "norm": "number"}
+{"text": "3.14", "norm": "ba chấm một bốn"}
+{"text": "ba chấm một bốn", "norm": "ba chấm một bốn"}
+{"text": "number", "norm": "number"}
+{"text": "-7", "norm": "trừ bảy"}
+{"text": "trừ bảy", "norm": "trừ bảy"}
+{"text": "number", "norm": "number"}
+{"text": "+3", "norm": "cộng ba"}
+{"text": "cộng ba", "norm": "cộng ba"}
+{"text": "number", "norm": "number"}
+{"text": "2+3", "norm": "hai cộng ba"}
+{"text": "hai cộng ba", "norm": "hai cộng ba"}
+{"text": "number", "norm": "number"}
+{"text": "2^10", "norm": "hai mũ mười"}
+{"text": "hai mũ mười", "norm": "hai mũ mười"}
+{"text": "number", "norm": "number"}
+{"text": "6 * 7", "norm": "sáu nhân bảy"}
+{"text": "sáu nhân bảy", "norm": "sáu nhân bảy"}
+{"text": "number", "norm": "number"}
+{"text": "10 - 4", "norm": "mười trừ bốn"}
+{"text": "mười trừ bốn", "norm": "mười trừ bốn"}
+{"text": "number", "norm": "number"}
+{"text": "0987654321", "norm": "0987654321"}
+{"text": "0987654321", "norm": "0987654321"}
+{"text": "date", "norm": "date"}
+{"text": "23/8/2024", "norm": "hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư", "norm": "hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "date", "norm": "date"}
+{"text": "01-09-1945", "norm": "một tháng chín năm một nghìn chín trăm bốn mươi lăm"}
+{"text": "một tháng chín năm một nghìn chín trăm bốn mươi lăm", "norm": "một tháng chín năm một nghìn chín trăm bốn mươi lăm"}
+{"text": "date", "norm": "date"}
+{"text": "2.9.1945", "norm": "hai tháng chín năm một nghìn chín trăm bốn mươi lăm"}
+{"text": "hai tháng chín năm một nghìn chín trăm bốn mươi lăm", "norm": "hai tháng chín năm một nghìn chín trăm bốn mươi lăm"}
+{"text": "date", "norm": "date"}
+{"text": "tháng 8/2024", "norm": "tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "tháng tám năm hai nghìn không trăm hai mươi tư", "norm": "tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "date", "norm": "date"}
+{"text": "8/2024", "norm": "tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "tháng tám năm hai nghìn không trăm hai mươi tư", "norm": "tháng tám năm hai nghìn không trăm hai mươi tư"}
+{"text": "date", "norm": "date"}
+{"text": "ngày 3/4", "norm": "ngày ba tháng tư"}
+{"text": "ngày ba tháng tư", "norm": "ngày ba tháng tư"}
+{"text": "time", "norm": "time"}
+{"text": "15h30", "norm": "mười lăm giờ ba mươi phút"}
+{"text": "mười lăm giờ ba mươi phút", "norm": "mười lăm giờ ba mươi phút"}
+{"text": "time", "norm": "time"}
+{"text": "15h", "norm": "mười lăm giờ"}
+{"text": "mười lăm giờ", "norm": "mười lăm giờ"}
+{"text": "time", "norm": "time"}
+{"text": "9g45", "norm": "chín giờ bốn mươi lăm phút"}
+{"text": "chín giờ bốn mươi lăm phút", "norm": "chín giờ bốn mươi lăm phút"}
+{"text": "time", "norm": "time"}
+{"text": "15:30", "norm": "mười lăm giờ ba mươi phút"}
+{"text": "mười lăm giờ ba mươi phút", "norm": "mười lăm giờ ba mươi phút"}
+{"text": "time", "norm": "time"}
+{"text": "15:30:20", "norm": "mười lăm giờ ba mươi phút hai mươi giây"}
+{"text": "mười lăm giờ ba mươi phút hai mươi giây", "norm": "mười lăm giờ ba mươi phút hai mươi giây"}
+{"text": "time", "norm": "time"}
+{"text": "17:00", "norm": "mười bảy giờ"}
+{"text": "mười bảy giờ", "norm": "mười bảy giờ"}
+{"text": "time", "norm": "time"}
+{"text": "17h00", "norm": "mười bảy giờ"}
+{"text": "mười bảy giờ", "norm": "mười bảy giờ"}
+{"text": "version", "norm": "version"}
+{"text": "1.2.3", "norm": "một chấm hai chấm ba"}
+{"text": "một chấm hai chấm ba", "norm": "một chấm hai chấm ba"}
+{"text": "version", "norm": "version"}
+{"text": "v1.2", "norm": "v một chấm hai"}
+{"text": "v một chấm hai", "norm": "v một chấm hai"}
+{"text": "version", "norm": "version"}
+{"text": "phiên bản 2.10.1.", "norm": "phiên bản hai chấm mười chấm một."}
+{"text": "phiên bản hai chấm mười chấm một.", "norm": "phiên bản hai chấm mười chấm một."}
+{"text": "fraction", "norm": "fraction"}
+{"text": "3/4", "norm": "ba trên bốn"}
+{"text": "ba trên bốn", "norm": "ba trên bốn"}
+{"text": "fraction", "norm": "fraction"}
+{"text": "1/2", "norm": "một trên hai"}
+{"text": "một trên hai", "norm": "một trên hai"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "ATM", "norm": "máy rút tiền tự động"}
+{"text": "máy rút tiền tự động", "norm": "máy rút tiền tự động"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "TP.HCM", "norm": "Thành phố Hồ Chí Minh"}
+{"text": "Thành phố Hồ Chí Minh", "norm": "Thành phố Hồ Chí Minh"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "UBND", "norm": "Ủy ban Nhân dân"}
+{"text": "Ủy ban Nhân dân", "norm": "Ủy ban Nhân dân"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "ca", "norm": "ca"}
+{"text": "ca", "norm": "ca"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "tư", "norm": "tư"}
+{"text": "tư", "norm": "tư"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "Q", "norm": "Q"}
+{"text": "Q", "norm": "Q"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "ZZZQ", "norm": "ZZZQ"}
+{"text": "ZZZQ", "norm": "ZZZQ"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "https://vnexpress.net/tin-tuc/12/3", "norm": "https://vnexpress.net/tin-tuc/12/3"}
+{"text": "https://vnexpress.net/tin-tuc/12/3", "norm": "https://vnexpress.net/tin-tuc/12/3"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "abc.dev@gmail.com", "norm": "abc.dev@gmail.com"}
+{"text": "abc.dev@gmail.com", "norm": "abc.dev@gmail.com"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "thế kỷ XXI", "norm": "thế kỷ XXI"}
+{"text": "thế kỷ XXI", "norm": "thế kỷ XXI"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "Xin chào các bạn.", "norm": "Xin chào các bạn."}
+{"text": "Xin chào các bạn.", "norm": "Xin chào các bạn."}
+{"text": "untouched", "norm": "untouched"}
+{"text": "Hello world!", "norm": "Hello world!"}
+{"text": "Hello world!", "norm": "Hello world!"}
+{"text": "partial", "norm": "partial"}
+{"text": "5 km/h", "norm": "năm km/h"}
+{"text": "năm km/h", "norm": "năm km/h"}
+{"text": "partial", "norm": "partial"}
+{"text": "1.250.000đ", "norm": "một triệu hai trăm năm mươi nghìn đ"}
+{"text": "một triệu hai trăm năm mươi nghìn đ", "norm": "một triệu hai trăm năm mươi nghìn đ"}
+{"text": "partial", "norm": "partial"}
+{"text": "5G", "norm": "năm G"}
+{"text": "năm G", "norm": "năm G"}
+{"text": "partial", "norm": "partial"}
+{"text": "cao 1m65", "norm": "cao 1m65"}
+{"text": "cao 1m65", "norm": "cao 1m65"}
+{"text": "sentence", "norm": "sentence"}
+{"text": "Ngày 23/8/2024 lúc 15h30, giá là 1.250.000 đồng, tăng 12,5 điểm.", "norm": "Ngày hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư lúc mười lăm giờ ba mươi phút, giá là một triệu hai trăm năm mươi nghìn đồng, tăng mười hai phẩy năm điểm."}
+{"text": "Ngày hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư lúc mười lăm giờ ba mươi phút, giá là một triệu hai trăm năm mươi nghìn đồng, tăng mười hai phẩy năm điểm.", "norm": "Ngày hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư lúc mười lăm giờ ba mươi phút, giá là một triệu hai trăm năm mươi nghìn đồng, tăng mười hai phẩy năm điểm."}
+{"text": "sentence", "norm": "sentence"}
+{"text": "UBND TP.HCM họp lúc 9h, xem tại https://hcmcpv.org.vn nhé.", "norm": "Ủy ban Nhân dân Thành phố Hồ Chí Minh họp lúc chín giờ, xem tại https://hcmcpv.org.vn nhé."}
+{"text": "Ủy ban Nhân dân Thành phố Hồ Chí Minh họp lúc chín giờ, xem tại https://hcmcpv.org.vn nhé.", "norm": "Ủy ban Nhân dân Thành phố Hồ Chí Minh họp lúc chín giờ, xem tại https://hcmcpv.org.vn nhé."}
+{"text": "percent", "norm": "percent"}
+{"text": "giảm 25%", "norm": "giảm hai mươi lăm phần trăm"}
+{"text": "giảm hai mươi lăm phần trăm", "norm": "giảm hai mươi lăm phần trăm"}
+{"text": "percent", "norm": "percent"}
+{"text": "lãi suất 12,5% một năm", "norm": "lãi suất mười hai phẩy năm phần trăm một năm"}
+{"text": "lãi suất mười hai phẩy năm phần trăm một năm", "norm": "lãi suất mười hai phẩy năm phần trăm một năm"}
+{"text": "percent", "norm": "percent"}
+{"text": "tăng 100%", "norm": "tăng một trăm phần trăm"}
+{"text": "tăng một trăm phần trăm", "norm": "tăng một trăm phần trăm"}
+{"text": "percent", "norm": "percent"}
+{"text": "chiếm 7,5 % tổng số", "norm": "chiếm bảy phẩy năm phần trăm tổng số"}
+{"text": "chiếm bảy phẩy năm phần trăm tổng số", "norm": "chiếm bảy phẩy năm phần trăm tổng số"}
+{"text": "at", "norm": "at"}
+{"text": "liên hệ @peter_shop nhé", "norm": "liên hệ a còng peter_shop nhé"}
+{"text": "liên hệ a còng peter_shop nhé", "norm": "liên hệ a còng peter_shop nhé"}
+{"text": "at", "norm": "at"}
+{"text": "@", "norm": "a còng"}
+{"text": "a còng", "norm": "a còng"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "email abc@gmail.com nhé", "norm": "email abc@gmail.com nhé"}
+{"text": "email abc@gmail.com nhé", "norm": "email abc@gmail.com nhé"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "xem tại https://a.vn/x?q=1%20b", "norm": "xem tại https://a.vn/x?q=1%20b"}
+{"text": "xem tại https://a.vn/x?q=1%20b", "norm": "xem tại https://a.vn/x?q=1%20b"}
+{"text": "case", "norm": "case"}
+{"text": "text", "norm": "text"}
+{"text": "expected", "norm": "expected"}
+{"text": "missing coverage for ", "norm": "missing coverage for "}
+{"text": "Hôm nay ba mươi tám độ xê.", "norm": "Hôm nay ba mươi tám độ xê."}
+{"text": "GDP quý ba tăng.", "norm": "GDP quý ba tăng."}
+{"text": "ba", "norm": "ba"}
+{"text": "Tỷ giá USD/VND cao.", "norm": "Tỷ giá USD/VND cao."}
+{"text": "Tốc độ sáu mươi KM/H.", "norm": "Tốc độ sáu mươi KM/H."}
+{"text": "Giá một trăm đô la mỹ.", "norm": "Giá một trăm đô la mỹ."}
+{"text": "Hà Nội, thành phố Hồ Chí Minh và Đà Nẵng.", "norm": "Hà Nội, thành phố Hồ Chí Minh và Đà Nẵng."}
+{"text": "Anh ấy làm ở FPT. Sau đó nghỉ.", "norm": "Anh ấy làm ở FPT. Sau đó nghỉ."}
+{"text": "hai ngày hai mươi sáu và hai mươi bảy tháng sáu", "norm": "hai ngày hai mươi sáu và hai mươi bảy tháng sáu"}
+{"text": "Kết quả là ba và 4/5 của tổng.", "norm": "Kết quả là ba và 4/5 của tổng."}
+{"text": "Tổ chức Thương mại Thế giới (WTO) dự báo.", "norm": "Tổ chức Thương mại Thế giới (WTO) dự báo."}
+{"text": "number", "norm": "number"}
+{"text": "date", "norm": "date"}
+{"text": "time", "norm": "time"}
+{"text": "version", "norm": "version"}
+{"text": "fraction", "norm": "fraction"}
+{"text": "abbrev", "norm": "abbrev"}
+{"text": "untouched", "norm": "untouched"}
+{"text": "percent", "norm": "percent"}
+{"text": "at", "norm": "at"}
+{"text": "Hạn cuối là ngày 31/12/2025.", "norm": "Hạn cuối là ngày ba mươi mốt tháng mười hai năm hai nghìn không trăm hai mươi lăm."}
+{"text": "Hạn cuối là ngày ba mươi mốt tháng mười hai năm hai nghìn không trăm hai mươi lăm.", "norm": "Hạn cuối là ngày ba mươi mốt tháng mười hai năm hai nghìn không trăm hai mươi lăm."}
+{"text": "ngày 15/8.", "norm": "ngày mười lăm tháng tám."}
+{"text": "ngày mười lăm tháng tám.", "norm": "ngày mười lăm tháng tám."}
+{"text": "Ngày 2/9/1945, Chủ tịch", "norm": "Ngày hai tháng chín năm một nghìn chín trăm bốn mươi lăm, Chủ tịch"}
+{"text": "Ngày hai tháng chín năm một nghìn chín trăm bốn mươi lăm, Chủ tịch", "norm": "Ngày hai tháng chín năm một nghìn chín trăm bốn mươi lăm, Chủ tịch"}
+{"text": "Mã đơn hàng là AB-1234.", "norm": "Mã đơn hàng là AB 1 2 3 4."}
+{"text": "Mã đơn hàng là AB 1 2 3 4.", "norm": "Mã đơn hàng là AB một hai ba bốn."}
+{"text": "Chuyến bay VN-215 khởi hành.", "norm": "Chuyến bay VN 2 1 5 khởi hành."}
+{"text": "Chuyến bay VN 2 1 5 khởi hành.", "norm": "Chuyến bay Việt Nam hai một năm khởi hành."}
+{"text": "Hôm nay 38°C.", "norm": "Hôm nay ba mươi tám độ xê."}
+{"text": "GDP quý III tăng.", "norm": "GDP quý ba tăng."}
+{"text": "Tỷ giá USD/VND cao.", "norm": "Tỷ giá USD/VND cao."}
+{"text": "Tốc độ 60 KM/H.", "norm": "Tốc độ sáu mươi KM/H."}
+{"text": "Giá 100 USD.", "norm": "Giá một trăm đô la mỹ."}
+{"text": "Hà Nội, TP. HCM và Đà Nẵng.", "norm": "Hà Nội, thành phố Hồ Chí Minh và Đà Nẵng."}
+{"text": "Anh ấy làm ở FPT. Sau đó nghỉ.", "norm": "Anh ấy làm ở FPT. Sau đó nghỉ."}
+{"text": "hai ngày 26 và 27/6", "norm": "hai ngày hai mươi sáu và hai mươi bảy tháng sáu"}
+{"text": "Kết quả là 3 và 4/5 của tổng.", "norm": "Kết quả là ba và 4/5 của tổng."}
+{"text": "Tổ chức Thương mại Thế giới (WTO) dự báo.", "norm": "Tổ chức Thương mại Thế giới (WTO) dự báo."}
+{"text": "Tôi dùng ChatGPT mỗi ngày.", "norm": "Tôi dùng Chat GPT mỗi ngày."}
+{"text": "Tôi dùng Chat GPT mỗi ngày.", "norm": "Tôi dùng Chat GPT mỗi ngày."}
+{"text": "OpenAI vừa ra mắt.", "norm": "Open AI vừa ra mắt."}
+{"text": "Open AI vừa ra mắt.", "norm": "Open AI vừa ra mắt."}
+{"text": "ZeroTTS chạy trên CPU.", "norm": "Zero TTS chạy trên CPU."}
+{"text": "Zero TTS chạy trên CPU.", "norm": "Zero TTS chạy trên CPU."}
+{"text": "Chiếc MacBook này.", "norm": "Chiếc MacBook này."}
+{"text": "Chiếc MacBook này.", "norm": "Chiếc MacBook này."}
+{"text": "qua Facebook và TikTok", "norm": "qua Facebook và TikTok"}
+{"text": "qua Facebook và TikTok", "norm": "qua Facebook và TikTok"}
+{"text": "mê xem YouTube hơn", "norm": "mê xem YouTube hơn"}
+{"text": "mê xem YouTube hơn", "norm": "mê xem YouTube hơn"}
+{"text": "Các tổ chức như ABC.", "norm": "Các tổ chức như ABC."}
+{"text": "Các tổ chức như ABC.", "norm": "Các tổ chức như ABC."}
+{"text": "một chiếc iPhone mới", "norm": "một chiếc iPhone mới"}
+{"text": "một chiếc iPhone mới", "norm": "một chiếc iPhone mới"}
+{"text": "Chiếc xe ở Hà Nội và Đà Nẵng.", "norm": "Chiếc xe ở Hà Nội và Đà Nẵng."}
+{"text": "Chiếc xe ở Hà Nội và Đà Nẵng.", "norm": "Chiếc xe ở Hà Nội và Đà Nẵng."}
+{"text": "Chuyến tàu đi Đà Lạt.", "norm": "Chuyến tàu đi Đà Lạt."}
+{"text": "Chuyến tàu đi Đà Lạt.", "norm": "Chuyến tàu đi Đà Lạt."}
+{"text": "-", "norm": "-"}
+{"text": "Nhóm III họp.", "norm": "Nhóm III họp."}
+{"text": "Ngày 23/8/2024 lúc 15h30, giá là 1.250.000 đồng, tăng 12,5 điểm.", "norm": "Ngày hai mươi ba tháng tám năm hai nghìn không trăm hai mươi tư lúc mười lăm giờ ba mươi phút, giá là một triệu hai trăm năm mươi nghìn đồng, tăng mười hai phẩy năm điểm."}
+{"text": "Phiên bản v1.2.3 phát hành tháng 8/2024, còn 3/4 số máy chạy 1.2.3.", "norm": "Phiên bản v một chấm hai chấm ba phát hành tháng tám năm hai nghìn không trăm hai mươi tư, còn ba trên bốn số máy chạy một chấm hai chấm ba."}
+{"text": "UBND TP.HCM và ATM của NHNN, gửi mail tới abc@gmail.com nhé.", "norm": "Ủy ban Nhân dân Thành phố Hồ Chí Minh và máy rút tiền tự động của Ngân hàng Nhà nước, gửi mail tới abc@gmail.com nhé."}
+{"text": "Tính 2+3, rồi 10 - 4, rồi 2^10 và 6 * 7 = 42.", "norm": "Tính hai cộng ba, rồi mười trừ bốn, rồi hai mũ mười và sáu nhân bảy = bốn mươi hai."}
+{"text": "", "norm": ""}
+{"text": " ", "norm": " "}
+{"text": "\n", "norm": "\n"}
+{"text": "a", "norm": "a"}

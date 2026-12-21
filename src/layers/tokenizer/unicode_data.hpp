@@ -13,6 +13,8 @@ struct CodeRange { uint32_t first, last; };
 struct CombiningRange { uint32_t first, last, ccc; };
 struct Decomposition { uint32_t code, first, second; }; // second == 0: a singleton
 struct Composition { uint32_t first, second, code; };
+// first, first + step, ..., last each map to themselves plus delta
+struct CaseRun { uint32_t first, last, step; int32_t delta; };
 
 template <typename T>
 struct Table {
@@ -28,6 +30,10 @@ extern const Table<Decomposition>  kDecomposition; // canonical, one level, with
 extern const Table<Composition>    kComposition;   // primary composites, by (first, second)
 extern const Table<CodeRange>      kPythonSpace;
 extern const Table<CodeRange>      kPythonAlnum;
+extern const Table<CodeRange>      kPythonUpper;
+extern const Table<CodeRange>      kPythonLower;
+extern const Table<CaseRun>        kToLower;
+extern const Table<CaseRun>        kToUpper;
 extern const Table<CodeRange>      kTokenizersPunctuation;
 extern const Table<CodeRange>      kTokenizersDigit;
 
