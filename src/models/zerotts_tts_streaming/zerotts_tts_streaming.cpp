@@ -6,7 +6,7 @@
 // ZeroTTS (zeroweight-ai/ZeroTTS on Hugging Face): Vietnamese zero-shot TTS, 48 kHz.
 //
 // Pipeline (the stages of sglang-omni's MOSS-TTS models):
-//   preprocessing [simple]             text -> split_segments, Tokenizer -> BPE ids, segment after segment
+//   preprocessing [simple]             text -> ViNormalizer, split_segments, Tokenizer -> BPE ids, segment after segment
 //   tts_engine    [omni]               BPE ids -> Backbone -> frames of 16 codes, one a step
 //   vocoder       [streaming_vocoder]  frames -> MOSS audio tokenizer decoder -> PCM
 //
@@ -116,24 +116,28 @@ namespace {
 // stage runners
 //
 
-// Whole requests: text in, the BPE ids of its segments out.
+// Whole requests: text in, the BPE ids of its segments out. The written forms are spoken
+// out first (numbers, dates, acronyms), then the text is cut and tokenized.
 class ZeroTtsPreprocessingModelRunner : public ModelRunner {
 public:
-    explicit ZeroTtsPreprocessingModelRunner(const Shared & s) : tokenizer_(s.tokenizer) {} // null without weights: run_batch fails
+    // null without weights: run_batch fails
+    explicit ZeroTtsPreprocessingModelRunner(const Shared & s) : normalizer_(s.normalizer), tokenizer_(s.tokenizer) {}
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!tokenizer_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             StagePayload ids;
-            ids.tokens = tokenizer_->tokenize(inputs[i].text);
+            // TODO: a request that turns the normalizer off, once stages read request.params
+            ids.tokens = tokenizer_->tokenize(normalizer_->normalize(inputs[i].text));
             out.push_back({batch.items[i].id, std::move(ids), false});
         }
         return out;
     }
 
 private:
-    std::shared_ptr<const Tokenizer> tokenizer_;
+    std::shared_ptr<const ViNormalizer> normalizer_;
+    std::shared_ptr<const Tokenizer>    tokenizer_;
 };
 
 // Prefill items: BPE ids. Once the first segment's ids are all there, its text is encoded
@@ -505,6 +509,7 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
         throw bad(ml, std::string("this GGUF holds the ZeroTTS backbone only (no '") + kCodecRate.gguf +
                           "'): tools/convert/zerotts_to_gguf.py adds the tokenizer, the voices and the codec");
     }
+    s.normalizer = std::make_shared<const ViNormalizer>();
     try {
         s.tokenizer = std::make_shared<const Tokenizer>(ml.get_str(kTokenizerJson));
     } catch (const std::runtime_error & e) { // a tokenizer the Tokenizer does not implement

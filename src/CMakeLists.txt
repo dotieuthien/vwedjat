@@ -49,6 +49,7 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/hift.cpp
 
     models/zerotts_tts_streaming/zerotts_tts_streaming.cpp
+    models/zerotts_tts_streaming/vi_normalizer.cpp
     models/zerotts_tts_streaming/chunking.cpp
     models/zerotts_tts_streaming/tokenizer.cpp
     models/zerotts_tts_streaming/backbone.cpp
@@ -57,6 +58,16 @@ add_library(vwedjat STATIC
     models/zerotts_tts_streaming/depth_decoder.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
+
+# the acronyms ZeroTTS's normalizer reads out, embedded in the library
+set(vi_abbreviations_txt ${CMAKE_CURRENT_SOURCE_DIR}/models/zerotts_tts_streaming/vi_abbreviations.txt)
+set(vi_abbreviations_cpp ${CMAKE_CURRENT_BINARY_DIR}/zerotts_vi_abbreviations.cpp)
+add_custom_command(OUTPUT ${vi_abbreviations_cpp}
+    COMMAND ${CMAKE_COMMAND} -DIN=${vi_abbreviations_txt} -DOUT=${vi_abbreviations_cpp} -DNAME=vwedjat_zerotts_vi_abbreviations
+            -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+    DEPENDS ${vi_abbreviations_txt} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+    COMMENT "Embedding the Vietnamese acronyms")
+target_sources(vwedjat PRIVATE ${vi_abbreviations_cpp})
 
 find_package(Threads REQUIRED)
 target_include_directories(vwedjat

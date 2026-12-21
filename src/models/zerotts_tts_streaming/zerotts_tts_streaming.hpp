@@ -7,6 +7,7 @@
 
 // ZeroTTS internals, shared by the files of this folder:
 //   zerotts_tts_streaming.cpp  hparams, weights, pipeline, stage runners
+//   vi_normalizer.cpp   written Vietnamese (numbers, dates, acronyms) -> the words a speaker says
 //   chunking.cpp        text -> segments of at most about 15 s of speech
 //   tokenizer.cpp       a segment -> BPE ids
 //   text_encoder.cpp    the tokens of a segment -> their states
@@ -84,6 +85,7 @@ struct BackboneWeights {
 };
 
 class Tokenizer;
+class ViNormalizer;
 
 // A voice: n_voice_queries latents of d_model floats, all the model knows of a speaker.
 struct Voice {
@@ -96,6 +98,7 @@ struct Shared {
     BackboneWeights    backbone;
     std::vector<Voice> voices;           // voices[0] is the default
     std::shared_ptr<const Tokenizer> tokenizer; // the checkpoint's; shared by the threads, it has no state
+    std::shared_ptr<const ViNormalizer> normalizer; // not the checkpoint's: the build's acronyms; no state either
     std::vector<int32_t> silence_frame;  // the codes the codec decodes to silence
     bool                      has_codec = false; // false: the backbone only
     layers::MossCodecParams   codec;
@@ -386,6 +389,24 @@ private:
     TextEncoder    text_encoder_;
     GlobalDecoder  global_decoder_;
     DepthDecoder   depth_decoder_;
+};
+
+// Written Vietnamese -> the words a speaker says: dates, clock times, numbers, acronyms
+// (vi_normalizer.cpp). The model was not trained to voice the written forms.
+class ViNormalizer {
+public:
+    ViNormalizer(); // with the acronyms this build has (vi_abbreviations.txt)
+    // abbreviations: "ACRONYM:reading[,reading...]" a line, UTF-8; the first reading is spoken
+    explicit ViNormalizer(const std::string & abbreviations);
+    ~ViNormalizer();
+
+    // UTF-8 text in, UTF-8 text out, in Unicode NFC. Text without such forms comes back
+    // as it is, but for NFC; URLs and e-mail addresses are never touched.
+    std::string normalize(const std::string & text) const;
+
+private:
+    struct Readings;
+    std::unique_ptr<Readings> readings_;
 };
 
 // The segments of a text, each at most about 15 s of speech and with the punctuation of

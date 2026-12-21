@@ -136,7 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
-| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `chunking.cpp`, `tokenizer.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `vi_normalizer.cpp`, `chunking.cpp`, `tokenizer.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -161,6 +161,9 @@ Checkpoints:
   (its keys, names and bytes unchanged), that repo's `tokenizer.json` and voices, and the decoder of its codec from
   [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano).
   The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
+  `preprocessing` first speaks the written forms out (`vi_normalizer.cpp`: dates, clock times, numbers,
+  the acronyms of `vi_abbreviations.txt`, which is embedded in the library), then cuts the text into
+  segments and tokenizes them.
   A segment of text is a decode loop of its own in `tts_engine` (one frame of 16 codes a step); a
   long text is several segments in one request, with frames of the codec's silence between them.
   The first segment's text is encoded in the request's prefill, and its first frame is decoded in

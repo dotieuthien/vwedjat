@@ -28,6 +28,9 @@ target_include_directories(test_zerotts PRIVATE ${PROJECT_SOURCE_DIR}/src) # int
 vwedjat_test(test_zerotts_tokenizer)
 target_include_directories(test_zerotts_tokenizer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zerotts_tts_streaming
 target_link_libraries(test_zerotts_tokenizer PRIVATE nlohmann_json::nlohmann_json) # the reference cases
+vwedjat_test(test_zerotts_vi_normalizer "${CMAKE_CURRENT_SOURCE_DIR}/zerotts_vi_normalizer_cases.jsonl")
+target_include_directories(test_zerotts_vi_normalizer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zerotts_tts_streaming
+target_link_libraries(test_zerotts_vi_normalizer PRIVATE nlohmann_json::nlohmann_json) # the reference cases
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_graph)
 target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp

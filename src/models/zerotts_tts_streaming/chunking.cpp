@@ -232,7 +232,6 @@ std::u32string clean_segment_punctuation(const std::u32string & unstripped) {
 } // namespace
 
 std::vector<std::string> split_segments(const std::string & text) {
-    // TODO: read out Vietnamese numbers, dates, units and abbreviations here, before the punctuation rules
     std::vector<std::string> out;
     for (const std::u32string & chunk : chunk_text(normalize_punctuation(decode_utf8(text)), kMaxChars)) {
         const std::u32string segment = clean_segment_punctuation(chunk);

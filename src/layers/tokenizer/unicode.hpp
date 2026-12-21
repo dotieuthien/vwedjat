@@ -24,6 +24,15 @@ bool is_python_space(char32_t c);
 // \w of Python's regular expressions: str.isalnum(), and '_'
 bool is_python_word(char32_t c);
 
+// str.isupper() and str.islower() of one character
+bool is_python_upper(char32_t c);
+bool is_python_lower(char32_t c);
+// The lowercase of a code point as Python's regular expressions fold it for re.IGNORECASE,
+// and str.upper() where that is one code point. str.lower() gives the same but for
+// U+0130, which it turns into two code points, and a final sigma.
+char32_t to_lower(char32_t c);
+char32_t to_upper(char32_t c);
+
 // What the Punctuation and the Digits pre-tokenizers of Hugging Face tokenizers isolate.
 // These are not the general categories of the Unicode version above.
 bool is_tokenizers_punctuation(char32_t c);

@@ -427,6 +427,35 @@ static uint64_t span_count(const std::string & span) {
     return n;
 }
 
+// the preprocessing stage: the written forms are spoken out before the text is cut and tokenized
+static void test_preprocessing_stage(const std::string & path) {
+    LoadOptions opts;
+    opts.device = "CPU";
+    const auto model = load_model(path, opts);
+    const PipelineConfig config = model->pipeline_config();
+    const StageConfig & stage = config.stages.at(0);
+    CHECK(stage.name == "preprocessing");
+    const auto runner = model->create_model_runner(stage);
+
+    const Tokenizer    tokenizer(zerotts_fixture::kTokenizer);
+    const ViNormalizer normalizer;
+    const std::vector<std::string> texts = {"abc 12 cab. bca 3/4.", "abc cab."};
+    CHECK(normalizer.normalize(texts[0]) != texts[0] && normalizer.normalize(texts[1]) == texts[1]);
+    ScheduleBatch batch;
+    std::vector<StagePayload> inputs;
+    for (size_t i = 0; i < texts.size(); ++i) {
+        StagePayload in;
+        in.text = texts[i];
+        batch.items.push_back({RequestId(200 + i), int(i), Phase::Prefill, 0, in.n_units()});
+        inputs.push_back(std::move(in));
+    }
+    const std::vector<ModelRunnerOutput> out = runner->run_batch(batch, inputs);
+    CHECK(out.size() == 2);
+    CHECK(out[0].data.tokens == tokenizer.tokenize(normalizer.normalize(texts[0])));
+    CHECK(out[0].data.tokens != tokenizer.tokenize(texts[0])); // the digits are words, not pieces of their own
+    CHECK(out[1].data.tokens == tokenizer.tokenize(texts[1]));
+}
+
 static void test_tts_engine_stage(const std::string & path) {
     LoadOptions opts;
     opts.device = "CPU";
@@ -815,6 +844,7 @@ int main(int argc, char ** argv) {
     const std::string full = write_tiny_gguf(dir, true);
     test_backbone(full);
     test_stage_memory(full);
+    test_preprocessing_stage(full);
     test_tts_engine_stage(full);
     test_pipeline(full);
 

@@ -42,6 +42,15 @@ bool contains(const Table<CodeRange> & table, char32_t c) {
     return it != std::begin(table) && uint32_t(c) <= (it - 1)->last;
 }
 
+char32_t map_case(const Table<CaseRun> & table, char32_t c) {
+    const CaseRun * it = std::upper_bound(std::begin(table), std::end(table), uint32_t(c),
+                                          [](uint32_t code, const CaseRun & r) { return code < r.first; });
+    if (it == std::begin(table)) return c;
+    const CaseRun & r = *(it - 1);
+    if (uint32_t(c) > r.last || (uint32_t(c) - r.first) % r.step != 0) return c;
+    return char32_t(int64_t(c) + r.delta);
+}
+
 //
 // NFC (Unicode Standard Annex #15)
 //
@@ -165,6 +174,10 @@ std::string encode_utf8(const std::u32string & s) {
 
 bool is_python_space(char32_t c) { return contains(kPythonSpace, c); }
 bool is_python_word(char32_t c) { return c == U'_' || contains(kPythonAlnum, c); }
+bool is_python_upper(char32_t c) { return contains(kPythonUpper, c); }
+bool is_python_lower(char32_t c) { return contains(kPythonLower, c); }
+char32_t to_lower(char32_t c) { return map_case(kToLower, c); }
+char32_t to_upper(char32_t c) { return map_case(kToUpper, c); }
 bool is_tokenizers_punctuation(char32_t c) { return contains(kTokenizersPunctuation, c); }
 bool is_tokenizers_digit(char32_t c) { return contains(kTokenizersDigit, c); }
 

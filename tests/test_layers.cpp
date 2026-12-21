@@ -128,6 +128,16 @@ static void test_unicode() {
     CHECK(is_python_word(U'_') && is_python_word(U'a') && is_python_word(U'7') && is_python_word(U'\u1ec7') && is_python_word(U'\u00b2'));
     CHECK(!is_python_word(U'-') && !is_python_word(U' ') && !is_python_word(U'.'));
 
+    // case as Python's str has it, for the precomposed letters of Vietnamese too; a digit has none
+    CHECK(is_python_upper(U'A') && is_python_upper(U'\u1ea0') && !is_python_upper(U'a') && !is_python_upper(U'1'));
+    CHECK(is_python_lower(U'a') && is_python_lower(U'\u1ea1') && !is_python_lower(U'A') && !is_python_lower(U'1'));
+    CHECK(to_lower(U'A') == U'a' && to_lower(U'\u1ea0') == U'\u1ea1' && to_lower(U'\u0110') == U'\u0111');
+    CHECK(to_lower(U'a') == U'a' && to_lower(U'1') == U'1');
+    // as re.IGNORECASE folds: one code point, where str.lower() gives two for U+0130
+    CHECK(to_lower(U'\u0130') == U'i' && to_lower(U'\u212a') == U'k');
+    // an uppercase of two code points is left: the letter itself
+    CHECK(to_upper(U'a') == U'A' && to_upper(U'\u1ea1') == U'\u1ea0' && to_upper(U'\u00df') == U'\u00df');
+
     // the tokenizers library's: every ASCII mark is punctuation, '$' and '+' too, which
     // are symbols to Unicode; a digit of any script and a superscript are digits
     CHECK(is_tokenizers_punctuation(U'.') && is_tokenizers_punctuation(U'$') && is_tokenizers_punctuation(U'+') &&

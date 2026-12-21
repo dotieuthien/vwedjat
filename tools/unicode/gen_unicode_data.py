@@ -10,7 +10,8 @@ The tables are what two libraries answer about every code point, so that C++ rea
 as the Python a model was trained with does:
 
     Python's unicodedata   NFC (combining classes, decompositions, composites),
-                           str.isspace() and str.isalnum()
+    and str                str.isspace(), isalnum(), isupper(), islower(), and the
+                           lowercase and uppercase of a code point that are one code point
     Hugging Face           what the Punctuation and the Digits pre-tokenizers isolate,
     tokenizers             asked of the library itself
 
@@ -18,6 +19,7 @@ The file is checked in: a build does not run this. It is run again when a model 
 the tables of other versions, with UNICODE and TOKENIZERS below changed to them; the ids
 of the models that are there must then be compared with their references again.
 """
+import _sre
 import sys
 import unicodedata as ud
 
@@ -80,6 +82,29 @@ for a, b, c in comp:
 
 space = ranges(lambda c: chr(c).isspace())
 word = ranges(lambda c: chr(c).isalnum())
+upper = ranges(lambda c: chr(c).isupper())
+lower = ranges(lambda c: chr(c).islower())
+
+
+def case_runs(mapping):
+    """(first, last, step, delta): the code points first, first + step, ..., last map to themselves + delta."""
+    pairs = [(c, mapping(c)) for c in cps]
+    pairs = [(c, m) for c, m in pairs if m is not None and m != c]
+    runs = []
+    for c, m in pairs:
+        if runs:
+            first, last, step, delta = runs[-1]
+            if m - c == delta and (step == 0 and c - last in (1, 2) or step and c - last == step):
+                runs[-1] = (first, c, c - last, delta)
+                continue
+        runs.append((c, c, 0, m - c))
+    return [(first, last, step or 1, delta) for first, last, step, delta in runs]
+
+
+# The lowercase of a code point as Python's regular expressions fold it (re.IGNORECASE):
+# one code point always, also where str.lower() gives two (U+0130).
+to_lower = case_runs(_sre.unicode_tolower)
+to_upper = case_runs(lambda c: ord(chr(c).upper()) if len(chr(c).upper()) == 1 else None)
 
 P = pre_tokenizers.Punctuation(behavior="isolated")
 D = pre_tokenizers.Digits(individual_digits=True)
@@ -124,6 +149,14 @@ tables = (
      lambda x: f"{{{h(x[0])},{h(x[1])}}},", 8),
     ("CodeRange", "python_alnum", "kPythonAlnum", "Python's str.isalnum(): with '_', \\w of its regular expressions", word,
      lambda x: f"{{{h(x[0])},{h(x[1])}}},", 8),
+    ("CodeRange", "python_upper", "kPythonUpper", "Python's str.isupper() of one character", upper,
+     lambda x: f"{{{h(x[0])},{h(x[1])}}},", 8),
+    ("CodeRange", "python_lower", "kPythonLower", "Python's str.islower() of one character", lower,
+     lambda x: f"{{{h(x[0])},{h(x[1])}}},", 8),
+    ("CaseRun", "to_lower", "kToLower", "lowercase, as re.IGNORECASE folds: first, first + step, ..., last, each plus delta", to_lower,
+     lambda x: f"{{{h(x[0])},{h(x[1])},{x[2]},{x[3]}}},", 5),
+    ("CaseRun", "to_upper", "kToUpper", "str.upper() where it is one code point, as runs like kToLower's", to_upper,
+     lambda x: f"{{{h(x[0])},{h(x[1])},{x[2]},{x[3]}}},", 5),
     ("CodeRange", "tokenizers_punctuation", "kTokenizersPunctuation", "what the Punctuation pre-tokenizer isolates", punct,
      lambda x: f"{{{h(x[0])},{h(x[1])}}},", 8),
     ("CodeRange", "tokenizers_digit", "kTokenizersDigit", "what the Digits pre-tokenizer isolates", numeric,
@@ -134,8 +167,9 @@ with open(out_path, "w", encoding="ascii", newline="\n") as f:
     f.write(f"""// Generated with tools/unicode/gen_unicode_data.py, do not edit.
 //
 // From the Unicode Character Database {ud.unidata_version} (Python's unicodedata): the canonical
-// combining classes, the canonical decompositions, the primary composites, and two classes
-// as Python defines them: str.isspace() and str.isalnum().
+// combining classes, the canonical decompositions, the primary composites, the classes
+// str.isspace(), isalnum(), isupper() and islower() as Python defines them, and the
+// lowercase and the uppercase of a code point.
 // Unicode data: Copyright (c) Unicode, Inc., under the Unicode License v3
 // (https://www.unicode.org/license.txt).
 //
@@ -158,4 +192,5 @@ namespace {{
         f.write(f"const Table<{kind}> {exported} = {{{name}_, {len(items)}}};\n")
     f.write("\n} // namespace vwedjat::layers::unicode\n")
 print("ccc", len(ccc), "decomp", len(decomp), "comp", len(comp), "space", len(space), count(space), "word", len(word), count(word),
+      "upper", len(upper), count(upper), "lower", len(lower), count(lower), "to_lower", len(to_lower), "to_upper", len(to_upper),
       "punct", len(punct), count(punct), "numeric", len(numeric), count(numeric), "diffs", pd_more, pd_less, nd_more, nd_less)
