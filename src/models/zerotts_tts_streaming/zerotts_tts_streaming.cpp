@@ -11,8 +11,8 @@
 //   vocoder       [streaming_vocoder]  frames -> MOSS audio tokenizer decoder -> PCM
 //
 // Checkpoint: one GGUF. zeroweight-ai/ZeroTTS-GGUF publishes the backbone (the keys and
-// tensor names below); its tokenizer and voices are other files of that repo, and the
-// codec's weights are in OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano.
+// tensor names below) and its tokenizer; the voices are in zeroweight-ai/ZeroTTS, and the
+// codec's weights in OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano.
 // tools/convert/zerotts_to_gguf.py puts them all in the GGUF this model loads: the
 // backbone's tensors as they are, and the keys under "ours" below.
 

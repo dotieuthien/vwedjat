@@ -158,7 +158,9 @@ Checkpoints:
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 - **ZeroTTS:** one GGUF, written by `tools/convert/zerotts_to_gguf.py` from the parts the model is
   published in: the backbone of [zeroweight-ai/ZeroTTS-GGUF](https://huggingface.co/zeroweight-ai/ZeroTTS-GGUF)
-  (its keys, names and bytes unchanged), that repo's `tokenizer.json` and voices, and the decoder of its codec from
+  (its keys, names and bytes unchanged), that repo's `tokenizer.json`, the voices of
+  [zeroweight-ai/ZeroTTS](https://huggingface.co/zeroweight-ai/ZeroTTS) (the GGUF repo's `maichi` is an older set of latents),
+  and the decoder of its codec from
   [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano).
   The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
   `preprocessing` first speaks the written forms out (`layers/text_norm/zerotts_vi.cpp`: dates, clock times, numbers,
