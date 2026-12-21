@@ -12,9 +12,9 @@ writes
     README.md          model card: sources and licenses
 
 ZeroTTS is published in parts: the backbone as GGUF (zeroweight-ai/ZeroTTS-GGUF,
-gguf/zerotts-<quant>.gguf), the tokenizer and the voices as files of that repo, and its
-codec, MOSS-Audio-Tokenizer-Nano, as ONNX graphs there and as safetensors in
-OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano. The GGUF holds
+gguf/zerotts-<quant>.gguf) with the tokenizer as a file of that repo, the voices in
+zeroweight-ai/ZeroTTS, and its codec, MOSS-Audio-Tokenizer-Nano, as ONNX graphs there and
+as safetensors in OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano. The GGUF holds
 
     the backbone   its keys (zerotts.*) and tensors, bytes unchanged
     the codec      keys zerotts.codec.*, tensors codec.* (float32): the decoder, with the
@@ -22,9 +22,14 @@ OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano. The GGUF holds
     the tokenizer  tokenizer.huggingface.json, the repo's tokenizer.json as it is
     the voices     zerotts.voices (names, the default first) and a tensor voices.<name>
                    each; silence_frame, the codes the codec decodes to silence
-    the sources    zerotts.source.{backbone,codec}.{repo,file,sha256,license}
+    the sources    zerotts.source.{backbone,voices,codec}.{repo,file,sha256,license}
 
---zerotts and --codec take a local folder with the published files instead of a repo id.
+The voices are those of zeroweight-ai/ZeroTTS, which the model's own package downloads:
+the copies in the GGUF repo are older, and its `maichi`, the default voice, is another
+set of latents than the one published since.
+
+--zerotts, --voices and --codec take a local folder with the published files instead of a
+repo id.
 Both projects' licenses apply to the output: MIT (ZeroTTS) and Apache-2.0 (the codec).
 """
 
@@ -38,6 +43,8 @@ import numpy as np
 from safetensors import safe_open
 
 ZEROTTS_REPO = "zeroweight-ai/ZeroTTS-GGUF"
+VOICES_REPO = "zeroweight-ai/ZeroTTS"
+VOICES_FILES = "voices/*/voice.bin"
 CODEC_REPO = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"
 CODEC_WEIGHTS = "model-00001-of-00001.safetensors"
 # of the codec's "layer_norm": its model code builds nn.LayerNorm(eps=1e-5); the config does not say
@@ -166,32 +173,38 @@ def add_codec(writer, config, weights, num_codebooks):
     return len(written), sum(written)
 
 
-def add_voices(writer, source, revision, d_model, n_voice_queries, num_codebooks, codebook_size):
-    """The repo's voices, in the order of voices/index.json, and its silence frame."""
+def add_voices(writer, source, revision, d_model, n_voice_queries):
+    """The repo's voices, in the order of voices/index.json. Returns their names and the
+    sha256 of their latents, voice after voice in that order: two repos publish voices of
+    the same names, and the hash says which were taken."""
     with open(fetch(source, "voices/index.json", revision), encoding="utf-8") as f:
         names = [v["name"] for v in json.load(f)["voices"]]
     if not names:
         raise SystemExit("voices/index.json lists no voice")
+    h = hashlib.sha256()
     for name in names:
         # voice.bin: the latents as raw float32, query after query
         latents = np.fromfile(fetch(source, f"voices/{name}/voice.bin", revision), dtype="<f4")
         if latents.size != n_voice_queries * d_model:
             raise SystemExit(f"voice {name}: {latents.size} floats, not {n_voice_queries} x {d_model}")
+        h.update(latents.tobytes())
         writer.add_tensor(f"voices.{name}", latents.reshape(n_voice_queries, d_model))
     writer.add_array("zerotts.voices", names)
+    return names, h.hexdigest()
 
+
+def add_silence_frame(writer, source, revision, num_codebooks, codebook_size):
     silence = np.load(fetch(source, "silence_frame.npy", revision)).reshape(-1)
     if silence.size != num_codebooks or silence.min() < 0 or silence.max() >= codebook_size:
         raise SystemExit(f"silence_frame.npy: {silence.tolist()}, not {num_codebooks} codes below {codebook_size}")
     writer.add_tensor("silence_frame", silence.astype(np.float32))
-    return names
 
 
-def add_source(writer, part, source, published, filename, path, license):
+def add_source(writer, part, source, published, filename, digest, license):
     """Where a part comes from. A local folder is taken to hold the published files; the
     sha256 says which."""
     record = {"repo": published if os.path.isdir(source) else source, "file": filename,
-              "sha256": sha256(path), "license": license}
+              "sha256": digest, "license": license}
     for name, value in record.items():
         writer.add_string(f"zerotts.source.{part}.{name}", value)
     return record
@@ -203,6 +216,8 @@ def main():
     ap.add_argument("--quant", default="f32", help="which backbone of the repo: f32, q8_0, q4_0 (default: f32)")
     ap.add_argument("--zerotts", default=ZEROTTS_REPO, help="repo id or local folder")
     ap.add_argument("--zerotts-revision", default=None)
+    ap.add_argument("--voices", default=VOICES_REPO, help="repo id or local folder with voices/")
+    ap.add_argument("--voices-revision", default=None)
     ap.add_argument("--codec", default=CODEC_REPO, help="repo id or local folder")
     ap.add_argument("--codec-revision", default=None)
     args = ap.parse_args()
@@ -235,11 +250,12 @@ def main():
     out = os.path.join(args.out, name)
     writer = gguf.GGUFWriter(out, "zerotts")
     copy_backbone(reader, writer)
-    sources = [add_source(writer, "backbone", args.zerotts, ZEROTTS_REPO, backbone_file, backbone_path, "mit"),
-               add_source(writer, "codec", args.codec, CODEC_REPO, CODEC_WEIGHTS, codec_path, "apache-2.0")]
     writer.add_string("tokenizer.huggingface.json", tokenizer)
-    voices = add_voices(writer, args.zerotts, args.zerotts_revision, hparam("d_model"), hparam("n_voice_queries"),
-                        num_codebooks, codebook_size)
+    voices, voices_digest = add_voices(writer, args.voices, args.voices_revision, hparam("d_model"), hparam("n_voice_queries"))
+    add_silence_frame(writer, args.zerotts, args.zerotts_revision, num_codebooks, codebook_size)
+    sources = [add_source(writer, "backbone", args.zerotts, ZEROTTS_REPO, backbone_file, sha256(backbone_path), "mit"),
+               add_source(writer, "voices", args.voices, VOICES_REPO, VOICES_FILES, voices_digest, "mit"),
+               add_source(writer, "codec", args.codec, CODEC_REPO, CODEC_WEIGHTS, sha256(codec_path), "apache-2.0")]
     with safe_open(codec_path, framework="np") as weights:
         codec_tensors, codec_params = add_codec(writer, codec_config, weights, num_codebooks)
 
@@ -266,7 +282,7 @@ def main():
 
 def model_card(name, quant, sources, hparam, codec_config, voices,
                backbone_tensors, backbone_params, codec_tensors, codec_params):
-    backbone, codec = (s["repo"] for s in sources)
+    backbone, voices_repo, codec = (s["repo"] for s in sources)
     rate = codec_config["sampling_rate"]
     return f"""---
 license: mit
@@ -280,8 +296,8 @@ tags: [zerotts, zero-shot, streaming, moss-audio-tokenizer, gguf]
 Zero-shot text-to-speech for Vietnamese, with code-switched English, at {rate // 1000} kHz,
 trained by ZeroWeight AI. Its codec is MOSS-Audio-Tokenizer-Nano, by the OpenMOSS team.
 
-Original checkpoints: [{backbone}](https://huggingface.co/{backbone}) (backbone, tokenizer, voices)
-and [{codec}](https://huggingface.co/{codec}) (codec)
+Original checkpoints: [{backbone}](https://huggingface.co/{backbone}) (backbone, tokenizer),
+[{voices_repo}](https://huggingface.co/{voices_repo}) (voices) and [{codec}](https://huggingface.co/{codec}) (codec)
 
 ## Model
 
@@ -303,7 +319,7 @@ and [{codec}](https://huggingface.co/{codec}) (codec)
 
 - The backbone's keys and tensors are the original GGUF's, unchanged.
 - Of the codec, only the decoder is kept, with the weight norm of the quantizer's projections folded in.
-- The GGUF records the sha256 of the original backbone and codec files (`zerotts.source.*`).
+- The GGUF records the sha256 of the original backbone and codec files and of the voices' latents (`zerotts.source.*`).
 
 ## License
 
