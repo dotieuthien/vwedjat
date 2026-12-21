@@ -9,6 +9,8 @@
 
 #include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
 
+#include "layers/text/unicode.hpp"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -23,6 +25,12 @@
 
 namespace vwedjat::zerotts_tts_streaming {
 
+using layers::unicode::decode_utf8;
+using layers::unicode::encode_utf8;
+using layers::unicode::is_python_space;
+using layers::unicode::is_tokenizers_digit;
+using layers::unicode::is_tokenizers_punctuation;
+using layers::unicode::to_nfc;
 using nlohmann::json;
 
 namespace {
@@ -246,7 +254,7 @@ void Tokenizer::Bpe::encode_word(const char32_t * word, size_t n, std::vector<in
 void Tokenizer::Bpe::encode_text(const char32_t * text, size_t n, std::vector<int32_t> & ids) const {
     size_t word = 0;
     for (size_t i = 0; i <= n; ++i) {
-        if (i < n && text[i] != U' ' && !is_punctuation(text[i]) && !is_digit(text[i])) continue;
+        if (i < n && text[i] != U' ' && !is_tokenizers_punctuation(text[i]) && !is_tokenizers_digit(text[i])) continue;
         if (i > word) encode_word(text + word, i - word, ids);
         if (i < n) encode_word(text + i, 1, ids);
         word = i + 1;
@@ -282,11 +290,11 @@ std::vector<int32_t> Tokenizer::encode(const std::string & segment) const {
     std::u32string       text;
     text.reserve(nfc_text.size());
     for (size_t i = 0; i < nfc_text.size();) {
-        if (!is_space(nfc_text[i])) {
+        if (!is_python_space(nfc_text[i])) {
             text.push_back(nfc_text[i++]);
             continue;
         }
-        while (i < nfc_text.size() && is_space(nfc_text[i])) ++i;
+        while (i < nfc_text.size() && is_python_space(nfc_text[i])) ++i;
         text.push_back(U' ');
     }
 

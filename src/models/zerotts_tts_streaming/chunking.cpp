@@ -12,6 +12,8 @@
 
 #include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
 
+#include "layers/text/unicode.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <string>
@@ -19,7 +21,15 @@
 #include <vector>
 
 namespace vwedjat::zerotts_tts_streaming {
+
+using layers::unicode::decode_utf8;
+using layers::unicode::encode_utf8;
+
 namespace {
+
+// \s and \w of the regular expressions: Python's
+bool is_space(char32_t c) { return layers::unicode::is_python_space(c); }
+bool is_word(char32_t c) { return layers::unicode::is_python_word(c); }
 
 // 15 s of speech at about 15 characters a second
 constexpr size_t kMaxChars = 225;

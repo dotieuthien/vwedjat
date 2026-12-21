@@ -1,25 +1,24 @@
-// Unicode tables of the ZeroTTS text (unicode.cpp). Generated, do not edit.
+// Generated with tools/unicode/gen_unicode_data.py, do not edit.
 //
 // From the Unicode Character Database 15.1.0 (Python's unicodedata): the canonical
 // combining classes, the canonical decompositions, the primary composites, and two classes
-// as Python defines them, which the segment rules are written with: str.isspace() and
-// str.isalnum().
+// as Python defines them: str.isspace() and str.isalnum().
+// Unicode data: Copyright (c) Unicode, Inc., under the Unicode License v3
+// (https://www.unicode.org/license.txt).
 //
 // From Hugging Face tokenizers 0.23.1, by asking its pre-tokenizers about every code
 // point: what Punctuation and Digits isolate. Its tables come from other Unicode versions
-// than 15.1.0, and the ids depend on them: against the general categories of 15.1.0
-// (P* and ASCII punctuation; Nd, Nl, No), kPunctuation has 2 code points more and 127
-// fewer, kNumeric 93 more and 0 fewer.
-//
-// Every table is sorted, for a binary search.
+// than 15.1.0, and token ids depend on them: against the general categories of 15.1.0
+// (P* and ASCII punctuation; Nd, Nl, No), kTokenizersPunctuation has 2 code points more
+// and 127 fewer, kTokenizersDigit 93 more and 0 fewer.
 
-struct CodeRange { uint32_t first, last; };
-struct CombiningRange { uint32_t first, last, ccc; };
-struct Decomposition { uint32_t code, first, second; }; // second == 0: a singleton
-struct Composition { uint32_t first, second, code; };
+#include "layers/text/unicode_data.hpp"
+
+namespace vwedjat::layers::unicode {
+namespace {
 
 // canonical combining class, where it is not 0
-const CombiningRange kCombining[388] = {
+const CombiningRange combining_[388] = {
     {0x0300,0x0314,230}, {0x0315,0x0315,232}, {0x0316,0x0319,220}, {0x031A,0x031A,232}, {0x031B,0x031B,216},
     {0x031C,0x0320,220}, {0x0321,0x0322,202}, {0x0323,0x0326,220}, {0x0327,0x0328,202}, {0x0329,0x0333,220},
     {0x0334,0x0338,1}, {0x0339,0x033C,220}, {0x033D,0x0344,230}, {0x0345,0x0345,240}, {0x0346,0x0346,230},
@@ -101,7 +100,7 @@ const CombiningRange kCombining[388] = {
 };
 
 // canonical decomposition, one level (Hangul syllables are computed)
-const Decomposition kDecomposition[2061] = {
+const Decomposition decomposition_[2061] = {
     {0x00C0,0x0041,0x0300}, {0x00C1,0x0041,0x0301}, {0x00C2,0x0041,0x0302}, {0x00C3,0x0041,0x0303}, {0x00C4,0x0041,0x0308},
     {0x00C5,0x0041,0x030A}, {0x00C7,0x0043,0x0327}, {0x00C8,0x0045,0x0300}, {0x00C9,0x0045,0x0301}, {0x00CA,0x0045,0x0302},
     {0x00CB,0x0045,0x0308}, {0x00CC,0x0049,0x0300}, {0x00CD,0x0049,0x0301}, {0x00CE,0x0049,0x0302}, {0x00CF,0x0049,0x0308},
@@ -518,7 +517,7 @@ const Decomposition kDecomposition[2061] = {
 };
 
 // primary composites, by (first, second): the decompositions that compose back
-const Composition kComposition[941] = {
+const Composition composition_[941] = {
     {0x003C,0x0338,0x226E}, {0x003D,0x0338,0x2260}, {0x003E,0x0338,0x226F}, {0x0041,0x0300,0x00C0}, {0x0041,0x0301,0x00C1},
     {0x0041,0x0302,0x00C2}, {0x0041,0x0303,0x00C3}, {0x0041,0x0304,0x0100}, {0x0041,0x0306,0x0102}, {0x0041,0x0307,0x0226},
     {0x0041,0x0308,0x00C4}, {0x0041,0x0309,0x1EA2}, {0x0041,0x030A,0x00C5}, {0x0041,0x030C,0x01CD}, {0x0041,0x030F,0x0200},
@@ -711,13 +710,13 @@ const Composition kComposition[941] = {
 };
 
 // Python's str.isspace(): \s of its regular expressions, strip() and split()
-const CodeRange kSpace[10] = {
+const CodeRange python_space_[10] = {
     {0x0009,0x000D}, {0x001C,0x0020}, {0x0085,0x0085}, {0x00A0,0x00A0}, {0x1680,0x1680}, {0x2000,0x200A}, {0x2028,0x2029}, {0x202F,0x202F},
     {0x205F,0x205F}, {0x3000,0x3000},
 };
 
 // Python's str.isalnum(): with '_', \w of its regular expressions
-const CodeRange kAlnum[748] = {
+const CodeRange python_alnum_[748] = {
     {0x0030,0x0039}, {0x0041,0x005A}, {0x0061,0x007A}, {0x00AA,0x00AA}, {0x00B2,0x00B3}, {0x00B5,0x00B5}, {0x00B9,0x00BA}, {0x00BC,0x00BE},
     {0x00C0,0x00D6}, {0x00D8,0x00F6}, {0x00F8,0x02C1}, {0x02C6,0x02D1}, {0x02E0,0x02E4}, {0x02EC,0x02EC}, {0x02EE,0x02EE}, {0x0370,0x0374},
     {0x0376,0x0377}, {0x037A,0x037D}, {0x037F,0x037F}, {0x0386,0x0386}, {0x0388,0x038A}, {0x038C,0x038C}, {0x038E,0x03A1}, {0x03A3,0x03F5},
@@ -815,7 +814,7 @@ const CodeRange kAlnum[748] = {
 };
 
 // what the Punctuation pre-tokenizer isolates
-const CodeRange kPunctuation[156] = {
+const CodeRange tokenizers_punctuation_[156] = {
     {0x0021,0x002F}, {0x003A,0x0040}, {0x005B,0x0060}, {0x007B,0x007E}, {0x00A1,0x00A1}, {0x00A7,0x00A7}, {0x00AB,0x00AB}, {0x00B6,0x00B7},
     {0x00BB,0x00BB}, {0x00BF,0x00BF}, {0x037E,0x037E}, {0x0387,0x0387}, {0x055A,0x055F}, {0x0589,0x058A}, {0x05BE,0x05BE}, {0x05C0,0x05C0},
     {0x05C3,0x05C3}, {0x05C6,0x05C6}, {0x05F3,0x05F4}, {0x0609,0x060A}, {0x060C,0x060D}, {0x061B,0x061B}, {0x061E,0x061F}, {0x066A,0x066D},
@@ -839,7 +838,7 @@ const CodeRange kPunctuation[156] = {
 };
 
 // what the Digits pre-tokenizer isolates
-const CodeRange kNumeric[146] = {
+const CodeRange tokenizers_digit_[146] = {
     {0x0030,0x0039}, {0x00B2,0x00B3}, {0x00B9,0x00B9}, {0x00BC,0x00BE}, {0x0660,0x0669}, {0x06F0,0x06F9}, {0x07C0,0x07C9}, {0x0966,0x096F},
     {0x09E6,0x09EF}, {0x09F4,0x09F9}, {0x0A66,0x0A6F}, {0x0AE6,0x0AEF}, {0x0B66,0x0B6F}, {0x0B72,0x0B77}, {0x0BE6,0x0BF2}, {0x0C66,0x0C6F},
     {0x0C78,0x0C7E}, {0x0CE6,0x0CEF}, {0x0D58,0x0D5E}, {0x0D66,0x0D78}, {0x0DE6,0x0DEF}, {0x0E50,0x0E59}, {0x0ED0,0x0ED9}, {0x0F20,0x0F33},
@@ -860,3 +859,15 @@ const CodeRange kNumeric[146] = {
     {0x1E5F1,0x1E5FA}, {0x1E8C7,0x1E8CF}, {0x1E950,0x1E959}, {0x1EC71,0x1ECAB}, {0x1ECAD,0x1ECAF}, {0x1ECB1,0x1ECB4}, {0x1ED01,0x1ED2D}, {0x1ED2F,0x1ED3D},
     {0x1F100,0x1F10C}, {0x1FBF0,0x1FBF9},
 };
+
+} // namespace
+
+const Table<CombiningRange> kCombining = {combining_, 388};
+const Table<Decomposition> kDecomposition = {decomposition_, 2061};
+const Table<Composition> kComposition = {composition_, 941};
+const Table<CodeRange> kPythonSpace = {python_space_, 10};
+const Table<CodeRange> kPythonAlnum = {python_alnum_, 748};
+const Table<CodeRange> kTokenizersPunctuation = {tokenizers_punctuation_, 156};
+const Table<CodeRange> kTokenizersDigit = {tokenizers_digit_, 146};
+
+} // namespace vwedjat::layers::unicode
