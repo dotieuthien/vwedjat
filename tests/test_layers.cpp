@@ -7,6 +7,7 @@
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
 #include "layers/codec/moss.hpp"
+#include "layers/text/unicode.hpp"
 
 #include "moss_codec_fixture.hpp"
 
@@ -96,6 +97,44 @@ static double max_diff(const std::vector<float> & a, const std::vector<float> & 
     double diff = 0;
     for (size_t i = 0; i < a.size(); ++i) diff = std::max(diff, double(std::fabs(a[i] - b[i])));
     return diff;
+}
+
+static void test_unicode() {
+    using namespace vwedjat::layers::unicode;
+    // UTF-8 both ways, on 1 to 4 bytes
+    const std::string text = "a\xc3\xa9\xe1\xbb\x87\xf0\x9f\x98\x80";
+    CHECK(decode_utf8(text) == U"a\u00e9\u1ec7\U0001f600");
+    CHECK(encode_utf8(decode_utf8(text)) == text);
+    // what is not UTF-8 is U+FFFD, one a byte: a stray byte, a sequence cut short, an
+    // overlong form, a surrogate
+    CHECK(decode_utf8("a\xff" "b") == U"a\ufffd" U"b");
+    CHECK(decode_utf8("\xe1\xbb") == U"\ufffd\ufffd");
+    CHECK(decode_utf8("\xc0\xaf") == U"\ufffd\ufffd");
+    CHECK(decode_utf8("\xed\xa0\x80") == U"\ufffd\ufffd\ufffd");
+
+    // NFC: marks in either order compose, composed text is unchanged, Hangul jamo are
+    // computed, a singleton is replaced, a second accent of the same class stays
+    CHECK(to_nfc(U"e\u0323\u0302") == U"\u1ec7" && to_nfc(U"e\u0302\u0323") == U"\u1ec7");
+    CHECK(to_nfc(U"Vi\u1ec7t Nam, ok!") == U"Vi\u1ec7t Nam, ok!");
+    CHECK(to_nfc(U"\u1100\u1161") == U"\uac00" && to_nfc(U"\u1100\u1161\u11a8") == U"\uac01");
+    CHECK(to_nfc(U"\u212b") == U"\u00c5");
+    CHECK(to_nfc(U"a\u0301\u0301") == U"\u00e1\u0301");
+    CHECK(to_nfc(U"").empty());
+
+    // Python's classes: U+00A0 and U+3000 are spaces and U+200B is not; '_' is a word
+    // character with the letters and digits of every script
+    CHECK(is_python_space(U' ') && is_python_space(U'\n') && is_python_space(U'\u00a0') && is_python_space(U'\u3000'));
+    CHECK(!is_python_space(U'\u200b') && !is_python_space(U'a'));
+    CHECK(is_python_word(U'_') && is_python_word(U'a') && is_python_word(U'7') && is_python_word(U'\u1ec7') && is_python_word(U'\u00b2'));
+    CHECK(!is_python_word(U'-') && !is_python_word(U' ') && !is_python_word(U'.'));
+
+    // the tokenizers library's: every ASCII mark is punctuation, '$' and '+' too, which
+    // are symbols to Unicode; a digit of any script and a superscript are digits
+    CHECK(is_tokenizers_punctuation(U'.') && is_tokenizers_punctuation(U'$') && is_tokenizers_punctuation(U'+') &&
+          is_tokenizers_punctuation(U'\u00a1'));
+    CHECK(!is_tokenizers_punctuation(U'a') && !is_tokenizers_punctuation(U' ') && !is_tokenizers_punctuation(U'7'));
+    CHECK(is_tokenizers_digit(U'0') && is_tokenizers_digit(U'9') && is_tokenizers_digit(U'\u0660') && is_tokenizers_digit(U'\u00b2'));
+    CHECK(!is_tokenizers_digit(U'a') && !is_tokenizers_digit(U'.'));
 }
 
 static void test_moss_codec(const std::filesystem::path & dir) {
@@ -263,6 +302,7 @@ static void test_moss_codec(const std::filesystem::path & dir) {
 
 int main(int argc, char ** argv) {
     test_mel_filter_bank();
+    test_unicode();
     test_moss_codec(argc > 1 ? argv[1] : ".");
     std::printf("test_layers: ok\n");
     return 0;

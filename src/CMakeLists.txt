@@ -9,6 +9,8 @@ add_library(vwedjat STATIC
 
     layers/mel.cpp
     layers/codec/moss.cpp
+    layers/text/unicode.cpp
+    layers/text/unicode_data.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
@@ -47,7 +49,6 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/hift.cpp
 
     models/zerotts_tts_streaming/zerotts_tts_streaming.cpp
-    models/zerotts_tts_streaming/unicode.cpp
     models/zerotts_tts_streaming/chunking.cpp
     models/zerotts_tts_streaming/tokenizer.cpp
     models/zerotts_tts_streaming/backbone.cpp

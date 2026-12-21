@@ -1,13 +1,9 @@
-// Copyright (c) 2026 ZeroWeight AI
-// SPDX-License-Identifier: MIT
-//
-// Modified for vwedjat.
+// UTF-8, NFC (Unicode Standard Annex #15) and the character classes of unicode.hpp. The
+// tables are unicode_data.cpp.
 
-// Unicode for the ZeroTTS text: UTF-8, NFC, and the character classes chunking and the
-// tokenizer are written with, as the training code's Python and its tokenizer library
-// define them. The tables are unicode_data.inc.
+#include "layers/text/unicode.hpp"
 
-#include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
+#include "layers/text/unicode_data.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -17,10 +13,8 @@
 #include <utility>
 #include <vector>
 
-namespace vwedjat::zerotts_tts_streaming {
+namespace vwedjat::layers::unicode {
 namespace {
-
-#include "models/zerotts_tts_streaming/unicode_data.inc"
 
 constexpr char32_t kReplacement = 0xFFFD;
 
@@ -42,8 +36,7 @@ void append_utf8(std::string & out, char32_t c) {
     }
 }
 
-template <size_t N>
-bool contains(const CodeRange (&table)[N], char32_t c) {
+bool contains(const Table<CodeRange> & table, char32_t c) {
     const CodeRange * it = std::upper_bound(std::begin(table), std::end(table), uint32_t(c),
                                             [](uint32_t code, const CodeRange & r) { return code < r.first; });
     return it != std::begin(table) && uint32_t(c) <= (it - 1)->last;
@@ -54,7 +47,7 @@ bool contains(const CodeRange (&table)[N], char32_t c) {
 //
 
 uint32_t combining_class(char32_t c) {
-    if (c < kCombining[0].first) return 0;
+    if (c < kCombining.begin()->first) return 0;
     const CombiningRange * it = std::upper_bound(std::begin(kCombining), std::end(kCombining), uint32_t(c),
                                                  [](uint32_t code, const CombiningRange & r) { return code < r.first; });
     return uint32_t(c) <= (it - 1)->last ? (it - 1)->ccc : 0;
@@ -113,9 +106,6 @@ char32_t compose(char32_t a, char32_t b) {
 // UTF-8
 //
 
-// The code points of `s`. A byte that does not start a well-formed sequence (a stray or
-// missing continuation byte, an overlong form, a surrogate, a value past U+10FFFF)
-// becomes U+FFFD, one for each such byte, and decoding goes on at the next byte.
 std::u32string decode_utf8(const std::string & s) {
     std::u32string out;
     out.reserve(s.size());
@@ -173,10 +163,10 @@ std::string encode_utf8(const std::u32string & s) {
 // character classes
 //
 
-bool is_space(char32_t c) { return contains(kSpace, c); }
-bool is_word(char32_t c) { return c == U'_' || contains(kAlnum, c); }
-bool is_punctuation(char32_t c) { return contains(kPunctuation, c); }
-bool is_digit(char32_t c) { return contains(kNumeric, c); }
+bool is_python_space(char32_t c) { return contains(kPythonSpace, c); }
+bool is_python_word(char32_t c) { return c == U'_' || contains(kPythonAlnum, c); }
+bool is_tokenizers_punctuation(char32_t c) { return contains(kTokenizersPunctuation, c); }
+bool is_tokenizers_digit(char32_t c) { return contains(kTokenizersDigit, c); }
 
 std::u32string to_nfc(const std::u32string & in) {
     // Below U+0300 nothing combines: every code point is a starter that no later one of
@@ -232,4 +222,4 @@ std::u32string to_nfc(const std::u32string & in) {
     return out;
 }
 
-} // namespace vwedjat::zerotts_tts_streaming
+} // namespace vwedjat::layers::unicode

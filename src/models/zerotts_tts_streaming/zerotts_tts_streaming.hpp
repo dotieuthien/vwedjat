@@ -9,12 +9,12 @@
 //   zerotts_tts_streaming.cpp  hparams, weights, pipeline, stage runners
 //   chunking.cpp        text -> segments of at most about 15 s of speech
 //   tokenizer.cpp       a segment -> BPE ids
-//   unicode.cpp         UTF-8, NFC and the character classes those two are written with
 //   text_encoder.cpp    the tokens of a segment -> their states
 //   global_decoder.cpp  the voice, <soa> and the frames of a segment -> a hidden state per frame
 //   depth_decoder.cpp   a hidden state -> the channels of its frame
 //   backbone.cpp        the three networks together, one segment per slot, and their weights
-// The codec that turns the frames into PCM is layers/codec/moss.
+// The codec that turns the frames into PCM is layers/codec/moss; UTF-8, NFC and the
+// character classes chunking and the tokenizer are written with are layers/text/unicode.
 
 #include <vwedjat/model_runner.hpp>
 
@@ -390,7 +390,9 @@ private:
 
 // The segments of a text, each at most about 15 s of speech and with the punctuation of
 // one utterance: the model is trained on utterances, so a long text is cut at its
-// punctuation (chunking.cpp).
+// punctuation (chunking.cpp). A wrong id does not fail, it makes the model speak worse:
+// this and the tokenizer give what the training code gives, code point for code point, on
+// every Unicode text.
 std::vector<std::string> split_segments(const std::string & text);
 
 // A segment -> BPE ids, with the checkpoint's tokenizer (tokenizer.cpp).
@@ -411,18 +413,6 @@ private:
     struct Bpe;
     std::unique_ptr<Bpe> bpe_;
 };
-
-// Unicode as the training code sees it (unicode.cpp). A wrong id does not fail, it makes
-// the model speak worse, so chunking and the tokenizer give what the training code gives,
-// code point for code point, on every Unicode text: the character classes are tables
-// (unicode_data.inc), not <cctype> or <regex>.
-std::u32string decode_utf8(const std::string & s); // a byte that is not well-formed UTF-8 becomes U+FFFD
-std::string    encode_utf8(const std::u32string & s);
-std::u32string to_nfc(const std::u32string & s);
-bool           is_space(char32_t c);       // \s of Python's regular expressions
-bool           is_word(char32_t c);        // \w of Python's regular expressions
-bool           is_punctuation(char32_t c); // what the tokenizer's Punctuation isolates
-bool           is_digit(char32_t c);       // what the tokenizer's Digits isolates
 
 } // namespace zerotts_tts_streaming
 } // namespace vwedjat
