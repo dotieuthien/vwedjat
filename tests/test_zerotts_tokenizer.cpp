@@ -1,4 +1,4 @@
-// The text front end of ZeroTTS: NFC, the tokenizer and the segments. With the real
+// The text of ZeroTTS: NFC, the tokenizer and the segments. With the real
 // tokenizer, against cases made with the reference:
 //   VWEDJAT_TEST_ZEROTTS_TOKENIZER=<tokenizer.json>        (zeroweight-ai/ZeroTTS-GGUF)
 //   VWEDJAT_TEST_ZEROTTS_TOKENIZER_CASES=<cases.jsonl>
@@ -39,20 +39,20 @@ static const char * const kTokenizer = zerotts_fixture::kTokenizer;
 
 static void test_nfc() {
     // e + dot below + circumflex, in both orders -> U+1EC7
-    CHECK(Frontend::nfc("e\xcc\xa3\xcc\x82") == "\xe1\xbb\x87");
-    CHECK(Frontend::nfc("e\xcc\x82\xcc\xa3") == "\xe1\xbb\x87");
-    CHECK(Frontend::nfc("Vi\xe1\xbb\x87t Nam, ok!") == "Vi\xe1\xbb\x87t Nam, ok!"); // composed text is unchanged
-    CHECK(Frontend::nfc("\xe1\x84\x80\xe1\x85\xa1") == "\xea\xb0\x80");               // Hangul jamo -> a syllable
-    CHECK(Frontend::nfc("\xe2\x84\xab") == "\xc3\x85");                                // ANGSTROM SIGN -> U+00C5
-    CHECK(Frontend::nfc("a\xcc\x81\xcc\x81") == "\xc3\xa1\xcc\x81");                   // the second accent stays
-    CHECK(Frontend::nfc("") == "");
+    CHECK(Tokenizer::nfc("e\xcc\xa3\xcc\x82") == "\xe1\xbb\x87");
+    CHECK(Tokenizer::nfc("e\xcc\x82\xcc\xa3") == "\xe1\xbb\x87");
+    CHECK(Tokenizer::nfc("Vi\xe1\xbb\x87t Nam, ok!") == "Vi\xe1\xbb\x87t Nam, ok!"); // composed text is unchanged
+    CHECK(Tokenizer::nfc("\xe1\x84\x80\xe1\x85\xa1") == "\xea\xb0\x80");               // Hangul jamo -> a syllable
+    CHECK(Tokenizer::nfc("\xe2\x84\xab") == "\xc3\x85");                                // ANGSTROM SIGN -> U+00C5
+    CHECK(Tokenizer::nfc("a\xcc\x81\xcc\x81") == "\xc3\xa1\xcc\x81");                   // the second accent stays
+    CHECK(Tokenizer::nfc("") == "");
     // bytes that are not UTF-8 become U+FFFD, one each
-    CHECK(Frontend::nfc("a\xff" "b") == "a\xef\xbf\xbd" "b");
-    CHECK(Frontend::nfc("\xe1\xbb") == "\xef\xbf\xbd\xef\xbf\xbd");
+    CHECK(Tokenizer::nfc("a\xff" "b") == "a\xef\xbf\xbd" "b");
+    CHECK(Tokenizer::nfc("\xe1\xbb") == "\xef\xbf\xbd\xef\xbf\xbd");
 }
 
 static void test_tokenizer() {
-    const Frontend f(kTokenizer);
+    const Tokenizer f(kTokenizer);
     CHECK(f.encode("abc") == (Ids{17}));
     CHECK(f.encode("bcab") == (Ids{18, 16}));     // a+b merges before b+c
     CHECK(f.encode("abcabc") == (Ids{17, 17}));
@@ -78,7 +78,7 @@ static void test_tokenizer() {
         CHECK(at != std::string::npos);
         json.replace(at, from.size(), to);
         try {
-            Frontend bad(json);
+            Tokenizer bad(json);
         } catch (const std::runtime_error & e) {
             return std::string(e.what()).find(needle) != std::string::npos;
         }
@@ -91,7 +91,7 @@ static void test_tokenizer() {
     CHECK(refused("{\"type\": \"NFC\"}", "{\"type\": \"NFKC\"}", "NFKC"));
     bool threw = false;
     try {
-        Frontend bad("not json");
+        Tokenizer bad("not json");
     } catch (const std::runtime_error &) {
         threw = true;
     }
@@ -100,15 +100,15 @@ static void test_tokenizer() {
 
 static void test_segments() {
     // a semicolon is a comma; a line break ends a sentence unless the line already ends in punctuation
-    CHECK(Frontend::segments("Xin ch\xc3\xa0o;  b\xe1\xba\xa1n\nT\xc3\xb4i") == (Strings{"Xin ch\xc3\xa0o, b\xe1\xba\xa1n. T\xc3\xb4i."}));
-    CHECK(Frontend::segments("a\n\nb.\nc") == (Strings{"a. b. c."}));
+    CHECK(split_segments("Xin ch\xc3\xa0o;  b\xe1\xba\xa1n\nT\xc3\xb4i") == (Strings{"Xin ch\xc3\xa0o, b\xe1\xba\xa1n. T\xc3\xb4i."}));
+    CHECK(split_segments("a\n\nb.\nc") == (Strings{"a. b. c."}));
     // inside a segment, marks other than - / . : ? ! \" ' % become a comma; the end is . ! or ?
-    CHECK(Frontend::segments("Hello \"world\" (ok) \xe2\x80\x94 yes, yes") == (Strings{"Hello \"world\", ok, yes, yes."}));
-    CHECK(Frontend::segments("no end") == (Strings{"no end."}));
-    CHECK(Frontend::segments("wait...") == (Strings{"wait."}));
-    CHECK(Frontend::segments("really?!") == (Strings{"really!"}));
-    CHECK(Frontend::segments(" ;;, ").empty());
-    CHECK(Frontend::segments("").empty());
+    CHECK(split_segments("Hello \"world\" (ok) \xe2\x80\x94 yes, yes") == (Strings{"Hello \"world\", ok, yes, yes."}));
+    CHECK(split_segments("no end") == (Strings{"no end."}));
+    CHECK(split_segments("wait...") == (Strings{"wait."}));
+    CHECK(split_segments("really?!") == (Strings{"really!"}));
+    CHECK(split_segments(" ;;, ").empty());
+    CHECK(split_segments("").empty());
 
     // at most 225 characters a segment (15 s at 15 characters a second): cut at the
     // sentences, then at the commas, then at the words, then anywhere
@@ -119,17 +119,17 @@ static void test_segments() {
     };
     std::string sentences, commas;
     for (int i = 0; i < 5; ++i) sentences += std::string(i ? " " : "") + "The quick brown fox jumps over the lazy dog, twice a day.";
-    CHECK(lengths(Frontend::segments(sentences)) == (std::vector<size_t>{3 * 57 + 2, 2 * 57 + 1}));
+    CHECK(lengths(split_segments(sentences)) == (std::vector<size_t>{3 * 57 + 2, 2 * 57 + 1}));
     for (int i = 0; i < 30; ++i) commas += "one, two, ";
-    CHECK(lengths(Frontend::segments(commas)) == (std::vector<size_t>{224, 74}));
-    CHECK(lengths(Frontend::segments(std::string(500, 'x'))) == (std::vector<size_t>{226, 226, 51}));
+    CHECK(lengths(split_segments(commas)) == (std::vector<size_t>{224, 74}));
+    CHECK(lengths(split_segments(std::string(500, 'x'))) == (std::vector<size_t>{226, 226, 51}));
 }
 
 static void test_cases(const char * tokenizer_path, const char * cases_path) {
     std::ifstream tok_file(tokenizer_path, std::ios::binary);
     CHECK(tok_file);
     const std::string tokenizer_json((std::istreambuf_iterator<char>(tok_file)), std::istreambuf_iterator<char>());
-    const Frontend f(tokenizer_json);
+    const Tokenizer f(tokenizer_json);
 
     std::ifstream cases(cases_path);
     CHECK(cases);
@@ -144,14 +144,14 @@ static void test_cases(const char * tokenizer_path, const char * cases_path) {
             ok = f.encode(text) == c.at("ids").get<Ids>();
         } else if (c.contains("segments")) {
             ++n_segments;
-            ok = Frontend::segments(text) == c.at("segments").get<Strings>();
+            ok = split_segments(text) == c.at("segments").get<Strings>();
         } else {
             ++n_nfc;
-            ok = Frontend::nfc(text) == c.at("nfc").get<std::string>();
+            ok = Tokenizer::nfc(text) == c.at("nfc").get<std::string>();
         }
-        if (!ok && ++failed <= 5) std::fprintf(stderr, "zerotts frontend: differs from the reference: %s\n", line.c_str());
+        if (!ok && ++failed <= 5) std::fprintf(stderr, "zerotts tokenizer: differs from the reference: %s\n", line.c_str());
     }
-    std::printf("zerotts frontend: %zu encode, %zu segments, %zu NFC cases; %zu differ from the reference\n", n_ids, n_segments,
+    std::printf("zerotts tokenizer: %zu encode, %zu segments, %zu NFC cases; %zu differ from the reference\n", n_ids, n_segments,
                 n_nfc, failed);
     std::fflush(stdout);
     CHECK(n_ids + n_segments + n_nfc > 0 && failed == 0);
@@ -166,8 +166,8 @@ int main() {
     if (tokenizer && cases) {
         test_cases(tokenizer, cases);
     } else {
-        std::printf("zerotts frontend: reference cases skipped (VWEDJAT_TEST_ZEROTTS_TOKENIZER, _TOKENIZER_CASES)\n");
+        std::printf("zerotts tokenizer: reference cases skipped (VWEDJAT_TEST_ZEROTTS_TOKENIZER, _TOKENIZER_CASES)\n");
     }
-    std::printf("test_zerotts_frontend: ok\n");
+    std::printf("test_zerotts_tokenizer: ok\n");
     return 0;
 }

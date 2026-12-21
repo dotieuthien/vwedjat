@@ -6,8 +6,8 @@
 // ZeroTTS (zeroweight-ai/ZeroTTS on Hugging Face): Vietnamese zero-shot TTS, 48 kHz.
 //
 // Pipeline (the stages of sglang-omni's MOSS-TTS models):
-//   preprocessing [simple]             text -> Frontend -> BPE ids, segment after segment
-//   tts_engine    [omni]               BPE ids -> Engine -> frames of 16 codes, one a step
+//   preprocessing [simple]             text -> split_segments, Tokenizer -> BPE ids, segment after segment
+//   tts_engine    [omni]               BPE ids -> Backbone -> frames of 16 codes, one a step
 //   vocoder       [streaming_vocoder]  frames -> MOSS audio tokenizer decoder -> PCM
 //
 // Checkpoint: one GGUF. zeroweight-ai/ZeroTTS-GGUF publishes the backbone (the keys and
@@ -64,8 +64,6 @@ const Key kCodecRate     {"zerotts.codec.sample_rate",  nullptr};
 const Key kVoices        {"zerotts.voices",             nullptr};
 const Key kTokenizerJson {"tokenizer.huggingface.json", nullptr};
 
-const char * const kName = "zerotts-tts-streaming";
-
 bool matches(const ModelLoader & ml) {
     return ml.format() == Format::GGUF && ml.get_str(kArch, "") == "zerotts";
 }
@@ -121,21 +119,21 @@ namespace {
 // Whole requests: text in, the BPE ids of its segments out.
 class ZeroTtsPreprocessingModelRunner : public ModelRunner {
 public:
-    explicit ZeroTtsPreprocessingModelRunner(const Shared & s) : frontend_(s.frontend) {} // null without weights: run_batch fails
+    explicit ZeroTtsPreprocessingModelRunner(const Shared & s) : tokenizer_(s.tokenizer) {} // null without weights: run_batch fails
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        if (!frontend_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
+        if (!tokenizer_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             StagePayload ids;
-            ids.tokens = frontend_->tokenize(inputs[i].text);
+            ids.tokens = tokenizer_->tokenize(inputs[i].text);
             out.push_back({batch.items[i].id, std::move(ids), false});
         }
         return out;
     }
 
 private:
-    std::shared_ptr<const Frontend> frontend_;
+    std::shared_ptr<const Tokenizer> tokenizer_;
 };
 
 // Prefill items: BPE ids. Once the first segment's ids are all there, its text is encoded
@@ -149,17 +147,17 @@ public:
         : s_(s), state_(size_t(params.max_slots)), max_batch_(size_t(params.max_batch_size)) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_     = std::make_unique<GraphRunner>(s.device);
-        engine_ = std::make_unique<Engine>(s, *gr_, params.max_slots, params.max_batch_size);
+        backbone_ = std::make_unique<Backbone>(s, *gr_, params.max_slots, params.max_batch_size);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        if (!engine_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
+        if (!backbone_) throw std::runtime_error(std::string(kName) + ": the model was loaded without weights");
         const Params & p = s_.p;
         std::vector<ModelRunnerOutput> out(batch.items.size());
         // The segments that start in this round, in one begin(): the first one of a request
         // once its prefill has its <eot>, a later one when the one before it has ended.
         std::vector<std::vector<int32_t>> texts(batch.items.size());
-        std::vector<Engine::Segment>      segments;
+        std::vector<Backbone::Segment>    segments;
         std::vector<char>                 begun(batch.items.size(), 0); // the item's request starts a segment in this round
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const BatchItem & item = batch.items[i];
@@ -181,7 +179,7 @@ public:
             if (starts) segments.push_back({item.slot, &texts[i], nullptr, /*preset =*/ 0});
             begun[i] = starts;
         }
-        engine_->begin(segments);
+        backbone_->begin(segments);
 
         // The items that decode a frame: those of the requests that generate, and the prefill
         // item that began a request's first segment. begin() left the state that predicts
@@ -195,7 +193,7 @@ public:
 
         for (size_t first = 0; first < decoding.size(); first += max_batch_) {
             const size_t n = std::min(max_batch_, decoding.size() - first);
-            std::vector<Engine::FrameItem> frames(n);
+            std::vector<Backbone::FrameItem> frames(n);
             std::vector<std::vector<float>> audio_u(n, std::vector<float>(p.num_codebooks));
             for (size_t j = 0; j < n; ++j) {
                 const size_t i = decoding[first + j];
@@ -208,8 +206,8 @@ public:
                 frames[j].audio_u = audio_u[j].data();
                 frames[j].codes   = out[i].data.tokens.data();
             }
-            engine_->frames(frames, Sampling{});
-            std::vector<Engine::StepItem> steps; // the requests that go on: their frames fed back in one step
+            backbone_->frames(frames, Sampling{});
+            std::vector<Backbone::StepItem> steps; // the requests that go on: their frames fed back in one step
             for (size_t j = 0; j < n; ++j) {
                 const size_t i = decoding[first + j];
                 State & st = state_[size_t(batch.items[i].slot)];
@@ -222,7 +220,7 @@ public:
                 st.in_segment = false;
                 out[i].finished = st.next >= st.text.size();
             }
-            engine_->advance(steps);
+            backbone_->advance(steps);
             // after the step, which reads the frames where they are
             for (size_t j = 0; j < n; ++j) {
                 const size_t i = decoding[first + j];
@@ -244,7 +242,7 @@ private:
         Rng                  rng{0};
     };
 
-    // The ids of the request's next segment, up to and including its <eot>, for the engine
+    // The ids of the request's next segment, up to and including its <eot>, for the backbone
     // to begin; false when there is none. `whole`: only a segment that has its <eot>, as
     // the text may still be coming in.
     static bool next_segment(State & st, std::vector<int32_t> & ids, bool whole) {
@@ -262,7 +260,7 @@ private:
 
     const Shared &               s_;
     std::unique_ptr<GraphRunner> gr_;
-    std::unique_ptr<Engine>      engine_;
+    std::unique_ptr<Backbone>    backbone_;
     std::vector<State>           state_;
     size_t                       max_batch_;
     SlotRequests                 slots_;
@@ -411,7 +409,7 @@ public:
         if (stage.name == "preprocessing") return std::make_unique<ZeroTtsPreprocessingModelRunner>(s_);
         const SchedulerParams & limits = stage.params;
         if (stage.name == "tts_engine") {
-            check_memory({stage.name, limits.max_slots, limits.max_batch_size, Engine::slot_bytes(s_.p), 0});
+            check_memory({stage.name, limits.max_slots, limits.max_batch_size, Backbone::slot_bytes(s_.p), 0});
             return std::make_unique<ZeroTtsTtsEngineModelRunner>(s_, stage.params);
         }
         if (stage.name == "vocoder") {
@@ -508,11 +506,11 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
                           "'): tools/convert/zerotts_to_gguf.py adds the tokenizer, the voices and the codec");
     }
     try {
-        s.frontend = std::make_shared<const Frontend>(ml.get_str(kTokenizerJson));
-    } catch (const std::runtime_error & e) { // a tokenizer the front end does not implement
+        s.tokenizer = std::make_shared<const Tokenizer>(ml.get_str(kTokenizerJson));
+    } catch (const std::runtime_error & e) { // a tokenizer the Tokenizer does not implement
         throw bad(ml, std::string("'") + kTokenizerJson.gguf + "': " + e.what());
     }
-    s.engine        = EngineWeights::declare(ml, p);
+    s.backbone      = BackboneWeights::declare(ml, p);
     s.codec_weights = layers::MossCodecWeights::declare(ml, s.codec);
     for (const std::string & name : ml.get_str_array(kVoices)) {
         s.voices.push_back({name, ml.read_host("voices." + name, {p.d_model, p.n_voice_queries})});
