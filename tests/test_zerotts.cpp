@@ -438,7 +438,7 @@ static void test_preprocessing_stage(const std::string & path) {
     const auto runner = model->create_model_runner(stage);
 
     const Tokenizer    tokenizer(zerotts_fixture::kTokenizer);
-    const ViNormalizer normalizer;
+    const layers::ZeroTtsViNormalizer normalizer;
     const std::vector<std::string> texts = {"abc 12 cab. bca 3/4.", "abc cab."};
     CHECK(normalizer.normalize(texts[0]) != texts[0] && normalizer.normalize(texts[1]) == texts[1]);
     ScheduleBatch batch;
