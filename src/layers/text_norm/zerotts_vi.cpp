@@ -3,45 +3,40 @@
 //
 // Modified for vwedjat.
 //
-// The number rules and the abbreviation list (vi_abbreviations.txt) come there from
-// soe-vinorm, Copyright (c) 2025 Vinh Dang, MIT: see LICENSE.soe-vinorm.
-
-// Vietnamese text normalization for ZeroTTS: the written forms the model was not trained
-// to voice become the words a speaker says. Dates, clock times, versions, fractions,
-// degrees, percentages, numbers with their separators and signs, small sums, acronyms of
-// a list, and '@'. URLs and e-mail addresses are left as they are, and so is everything
-// else: money, units, ranges, Roman numerals without a cue word.
+// The number rules and the abbreviation list (zerotts_vi_abbreviations.txt) come there from
+// soe-vinorm, Copyright (c) 2025 Vinh Dang, MIT.
 //
-// The rules are one regular expression in the training code's package, an alternation
+// The rules are one regular expression in the model's package, an alternation
 // whose first alternative that matches at a position wins. They are matched by hand here,
 // in that order, each comment giving its expression; where an expression can match in
 // several ways, the ways are tried in the order a backtracking matcher tries them.
 // \d is 0 to 9 here. In the package it is every decimal digit of Unicode, and a number
 // written in another script is then read as nothing: here it stays as written.
 
-#include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
+#include "layers/text_norm/zerotts_vi.hpp"
 
 #include "layers/tokenizer/unicode.hpp"
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
-// vi_abbreviations.txt, embedded by cmake/embed.cmake
-extern const unsigned char vwedjat_zerotts_vi_abbreviations[];
-extern const std::size_t   vwedjat_zerotts_vi_abbreviations_size;
+// zerotts_vi_abbreviations.txt, embedded by cmake/embed.cmake
+extern const unsigned char vwedjat_text_norm_zerotts_vi_abbreviations[];
+extern const std::size_t   vwedjat_text_norm_zerotts_vi_abbreviations_size;
 
-namespace vwedjat::zerotts_tts_streaming {
+namespace vwedjat::layers {
 
-using layers::unicode::decode_utf8;
-using layers::unicode::encode_utf8;
-using layers::unicode::to_lower;
-using layers::unicode::to_nfc;
-using layers::unicode::to_upper;
+using unicode::decode_utf8;
+using unicode::encode_utf8;
+using unicode::to_lower;
+using unicode::to_nfc;
+using unicode::to_upper;
 
 namespace {
 
@@ -49,9 +44,9 @@ using S = std::u32string;
 constexpr size_t npos = S::npos;
 
 bool is_digit(char32_t c) { return c >= U'0' && c <= U'9'; }
-bool is_space(char32_t c) { return layers::unicode::is_python_space(c); }
-bool is_word(char32_t c) { return layers::unicode::is_python_word(c); }             // \w
-bool is_alnum(char32_t c) { return c != U'_' && layers::unicode::is_python_word(c); } // str.isalnum()
+bool is_space(char32_t c) { return unicode::is_python_space(c); }
+bool is_word(char32_t c) { return unicode::is_python_word(c); }             // \w
+bool is_alnum(char32_t c) { return c != U'_' && unicode::is_python_word(c); } // str.isalnum()
 
 bool one_of(char32_t c, const char32_t * set) {
     for (; *set != 0; ++set) {
@@ -334,8 +329,8 @@ std::vector<S> split(const S & s, char32_t at) {
 // "TTS Model". Only a run of two or more capitals is split off, so "MacBook" and "iPhone"
 // stay whole.
 S split_camel_case(const S & text) {
-    using layers::unicode::is_python_lower;
-    using layers::unicode::is_python_upper;
+    using unicode::is_python_lower;
+    using unicode::is_python_upper;
     S out;
     for (size_t start = 0; start < text.size();) {
         size_t end = start;
@@ -1042,14 +1037,15 @@ private:
 
 } // namespace
 
-struct ViNormalizer::Readings {
+struct ZeroTtsViNormalizer::Readings {
     std::unordered_map<S, S> of; // an acronym's first reading
 };
 
-ViNormalizer::ViNormalizer()
-    : ViNormalizer(std::string(reinterpret_cast<const char *>(vwedjat_zerotts_vi_abbreviations), vwedjat_zerotts_vi_abbreviations_size)) {}
+ZeroTtsViNormalizer::ZeroTtsViNormalizer()
+    : ZeroTtsViNormalizer(std::string(reinterpret_cast<const char *>(vwedjat_text_norm_zerotts_vi_abbreviations),
+                                      vwedjat_text_norm_zerotts_vi_abbreviations_size)) {}
 
-ViNormalizer::ViNormalizer(const std::string & abbreviations) : readings_(std::make_unique<Readings>()) {
+ZeroTtsViNormalizer::ZeroTtsViNormalizer(const std::string & abbreviations) : readings_(std::make_unique<Readings>()) {
     const S text = decode_utf8(abbreviations);
     for (size_t b = 0; b < text.size();) {
         size_t e = b;
@@ -1064,9 +1060,9 @@ ViNormalizer::ViNormalizer(const std::string & abbreviations) : readings_(std::m
     }
 }
 
-ViNormalizer::~ViNormalizer() = default;
+ZeroTtsViNormalizer::~ZeroTtsViNormalizer() = default;
 
-std::string ViNormalizer::normalize(const std::string & utf8) const {
+std::string ZeroTtsViNormalizer::normalize(const std::string & utf8) const {
     const S given = decode_utf8(utf8);
     if (std::all_of(given.begin(), given.end(), is_space)) return utf8;
 
@@ -1107,4 +1103,4 @@ std::string ViNormalizer::normalize(const std::string & utf8) const {
     return encode_utf8(squeezed);
 }
 
-} // namespace vwedjat::zerotts_tts_streaming
+} // namespace vwedjat::layers

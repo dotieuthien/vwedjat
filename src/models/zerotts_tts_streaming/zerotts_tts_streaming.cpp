@@ -6,7 +6,7 @@
 // ZeroTTS (zeroweight-ai/ZeroTTS on Hugging Face): Vietnamese zero-shot TTS, 48 kHz.
 //
 // Pipeline (the stages of sglang-omni's MOSS-TTS models):
-//   preprocessing [simple]             text -> ViNormalizer, split_segments, Tokenizer -> BPE ids, segment after segment
+//   preprocessing [simple]             text -> layers::ZeroTtsViNormalizer, split_segments, Tokenizer -> BPE ids, segment after segment
 //   tts_engine    [omni]               BPE ids -> Backbone -> frames of 16 codes, one a step
 //   vocoder       [streaming_vocoder]  frames -> MOSS audio tokenizer decoder -> PCM
 //
@@ -136,8 +136,8 @@ public:
     }
 
 private:
-    std::shared_ptr<const ViNormalizer> normalizer_;
-    std::shared_ptr<const Tokenizer>    tokenizer_;
+    std::shared_ptr<const layers::ZeroTtsViNormalizer> normalizer_;
+    std::shared_ptr<const Tokenizer>                   tokenizer_;
 };
 
 // Prefill items: BPE ids. Once the first segment's ids are all there, its text is encoded
@@ -509,7 +509,7 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
         throw bad(ml, std::string("this GGUF holds the ZeroTTS backbone only (no '") + kCodecRate.gguf +
                           "'): tools/convert/zerotts_to_gguf.py adds the tokenizer, the voices and the codec");
     }
-    s.normalizer = std::make_shared<const ViNormalizer>();
+    s.normalizer = std::make_shared<const layers::ZeroTtsViNormalizer>();
     try {
         s.tokenizer = std::make_shared<const Tokenizer>(ml.get_str(kTokenizerJson));
     } catch (const std::runtime_error & e) { // a tokenizer the Tokenizer does not implement
