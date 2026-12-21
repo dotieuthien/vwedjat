@@ -2,9 +2,9 @@
 # requires-python = "==3.13.*"
 # dependencies = ["tokenizers==0.23.1"]
 # ///
-"""Write src/layers/text/unicode_data.cpp, the tables of layers/text/unicode.cpp.
+"""Write src/layers/tokenizer/unicode_data.cpp, the tables of layers/tokenizer/unicode.cpp.
 
-    uv run tools/unicode/gen_unicode_data.py src/layers/text/unicode_data.cpp
+    uv run tools/unicode/gen_unicode_data.py src/layers/tokenizer/unicode_data.cpp
 
 The tables are what two libraries answer about every code point, so that C++ reads a text
 as the Python a model was trained with does:
@@ -145,7 +145,7 @@ with open(out_path, "w", encoding="ascii", newline="\n") as f:
 // (P* and ASCII punctuation; Nd, Nl, No), kTokenizersPunctuation has {pd_more} code points more
 // and {pd_less} fewer, kTokenizersDigit {nd_more} more and {nd_less} fewer.
 
-#include "layers/text/unicode_data.hpp"
+#include "layers/tokenizer/unicode_data.hpp"
 
 namespace vwedjat::layers::unicode {{
 namespace {{

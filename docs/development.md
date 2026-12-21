@@ -201,8 +201,8 @@ src/
                               the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank
     codec/                    audio codecs, a file named after each: moss (MOSS audio tokenizer: its decoder, codes -> PCM)
-    text/                     what a model's text is read with: unicode (UTF-8, NFC, the character classes of Python
-                              and of Hugging Face tokenizers; unicode_data.cpp is generated)
+    tokenizer/                what tokenizers and text rules are written with: unicode (UTF-8, NFC, the character
+                              classes of Python and of Hugging Face tokenizers; unicode_data.cpp is generated)
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -216,7 +216,7 @@ src/
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 tools/convert/                checkpoint converters (Python)
-tools/unicode/                gen_unicode_data.py writes src/layers/text/unicode_data.cpp (checked in; a build does not run it)
+tools/unicode/                gen_unicode_data.py writes src/layers/tokenizer/unicode_data.cpp (checked in; a build does not run it)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
 tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
@@ -308,7 +308,7 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
 
 When two models share a block (attention, conformer, conv), move it to `src/layers/`; an audio codec
 goes to `src/layers/codec/`, in a file named after it (`moss.cpp`), and what tokenizers and text
-rules need of Unicode is in `src/layers/text/unicode.hpp`: use it rather than `<cctype>` or `<regex>`, whose
+rules need of Unicode is in `src/layers/tokenizer/unicode.hpp`: use it rather than `<cctype>` or `<regex>`, whose
 classes are not those a model was trained with.
 The pipeline, Client and server need no change for a new model.
 

@@ -14,7 +14,7 @@
 //   depth_decoder.cpp   a hidden state -> the channels of its frame
 //   backbone.cpp        the three networks together, one segment per slot, and their weights
 // The codec that turns the frames into PCM is layers/codec/moss; UTF-8, NFC and the
-// character classes chunking and the tokenizer are written with are layers/text/unicode.
+// character classes chunking and the tokenizer are written with are layers/tokenizer/unicode.
 
 #include <vwedjat/model_runner.hpp>
 

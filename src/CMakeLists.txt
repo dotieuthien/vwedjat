@@ -9,8 +9,8 @@ add_library(vwedjat STATIC
 
     layers/mel.cpp
     layers/codec/moss.cpp
-    layers/text/unicode.cpp
-    layers/text/unicode_data.cpp
+    layers/tokenizer/unicode.cpp
+    layers/tokenizer/unicode_data.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp

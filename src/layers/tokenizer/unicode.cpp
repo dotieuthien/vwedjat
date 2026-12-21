@@ -1,9 +1,9 @@
 // UTF-8, NFC (Unicode Standard Annex #15) and the character classes of unicode.hpp. The
 // tables are unicode_data.cpp.
 
-#include "layers/text/unicode.hpp"
+#include "layers/tokenizer/unicode.hpp"
 
-#include "layers/text/unicode_data.hpp"
+#include "layers/tokenizer/unicode_data.hpp"
 
 #include <algorithm>
 #include <cstddef>

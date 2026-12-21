@@ -9,7 +9,7 @@
 
 #include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
 
-#include "layers/text/unicode.hpp"
+#include "layers/tokenizer/unicode.hpp"
 
 #include <nlohmann/json.hpp>
 

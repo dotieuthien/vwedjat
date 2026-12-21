@@ -12,7 +12,7 @@
 // (P* and ASCII punctuation; Nd, Nl, No), kTokenizersPunctuation has 2 code points more
 // and 127 fewer, kTokenizersDigit 93 more and 0 fewer.
 
-#include "layers/text/unicode_data.hpp"
+#include "layers/tokenizer/unicode_data.hpp"
 
 namespace vwedjat::layers::unicode {
 namespace {
