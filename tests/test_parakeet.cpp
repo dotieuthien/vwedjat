@@ -81,7 +81,7 @@ static void test_tdt_step() {
 static void test_normalize() {
     // two mel bins over three frames: {1, 2, 3} and {10, 10, 13}
     std::vector<float> mel = {1, 10, 2, 10, 3, 13};
-    normalize_per_feature(mel, 2);
+    layers::normalize_per_feature(mel, 2);
     // mean 2, variance over n - 1 = 1; mean 11, variance 3
     const double s0 = 1.0 / (1.0 + 1e-5), s1 = 1.0 / (std::sqrt(3.0) + 1e-5);
     const std::vector<float> want = {float(-s0), float(-s1), 0.0f, float(-s1), float(s0), float(2 * s1)};

@@ -265,7 +265,41 @@ ggml_tensor * ModelLoader::require(const std::string & name, const std::vector<i
     }
     const TensorInfo & info = check(name, shape);
     ggml_tensor * t = new_tensor(name, info.type, match_shape(shape, info.shape));
-    declared_.emplace_back(t, index_.at(name));
+    declared_.push_back({t, index_.at(name), 0});
+    return t;
+}
+
+ggml_tensor * ModelLoader::require_stacked(const std::string & name, const std::vector<Part> & parts) {
+    prepare();
+    if (parts.empty()) throw std::logic_error("ModelLoader: '" + name + "' stacked from no tensor");
+    std::vector<int64_t>  shape;
+    ggml_type             type = GGML_TYPE_COUNT;
+    std::vector<Declared> stacked;
+    size_t                bytes = 0;
+    for (const Part & part : parts) {
+        if (!index_.count(part.name)) {
+            throw std::runtime_error(path() + ": missing tensor '" + part.name + "'");
+        }
+        const TensorInfo &         info     = check(part.name, part.shape);
+        const std::vector<int64_t> resolved = match_shape(part.shape, info.shape);
+        if (shape.empty()) {
+            shape = resolved;
+            type  = info.type;
+        } else if (info.type != type || resolved.size() != shape.size() ||
+                   !std::equal(resolved.begin(), resolved.end() - 1, shape.begin())) {
+            throw std::runtime_error(where(part.name) + ": " + info.dtype + " " + shape_str(resolved) + " cannot be stacked on " +
+                                     ggml_type_name(type) + " " + shape_str(shape) + " ('" + parts[0].name + "')");
+        } else {
+            shape.back() += resolved.back();
+        }
+        stacked.push_back({nullptr, index_.at(part.name), bytes});
+        bytes += info.size;
+    }
+    ggml_tensor * t = new_tensor(name, type, shape);
+    for (Declared & d : stacked) {
+        d.tensor = t;
+        declared_.push_back(d);
+    }
     return t;
 }
 
@@ -326,6 +360,24 @@ void ModelLoader::ignore_prefix(const std::string & prefix) {
     ignored_.push_back(prefix);
 }
 
+void ModelLoader::ignore_file(const std::string & name) {
+    ignored_files_.push_back(name);
+}
+
+ggml_tensor * ModelLoader::require_f32(const std::string & name, const std::vector<int64_t> & shape) {
+    prepare();
+    if (!index_.count(name)) {
+        throw std::runtime_error(path() + ": missing tensor '" + name + "'");
+    }
+    const TensorInfo & info = check(name, shape);
+    if (info.type != GGML_TYPE_F32 && !ggml_get_type_traits(info.type)->to_float) {
+        throw std::runtime_error(where(name) + ": cannot convert " + info.dtype + " to float");
+    }
+    ggml_tensor * t = new_tensor(name, GGML_TYPE_F32, match_shape(shape, info.shape));
+    declared_.push_back({t, index_.at(name), 0});
+    return t;
+}
+
 std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
     if (!device) {
         throw std::invalid_argument("ModelLoader::load: no device");
@@ -341,8 +393,10 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
     const auto & all = tensors();
     for (size_t i = 0; i < all.size(); ++i) {
         const std::string & name = names_[i];
+        const std::string file = fs::path(all[i].file).filename().string();
         const bool ignored = std::any_of(ignored_.begin(), ignored_.end(),
-                                         [&](const std::string & p) { return name.compare(0, p.size(), p) == 0; });
+                                         [&](const std::string & p) { return name.compare(0, p.size(), p) == 0; }) ||
+                             std::find(ignored_files_.begin(), ignored_files_.end(), file) != ignored_files_.end();
         if (!used_[i] && !ignored) unused.push_back(name);
     }
     if (!unused.empty()) {
@@ -355,7 +409,8 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
 
     // 2. the data fits in its file
     std::map<std::string, uint64_t> file_sizes;
-    for (const auto & [t, i] : declared_) {
+    for (const Declared & d : declared_) {
+        const size_t       i    = d.index;
         const TensorInfo & info = all[i];
         if (!file_sizes.count(info.file)) file_sizes[info.file] = fs::file_size(info.file);
         if (info.offset + info.size > file_sizes[info.file]) {
@@ -380,28 +435,33 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
     ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     weights->ctx_    = ctx_;
     weights->buffer_ = buffer;
-    weights->count_  = declared_.size() + computed_.size();
+    weights->count_  = computed_.size();
+    for (const Declared & d : declared_) weights->count_ += d.offset == 0; // a stacked tensor once
     ctx_ = nullptr; // owned by `weights` from here, also if reading throws
 
     // 4. read, one file at a time in offset order
     auto order = declared_;
     std::sort(order.begin(), order.end(), [&](const auto & a, const auto & b) {
-        const TensorInfo & x = all[a.second], & y = all[b.second];
+        const TensorInfo & x = all[a.index], & y = all[b.index];
         return x.file != y.file ? x.file < y.file : x.offset < y.offset;
     });
     const bool host = ggml_backend_buffer_is_host(buffer);
-    std::vector<char> staging;
+    std::vector<char>  staging;
+    std::vector<float> floats; // a tensor declared with require_f32(), converted
     std::ifstream in;
     std::string open_file;
-    for (const auto & [t, i] : order) {
-        const TensorInfo & info = all[i];
+    for (const Declared & d : order) {
+        ggml_tensor * const t    = d.tensor;
+        const size_t        i    = d.index;
+        const TensorInfo &  info = all[i];
         if (info.file != open_file) {
             in = std::ifstream(info.file, std::ios::binary);
             if (!in) throw std::runtime_error("cannot open " + info.file);
             open_file = info.file;
         }
-        char * dst = static_cast<char *>(t->data);
-        if (!host) {
+        const bool convert = t->type != info.type;
+        char * dst = static_cast<char *>(t->data) + d.offset;
+        if (!host || convert) {
             staging.resize(info.size);
             dst = staging.data();
         }
@@ -409,8 +469,12 @@ std::unique_ptr<Weights> ModelLoader::load(ggml_backend_dev_t device) {
         if (!in.read(dst, std::streamsize(info.size))) {
             throw std::runtime_error(where(names_[i]) + ": read failed");
         }
-        if (!host) {
-            ggml_backend_tensor_set(t, dst, 0, info.size);
+        if (convert) {
+            floats.resize(size_t(ggml_nelements(t)));
+            ggml_get_type_traits(info.type)->to_float(dst, floats.data(), int64_t(floats.size()));
+            ggml_backend_tensor_set(t, floats.data(), 0, floats.size() * sizeof(float));
+        } else if (!host) {
+            ggml_backend_tensor_set(t, dst, d.offset, info.size);
         }
     }
     for (const auto & [t, data] : computed_) {

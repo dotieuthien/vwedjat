@@ -151,4 +151,24 @@ int LogMel::compute(const float * audio, size_t n, bool pad_left, std::vector<fl
     return n_frames;
 }
 
+void normalize_per_feature(std::vector<float> & mel, int64_t n_mels) {
+    const int64_t n = int64_t(mel.size()) / n_mels;
+    if (n < 2 || int64_t(mel.size()) != n * n_mels) {
+        throw std::logic_error("normalize_per_feature: " + std::to_string(mel.size()) + " floats are not 2 or more frames of " +
+                               std::to_string(n_mels));
+    }
+    for (int64_t m = 0; m < n_mels; ++m) {
+        double sum = 0.0;
+        for (int64_t t = 0; t < n; ++t) sum += mel[size_t(t * n_mels + m)];
+        const double mean = sum / double(n);
+        double sq = 0.0;
+        for (int64_t t = 0; t < n; ++t) {
+            const double x = mel[size_t(t * n_mels + m)] - mean;
+            sq += x * x;
+        }
+        const double scale = 1.0 / (std::sqrt(sq / double(n - 1)) + 1e-5);
+        for (int64_t t = 0; t < n; ++t) mel[size_t(t * n_mels + m)] = float((mel[size_t(t * n_mels + m)] - mean) * scale);
+    }
+}
+
 } // namespace vwedjat::layers
