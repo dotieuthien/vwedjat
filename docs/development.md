@@ -103,8 +103,9 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
 `arrange()` chooses and orders the ready requests of a `SimpleScheduler`'s step, for a
-scheduler that batches whole requests by shape (Parakeet's encoder takes the requests next
-to the oldest in length); the batch still ends at the first of them that does not fit.
+scheduler that batches whole requests by shape; the batch still ends at the first of them
+that does not fit. Parakeet's encoder takes the requests next to the oldest in length, with
+the functions of `scheduling/padded_batch.hpp`.
 `plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
 step between them (Nemotron's encoder gives each uploaded file the same power of two of
 chunks).
@@ -194,7 +195,8 @@ src/
                               the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
                               positions of a conformer's attention, LSTM cell
-  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
+  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, and
+                              the rules models share: chunked_session.hpp, padded_batch.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
