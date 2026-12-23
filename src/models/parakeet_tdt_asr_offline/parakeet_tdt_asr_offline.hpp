@@ -127,11 +127,6 @@ struct Shared {
 // owns the tensors.
 void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
 
-// Each mel bin of an utterance to zero mean and unit variance over its frames, as NeMo's
-// normalize = per_feature: (x - mean) / (std + 1e-5), the variance over n - 1. mel: n
-// frames of n_mels floats, n >= 2.
-void normalize_per_feature(std::vector<float> & mel, int64_t n_mels);
-
 // The front end for a whole utterance: log-mel frames, normalized per mel bin.
 class Features {
 public:

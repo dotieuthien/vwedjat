@@ -234,6 +234,72 @@ static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
     });
 }
 
+// Declarations that change what a file tensor becomes: stacked on another, converted to
+// float32; and a file of the folder the model does not read.
+static void test_declarations(const std::string & hf_dir, const std::string & st_dir, ggml_backend_dev_t cpu) {
+    {
+        const auto ml = ModelLoader::open(hf_dir);
+        // two [2, 3] projections as one [4, 3]: ggml {3, 4}, the second's rows after the first's
+        ggml_tensor * qp = ml->require_stacked("enc.q_and_pw", {{"enc.q_proj.weight", {3, 2}}, {"conv.pw", {3, 2}}});
+        ml->require("lstm.weight_ih_l0", {2});
+        const auto loaded = ml->load(cpu);
+        CHECK(qp->type == GGML_TYPE_F32 && qp->ne[0] == 3 && qp->ne[1] == 4);
+        const auto v = to_floats(qp);
+        for (int i = 0; i < 12; ++i) CHECK(v[size_t(i)] == float(i % 6));
+        CHECK(loaded->count() == 2); // the stacked tensor is one
+    }
+    CHECK_THROWS("cannot be stacked on", {
+        ModelLoader::open(hf_dir)->require_stacked("x", {{"enc.q_proj.weight", {3, 2}}, {"lstm.weight_ih_l0", {2}}});
+    });
+    CHECK_THROWS("missing tensor 'nope'", {
+        ModelLoader::open(hf_dir)->require_stacked("x", {{"enc.q_proj.weight", {3, 2}}, {"nope", {3, 2}}});
+    });
+    CHECK_THROWS("declared twice", {
+        const auto ml = ModelLoader::open(hf_dir);
+        ml->require("conv.pw", {3, 2});
+        ml->require_stacked("x", {{"enc.q_proj.weight", {3, 2}}, {"conv.pw", {3, 2}}});
+    });
+    {
+        const auto ml = ModelLoader::open(st_dir);
+        ml->require("w", {3, 2});
+        ggml_tensor * h = ml->require_f32("h", {2}); // bfloat16 in the file
+        ml->ignore_prefix("step");
+        const auto loaded = ml->load(cpu);
+        CHECK(h->type == GGML_TYPE_F32);
+        const auto v = to_floats(h);
+        CHECK(v[0] == 1.5f && v[1] == -2.0f);
+    }
+
+    // a second weights file in the folder, which the model has no use for
+    const fs::path extra = fs::path(st_dir) / "scales.safetensors";
+    {
+        const std::string header = R"({"scale":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})";
+        const float one = 1.0f;
+        std::ofstream out(extra, std::ios::binary);
+        const uint64_t n = header.size();
+        for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+        out << header;
+        out.write(reinterpret_cast<const char *>(&one), 4);
+    }
+    auto declare = [](ModelLoader & ml) {
+        ml.require("w", {3, 2});
+        ml.require("h", {2});
+        ml.ignore_prefix("step");
+    };
+    CHECK_THROWS("not used by the model: scale", {
+        const auto ml = ModelLoader::open(st_dir);
+        declare(*ml);
+        ml->load(cpu);
+    });
+    {
+        const auto ml = ModelLoader::open(st_dir);
+        declare(*ml);
+        ml->ignore_file("scales.safetensors");
+        CHECK(ml->load(cpu)->count() == 2);
+    }
+    fs::remove(extra);
+}
+
 // One set of names for both formats: rename(), size-1 dimensions, computed tensors,
 // maps and keys in other JSON files.
 static void test_one_schema(const std::string & hf_dir, const std::string & gguf, ggml_backend_dev_t cpu) {
@@ -327,8 +393,10 @@ int main(int argc, char ** argv) {
     const std::string gguf = write_gguf(dir);
     test_gguf(gguf, cpu);
     test_gguf_errors(gguf, cpu);
-    test_safetensors(write_safetensors(dir / "weights_st"), cpu);
-    test_one_schema(write_hf_style(dir / "weights_hf"), gguf, cpu);
+    const std::string st_dir = write_safetensors(dir / "weights_st"), hf_dir = write_hf_style(dir / "weights_hf");
+    test_safetensors(st_dir, cpu);
+    test_one_schema(hf_dir, gguf, cpu);
+    test_declarations(hf_dir, st_dir, cpu);
     test_devices();
 
     if (const char * path = std::getenv("VWEDJAT_TEST_NEMOTRON")) {

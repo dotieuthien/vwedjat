@@ -294,6 +294,11 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
    - What the reference computes rather than stores (positional encodings, mel filterbanks)
      is computed here too, with `ml.computed(name, shape, data)` for device tensors. If a
      checkpoint also stores it, `ignore_prefix` it and test that the two agree.
+   - A tensor keeps the file's type. `ml.require_f32()` converts one at load, for what a
+     backend only adds, scales or convolves in float32 (biases, norm weights, conv kernels of
+     a bfloat16 checkpoint). `ml.require_stacked()` makes one tensor of projections that read
+     the same input (query, key and value; gate and up), which are then one matrix product.
+     `ml.ignore_file()` leaves out a weights file of the folder the model does not read.
 2. In `src/models/registry.cpp`, declare `load_<name>` and add it to `kModels`.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.

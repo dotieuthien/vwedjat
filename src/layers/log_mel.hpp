@@ -45,4 +45,9 @@ private:
     std::vector<int>                 fb_begin_, fb_end_; // nonzero span of each filter
 };
 
+// Each mel bin of an utterance to zero mean and unit variance over its frames, as NeMo's
+// normalize = per_feature: (x - mean) / (std + 1e-5), the variance over n - 1. mel: n
+// frames of n_mels floats, n >= 2.
+void normalize_per_feature(std::vector<float> & mel, int64_t n_mels);
+
 } // namespace vwedjat::layers

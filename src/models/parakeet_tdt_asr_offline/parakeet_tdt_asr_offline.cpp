@@ -248,26 +248,6 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
     if (device) load_weights(ml, device, s, weights);
 }
 
-void normalize_per_feature(std::vector<float> & mel, int64_t n_mels) {
-    const int64_t n = int64_t(mel.size()) / n_mels;
-    if (n < 2 || int64_t(mel.size()) != n * n_mels) {
-        throw std::logic_error("normalize_per_feature: " + std::to_string(mel.size()) + " floats are not 2 or more frames of " +
-                               std::to_string(n_mels));
-    }
-    for (int64_t m = 0; m < n_mels; ++m) {
-        double sum = 0.0;
-        for (int64_t t = 0; t < n; ++t) sum += mel[size_t(t * n_mels + m)];
-        const double mean = sum / double(n);
-        double sq = 0.0;
-        for (int64_t t = 0; t < n; ++t) {
-            const double x = mel[size_t(t * n_mels + m)] - mean;
-            sq += x * x;
-        }
-        const double scale = 1.0 / (std::sqrt(sq / double(n - 1)) + 1e-5);
-        for (int64_t t = 0; t < n; ++t) mel[size_t(t * n_mels + m)] = float((mel[size_t(t * n_mels + m)] - mean) * scale);
-    }
-}
-
 Features::Features(const Shared & s)
     : p_(s.p),
       log_mel_({s.p.n_fft, s.p.hop_length, s.p.win_length, s.p.n_mels, s.p.preemph, s.p.log_zero_guard, s.p.hann_periodic},
@@ -281,7 +261,7 @@ int64_t Features::compute(const std::vector<float> & pcm, std::vector<float> & m
     if (n < 2) return 0;
     log_mel_.compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel);
     mel.resize(size_t(n) * p_.n_mels);
-    normalize_per_feature(mel, p_.n_mels);
+    layers::normalize_per_feature(mel, p_.n_mels);
     return n;
 }
 
