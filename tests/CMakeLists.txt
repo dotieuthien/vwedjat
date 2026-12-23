@@ -23,10 +23,18 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
     target_link_libraries(test_zipformer PRIVATE vwedjat_serve)
     target_compile_definitions(test_zipformer PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_zerotts "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_zerotts PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zerotts_tts_streaming
+vwedjat_test(test_zerotts_tokenizer)
+target_include_directories(test_zerotts_tokenizer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zerotts_tts_streaming
+target_link_libraries(test_zerotts_tokenizer PRIVATE nlohmann_json::nlohmann_json) # the reference cases
+vwedjat_test(test_text_norm "${CMAKE_CURRENT_SOURCE_DIR}/text_norm_zerotts_vi_cases.jsonl")
+target_include_directories(test_text_norm PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/text_norm
+target_link_libraries(test_text_norm PRIVATE nlohmann_json::nlohmann_json) # the reference cases
 target_include_directories(test_weights PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/model_loader.hpp
 vwedjat_test(test_graph)
 target_include_directories(test_graph PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/graph.hpp
-vwedjat_test(test_layers)
+vwedjat_test(test_layers "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
 vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/cpu.hpp

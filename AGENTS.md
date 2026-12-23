@@ -132,6 +132,17 @@ Causes of wrong results found so far. Add one whenever you find another.
   `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
   can move an encoder output, by a few percent or for one chunk by half, and change a
   borderline word. Float weights do not: compare tensors there.
+- **CUDA rounds otherwise than the CPU**, with float weights too. On RTX 30 and later a float
+  matrix times N vectors is exact for N up to 3 (1e-7 of the largest value), runs on tensor
+  cores in TF32 for N from 4 to 16 (ggml's `mmf` kernel: 7e-4, whatever `NVIDIA_TF32_OVERRIDE`
+  says) and through cuBLAS in TF32 above (3e-4; 3e-7 with `NVIDIA_TF32_OVERRIDE=0`). RoPE
+  angles come from `powf` there and from a running product on the CPU: 2e-4 apart at position
+  1500. On an RTX 3060 ZeroTTS's hidden state is within 5e-4 of the CPU's, its codec 55 dB
+  below the signal, and a sampled code near the edge of two falls on the other side: 8 of 640
+  draws with 1 or 2 requests in a round, 28 with 3 (the depth decoder's graph is then 4 wide)
+  and 42 with 4 or 8, where the global decoder's products are in TF32 too. Compare a GPU with
+  the reference by giving it the reference's frames back (`Backbone::frame(..., forced)`), not by
+  letting it run on.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.

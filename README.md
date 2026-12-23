@@ -72,6 +72,7 @@ Open http://localhost:8080 to upload audio, or record and see the text as you sp
 | [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual |
 | [Streaming Zipformer](https://huggingface.co/dotieuthien/zipformer-streaming-en) (icefall, LibriSpeech) | speech recognition, streaming, English |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) (icefall, LibriSpeech) | speech recognition, whole utterance, English; long audio in chunks |
+| [ZeroTTS](https://huggingface.co/rootonchair/zerotts-vi) (ZeroWeight AI) | text to speech, streaming, Vietnamese |
 | CosyVoice3 | text to speech (in progress) |
 
 The [model list](https://dotieuthien.github.io/vwedjat/docs/models/) has the checkpoints and

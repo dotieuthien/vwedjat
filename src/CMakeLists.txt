@@ -8,6 +8,10 @@ add_library(vwedjat STATIC
     core/safetensors_loader.cpp
 
     layers/mel.cpp
+    layers/codec/moss.cpp
+    layers/text_norm/zerotts_vi.cpp
+    layers/tokenizer/unicode.cpp
+    layers/tokenizer/unicode_data.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
@@ -44,8 +48,26 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/llm.cpp
     models/cosyvoice_3_tts_streaming/flow.cpp
     models/cosyvoice_3_tts_streaming/hift.cpp
+
+    models/zerotts_tts_streaming/zerotts_tts_streaming.cpp
+    models/zerotts_tts_streaming/chunking.cpp
+    models/zerotts_tts_streaming/tokenizer.cpp
+    models/zerotts_tts_streaming/backbone.cpp
+    models/zerotts_tts_streaming/text_encoder.cpp
+    models/zerotts_tts_streaming/global_decoder.cpp
+    models/zerotts_tts_streaming/depth_decoder.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
+
+# the acronyms layers/text_norm/zerotts_vi reads out, embedded in the library
+set(zerotts_vi_abbreviations_txt ${CMAKE_CURRENT_SOURCE_DIR}/layers/text_norm/zerotts_vi_abbreviations.txt)
+set(zerotts_vi_abbreviations_cpp ${CMAKE_CURRENT_BINARY_DIR}/text_norm_zerotts_vi_abbreviations.cpp)
+add_custom_command(OUTPUT ${zerotts_vi_abbreviations_cpp}
+    COMMAND ${CMAKE_COMMAND} -DIN=${zerotts_vi_abbreviations_txt} -DOUT=${zerotts_vi_abbreviations_cpp} -DNAME=vwedjat_text_norm_zerotts_vi_abbreviations
+            -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+    DEPENDS ${zerotts_vi_abbreviations_txt} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
+    COMMENT "Embedding the Vietnamese acronyms")
+target_sources(vwedjat PRIVATE ${zerotts_vi_abbreviations_cpp})
 
 find_package(Threads REQUIRED)
 target_include_directories(vwedjat

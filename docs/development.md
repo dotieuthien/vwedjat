@@ -136,6 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `layers/text_norm/zerotts_vi.cpp`, `chunking.cpp`, `tokenizer.cpp`, `backbone.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -155,6 +156,36 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **ZeroTTS:** one GGUF, written by `tools/convert/zerotts_to_gguf.py` from the parts the model is
+  published in: the backbone of [zeroweight-ai/ZeroTTS-GGUF](https://huggingface.co/zeroweight-ai/ZeroTTS-GGUF)
+  (its keys, names and bytes unchanged), that repo's `tokenizer.json`, the voices of
+  [zeroweight-ai/ZeroTTS](https://huggingface.co/zeroweight-ai/ZeroTTS) (the GGUF repo's `maichi` is an older set of latents),
+  and the decoder of its codec from
+  [OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano](https://huggingface.co/OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano).
+  The published GGUF alone is the backbone: `inspect` describes it, and it is refused with its weights.
+  `preprocessing` first speaks the written forms out (`layers/text_norm/zerotts_vi.cpp`: dates, clock times, numbers,
+  the acronyms of `zerotts_vi_abbreviations.txt`, which is embedded in the library), then cuts the text into
+  segments and tokenizes them.
+  A segment of text is a decode loop of its own in `tts_engine` (one frame of 16 codes a step); a
+  long text is several segments in one request, with frames of the codec's silence between them.
+  The first segment's text is encoded in the request's prefill, and its first frame is decoded in
+  that round; a later one in the decode step after the segment before it, whose caches it takes
+  over. The segments that start in a round
+  are begun together: their texts go through the text encoder in one pass, each attending to
+  its own tokens, and their `<soa>` through the global decoder in one step. A voice of the checkpoint is
+  run through the global decoder the first time it is used and its positions are copied into a slot's
+  caches after: they attend to each other and to nothing of the request.
+  The requests of a round go through the weights together: a frame costs the reading of the
+  weights (the depth decoder's 17 times, the global decoder's once), not the arithmetic, so a
+  matrix times the vectors of 8 requests takes the time of one. The depth decoder decodes their
+  frames in one graph per depth; the global decoder steps them in one graph, each request
+  attending to its own caches. The vocoder decodes the chunks of its batch in one graph as well:
+  the products with the codec's weights take the tokens of every chunk, and each chunk attends to
+  the ring of its own slot; a call of the codec costs more than the frames it decodes, and the
+  chunks share it. A request's caches hold a segment of up to 30 s (some 50 MB, and 30 MB more
+  in the codec), and are allocated when a request first runs in a slot: the model refuses limits
+  whose slots would not all fit in the device's free memory (`check_stages_fit()`), and names the
+  `--tts.engine.max_slots` that does.
 
 ## Layout
 
@@ -174,6 +205,11 @@ src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
   layers/                     blocks shared by models: mel filterbank
+    codec/                    audio codecs, a file named after each: moss (MOSS audio tokenizer: its decoder, codes -> PCM)
+    text_norm/                written text -> the words a speaker says, a file named after the model whose rules they are:
+                              zerotts_vi (Vietnamese; its acronym list is embedded in the library)
+    tokenizer/                what tokenizers and text rules are written with: unicode (UTF-8, NFC, the character
+                              classes of Python and of Hugging Face tokenizers; unicode_data.cpp is generated)
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -187,6 +223,7 @@ src/
       <network>.cpp           one file per network
 tools/cli/                    the vwedjat command: serve, bench, inspect, devices
 tools/convert/                checkpoint converters (Python)
+tools/unicode/                gen_unicode_data.py writes src/layers/tokenizer/unicode_data.cpp (checked in; a build does not run it)
 benchmarks/                   accuracy and capacity of a running server over HTTP (Python):
                               datasets, WER, load modes, report; test_benchmarks.py
 tests/                        scheduler, pipeline (threaded), model loading, graphs, layers, CPU count, WAV, metrics, downloads
@@ -276,7 +313,11 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.
 
-When two models share a block (attention, conformer, conv), move it to `src/layers/`.
+When two models share a block (attention, conformer, conv), move it to `src/layers/`; an audio codec
+goes to `src/layers/codec/`, in a file named after it (`moss.cpp`), a text normalizer to `src/layers/text_norm/`,
+in a file named after the model whose rules it follows and the language (`zerotts_vi.cpp`), and what tokenizers and text
+rules need of Unicode is in `src/layers/tokenizer/unicode.hpp`: use it rather than `<cctype>` or `<regex>`, whose
+classes are not those a model was trained with.
 The pipeline, Client and server need no change for a new model.
 
 ## Customize a scheduler
