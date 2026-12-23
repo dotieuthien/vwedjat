@@ -114,7 +114,7 @@ in a batch).
 A stage that computes a batch padded to its longest request has its `order_tail()` and
 `fits()` in `scheduling/padded_batch.hpp`: the requests closest in length to the oldest first,
 and one joins while the padded batch stays within `max_batch_units` and the call gives no fewer
-real units for its time. Parakeet's encoder calls them.
+real units for its time. Parakeet's and Cohere's encoders call them.
 
 A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
@@ -142,6 +142,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `encoder.cpp`, `decoder.cpp` |
 | Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `encoder.cpp`, `decoder.cpp` |
+| Cohere Transcribe 2 nano (`cohere-transcribe-2-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [omni] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -160,6 +161,15 @@ always among them (`order_tail()`, `fits()`), so that little of a call is paddin
 predicts with each token how many frames it spans, and the greedy search moves on by that many;
 predictor and joint network run as one graph a round.
 
+Cohere Transcribe 2 also takes whole utterances, batched by length in the same way, but its
+decoder is an autoregressive Transformer that attends to the encoder's frames. A request joins
+the decoder with its frames and the prompt in one pass, then takes a step of the greedy search
+with every other request being transcribed, a token each, and leaves when its transcript ends.
+The keys and values of its tokens and frames stay on the device in its slot. A step's graph
+depends only on the slots in use and on how many tokens and frames the attention reads, both
+rounded up, so few graphs come up and they are kept. The prompt is fixed: the model detects the
+language and transcribes verbatim, with punctuation.
+
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
   [nvidia/nemotron-3.5-asr-streaming-0.6b](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b).
@@ -176,6 +186,11 @@ Checkpoints:
 - **Parakeet TDT, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
   configs (`ParakeetForTDT`). Every weight matches the GGUF's within Q8_0 rounding
   (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
+- **Cohere Transcribe 2, safetensors:** the `model.safetensors` (bfloat16) of
+  [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+  with its configs and `tokenizer.json`; there is no GGUF for it here. The weights of the matrix
+  products stay in bfloat16. The heads that time words (`aux_ctc.*`) and `fp8_scales.safetensors`
+  are not read.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout

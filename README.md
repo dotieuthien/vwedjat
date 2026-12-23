@@ -34,8 +34,8 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 |---|---|---|
 | [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | Streaming ASR · multilingual | [Available](https://dotieuthien.github.io/vwedjat/docs/models/nemotron/) |
 | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | Offline ASR · 25 European languages | Available |
+| [Cohere Transcribe 2 nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | Offline ASR · 14 languages | [Available](https://dotieuthien.github.io/vwedjat/docs/models/cohere-transcribe-2/) |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) | Offline ASR · English | [Available](https://dotieuthien.github.io/vwedjat/docs/models/zipformer/) |
-| Cohere Transcribe 2 | ASR | Planned |
 | CosyVoice3 | Text to speech | In development |
 | ZeroTTS | Text to speech | Planned |
 | Moshi | Full-duplex speech | Planned |
