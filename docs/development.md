@@ -136,7 +136,7 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
-| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `layers/text_norm/zerotts_vi.cpp`, `chunking.cpp`, `tokenizer.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
+| ZeroTTS (`zerotts-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `layers/text_norm/zerotts_vi.cpp`, `chunking.cpp`, `tokenizer.cpp`, `backbone.cpp`, `text_encoder.cpp`, `global_decoder.cpp`, `depth_decoder.cpp`, `layers/codec/moss.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
