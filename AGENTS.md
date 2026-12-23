@@ -40,6 +40,10 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   `VWEDJAT_TEST_PARAKEET_TEXT` and `VWEDJAT_TEST_PARAKEET_DEVICE`, with the files of
   `nvidia/parakeet-tdt-0.6b-v3`.
 
+  Cohere Transcribe 2 has only a safetensors folder (`CohereLabs/cohere-transcribe-2.0-nano`):
+  `VWEDJAT_TEST_COHERE` (the folder), `VWEDJAT_TEST_COHERE_WAV` (up to 35 s),
+  `VWEDJAT_TEST_COHERE_TEXT` and `VWEDJAT_TEST_COHERE_DEVICE`.
+
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,

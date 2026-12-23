@@ -332,6 +332,55 @@ int main(int argc, char ** argv) {
     })";
     check_parakeet(*load_model(parakeet_st, header_only));
 
+    // Cohere Transcribe 2: a folder with transformers' configs
+    {
+        const std::string cohere_st = write_safetensors_dir(dir / "cohere_st", R"({
+            "model_type": "cohere_asr_v2", "eos_token_id": 3, "decoder_start_token_id": 13764,
+            "encoder_config": {"model_type": "cohere_asr_v2_encoder", "num_hidden_layers": 24, "hidden_size": 768,
+                               "subsampling_factor": 8},
+            "decoder_config": {"model_type": "cohere_asr_v2_decoder", "num_hidden_layers": 4, "hidden_size": 1024,
+                               "vocab_size": 16384}
+        })");
+        std::ofstream(fs::path(cohere_st) / "processor_config.json") << R"({
+            "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
+        })";
+        const auto m = load_model(cohere_st, header_only);
+        CHECK(std::string(m->arch()) == "cohere-transcribe-2-asr-offline");
+        CHECK(m->task() == Task::ASR);
+        CHECK(m->sample_rate() == 16000);
+        const PipelineConfig config = m->pipeline_config();
+        CHECK(config.stages.size() == 3);
+        CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
+        CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
+        CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
+        CHECK(scheduler_names(*m) == (std::vector<std::string>{"cohere_transcribe_2_features_simple_scheduler",
+                                                               "cohere_transcribe_2_encoder_simple_scheduler",
+                                                               "cohere_transcribe_2_decoder_omni_scheduler"}));
+        CHECK(m->capabilities().transcription && !m->capabilities().realtime && !m->capabilities().speech); // waits for whole utterances
+        CHECK(config.audio_chunking.enabled); // the server splits long uploads into utterances
+        CHECK(config.stages[0].params.max_batch_units == 16 * 30 * 16000);
+        CHECK(config.stages[1].params.max_batch_units == 240 * 100 * 128); // 240 s of padded mel frames
+        // The decoder's step takes a token of every request it holds and, whole, the encoder
+        // frames of each new one: 30 s are 375 frames of 1024 floats.
+        {
+            CHECK(config.stages[2].params.max_batch_size == config.stages[2].params.max_slots);
+            const auto d = stage_scheduler(*m, config.stages[2]);
+            const int64_t frames = 375 * 1024;
+            const RequestId a = d->submit();
+            d->push_input(a, frames, /*close =*/ true);
+            ScheduleBatch batch;
+            CHECK(d->next_batch(batch));
+            CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill && batch.items[0].n_units == frames);
+            d->commit(batch);
+            for (int i = 0; i < 20; ++i) d->push_input(d->submit(), frames, /*close =*/ true);
+            CHECK(d->next_batch(batch));
+            CHECK(batch.items.size() == 21);
+            CHECK(batch.items[0].id == a && batch.items[0].phase == Phase::Decode);
+            for (size_t i = 1; i < batch.items.size(); ++i) CHECK(batch.items[i].n_units == frames);
+        }
+        PipelineRunner runner(*m);      // every stage gets a model runner
+    }
+
     // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
     // encoder.causal picks the streaming or the offline model
     auto zipformer_config = [](bool causal) {

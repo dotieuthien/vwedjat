@@ -36,6 +36,10 @@ add_library(vwedjat STATIC
     models/parakeet_tdt_asr_offline/encoder.cpp
     models/parakeet_tdt_asr_offline/decoder.cpp
 
+    models/cohere_transcribe_2_asr_offline/cohere_transcribe_2_asr_offline.cpp
+    models/cohere_transcribe_2_asr_offline/encoder.cpp
+    models/cohere_transcribe_2_asr_offline/decoder.cpp
+
     models/zipformer_asr_streaming/zipformer_asr_streaming.cpp
     models/zipformer_asr_streaming/fbank.cpp
     models/zipformer_asr_streaming/encoder.cpp

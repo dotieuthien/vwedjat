@@ -71,6 +71,7 @@ Open http://localhost:8080 to upload audio, or record and see the text as you sp
 |---|---|
 | [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | speech recognition, streaming, multilingual |
 | [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | speech recognition, whole utterance, 25 European languages; long audio in chunks |
+| [Cohere Transcribe 2 nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) | speech recognition, whole utterance, 14 languages; long audio in chunks |
 | [Streaming Zipformer](https://huggingface.co/dotieuthien/zipformer-streaming-en) (icefall, LibriSpeech) | speech recognition, streaming, English |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) (icefall, LibriSpeech) | speech recognition, whole utterance, English; long audio in chunks |
 | CosyVoice3 | text to speech (in progress) |

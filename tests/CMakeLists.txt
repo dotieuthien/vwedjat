@@ -23,6 +23,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_parakeet PRIVATE vwedjat_serve)
     target_compile_definitions(test_parakeet PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_cohere "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_cohere PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/cohere_transcribe_2_asr_offline
+if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
+    target_link_libraries(test_cohere PRIVATE vwedjat_serve)
+    target_compile_definitions(test_cohere PRIVATE VWEDJAT_TEST_HAS_WAV)
+endif()
 vwedjat_test(test_zipformer)
 target_include_directories(test_zipformer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zipformer_asr_offline
 if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions
