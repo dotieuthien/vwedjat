@@ -5,8 +5,9 @@
 // positions, and an autoregressive Transformer decoder that attends to its frames.
 //
 // Loads the safetensors folder of the Hugging Face repo (transformers'
-// CohereAsrV2ForConditionalGeneration; the tensors keep their NeMo names there).
-// TODO: a GGUF of the model.
+// CohereAsrV2ForConditionalGeneration; the tensors keep their NeMo names there), or the GGUF
+// that tools/convert/cohere_transcribe_to_gguf.py makes of it: the same tensor names, and the
+// keys below. The GGUFs made for other runtimes use other schemas and do not load.
 //
 // Pipeline:  features [simple] -> encoder [simple] -> decoder [omni]
 //   features  PCM of a request -> log-mel frames, normalized per mel bin (CPU)
@@ -45,57 +46,58 @@ namespace cohere_transcribe_2_asr_offline {
 namespace {
 
 //
-// hparams (config.json and its neighbours in the model folder)
+// hparams: the keys of our GGUF, which the converter writes, and config.json and its
+// neighbours in the model folder
 //
 
-const Key kArch        {nullptr, "model_type"};
-const Key kSampleRate  {nullptr, "processor_config.json:feature_extractor.sampling_rate"};
-const Key kMels        {nullptr, "processor_config.json:feature_extractor.feature_size"};
-const Key kFft         {nullptr, "processor_config.json:feature_extractor.n_fft"};
-const Key kWinLength   {nullptr, "processor_config.json:feature_extractor.win_length"};
-const Key kHopLength   {nullptr, "processor_config.json:feature_extractor.hop_length"};
-const Key kPreemph     {nullptr, "processor_config.json:feature_extractor.preemphasis"};
-const Key kMaxClip     {nullptr, "processor_config.json:feature_extractor.max_audio_clip_s"};
-const Key kLayers      {nullptr, "encoder_config.num_hidden_layers"};
-const Key kEmbd        {nullptr, "encoder_config.hidden_size"};
-const Key kHeads       {nullptr, "encoder_config.num_attention_heads"};
-const Key kFf          {nullptr, "encoder_config.intermediate_size"};
-const Key kAct         {nullptr, "encoder_config.hidden_act"};
-const Key kSubAct      {nullptr, "encoder_config.subsampling_act"};
-const Key kConvKernel  {nullptr, "encoder_config.conv_kernel_size"};
-const Key kSubsampling {nullptr, "encoder_config.subsampling_factor"};
-const Key kSubChannels {nullptr, "encoder_config.subsampling_conv_channels"};
-const Key kSubKernel   {nullptr, "encoder_config.subsampling_conv_kernel_size"};
-const Key kSubStride   {nullptr, "encoder_config.subsampling_conv_stride"};
-const Key kEncMels     {nullptr, "encoder_config.num_mel_bins"};
-const Key kAttBias     {nullptr, "encoder_config.attention_bias"};
-const Key kOutBias     {nullptr, "encoder_config.attention_output_bias"};
-const Key kMlpBias     {nullptr, "encoder_config.mlp_bias"};
-const Key kConvBias    {nullptr, "encoder_config.convolution_bias"};
-const Key kQkNorm      {nullptr, "encoder_config.qk_norm"};
-const Key kFfScale     {nullptr, "encoder_config.feed_forward_residual_scale"};
-const Key kRmsEps      {nullptr, "encoder_config.rms_norm_eps"};
-const Key kRopeType    {nullptr, "encoder_config.rope_parameters.rope_type"};
-const Key kRopeTheta   {nullptr, "encoder_config.rope_parameters.rope_theta"};
-const Key kVocab       {nullptr, "decoder_config.vocab_size"};
-const Key kDecLayers   {nullptr, "decoder_config.num_hidden_layers"};
-const Key kDecEmbd     {nullptr, "decoder_config.hidden_size"};
-const Key kDecHeads    {nullptr, "decoder_config.num_attention_heads"};
-const Key kDecKvHeads  {nullptr, "decoder_config.num_key_value_heads"};
-const Key kDecHeadDim  {nullptr, "decoder_config.head_dim"};
-const Key kDecFf       {nullptr, "decoder_config.intermediate_size"};
-const Key kDecAct      {nullptr, "decoder_config.hidden_act"};
-const Key kDecAttBias  {nullptr, "decoder_config.attention_bias"};
-const Key kDecMlpBias  {nullptr, "decoder_config.mlp_bias"};
-const Key kDecRmsEps   {nullptr, "decoder_config.rms_norm_eps"};
-const Key kDecRopeType {nullptr, "decoder_config.rope_parameters.rope_type"};
-const Key kDecRopeTheta{nullptr, "decoder_config.rope_parameters.rope_theta"};
-const Key kDecEncEmbd  {nullptr, "decoder_config.encoder_hidden_size"};
-const Key kEos         {nullptr, "eos_token_id"};
-const Key kStart       {nullptr, "decoder_start_token_id"};
-const Key kTied        {nullptr, "tie_word_embeddings"};
-const Key kMaxLength   {nullptr, "generation_config.json:max_length"};
-const Key kTokVocab    {nullptr, "tokenizer.json:model.vocab"};
+const Key kArch         {"general.architecture",                                     "model_type"};
+const Key kSampleRate   {"cohere-transcribe-2.features.sampling_rate",               "processor_config.json:feature_extractor.sampling_rate"};
+const Key kMels         {"cohere-transcribe-2.features.feature_size",                "processor_config.json:feature_extractor.feature_size"};
+const Key kFft          {"cohere-transcribe-2.features.n_fft",                       "processor_config.json:feature_extractor.n_fft"};
+const Key kWinLength    {"cohere-transcribe-2.features.win_length",                  "processor_config.json:feature_extractor.win_length"};
+const Key kHopLength    {"cohere-transcribe-2.features.hop_length",                  "processor_config.json:feature_extractor.hop_length"};
+const Key kPreemph      {"cohere-transcribe-2.features.preemphasis",                 "processor_config.json:feature_extractor.preemphasis"};
+const Key kMaxClip      {"cohere-transcribe-2.features.max_audio_clip_s",            "processor_config.json:feature_extractor.max_audio_clip_s"};
+const Key kLayers       {"cohere-transcribe-2.encoder.num_hidden_layers",            "encoder_config.num_hidden_layers"};
+const Key kEmbd         {"cohere-transcribe-2.encoder.hidden_size",                  "encoder_config.hidden_size"};
+const Key kHeads        {"cohere-transcribe-2.encoder.num_attention_heads",          "encoder_config.num_attention_heads"};
+const Key kFf           {"cohere-transcribe-2.encoder.intermediate_size",            "encoder_config.intermediate_size"};
+const Key kAct          {"cohere-transcribe-2.encoder.hidden_act",                   "encoder_config.hidden_act"};
+const Key kSubAct       {"cohere-transcribe-2.encoder.subsampling_act",              "encoder_config.subsampling_act"};
+const Key kConvKernel   {"cohere-transcribe-2.encoder.conv_kernel_size",             "encoder_config.conv_kernel_size"};
+const Key kSubsampling  {"cohere-transcribe-2.encoder.subsampling_factor",           "encoder_config.subsampling_factor"};
+const Key kSubChannels  {"cohere-transcribe-2.encoder.subsampling_conv_channels",    "encoder_config.subsampling_conv_channels"};
+const Key kSubKernel    {"cohere-transcribe-2.encoder.subsampling_conv_kernel_size", "encoder_config.subsampling_conv_kernel_size"};
+const Key kSubStride    {"cohere-transcribe-2.encoder.subsampling_conv_stride",      "encoder_config.subsampling_conv_stride"};
+const Key kEncMels      {"cohere-transcribe-2.encoder.num_mel_bins",                 "encoder_config.num_mel_bins"};
+const Key kAttBias      {"cohere-transcribe-2.encoder.attention_bias",               "encoder_config.attention_bias"};
+const Key kOutBias      {"cohere-transcribe-2.encoder.attention_output_bias",        "encoder_config.attention_output_bias"};
+const Key kMlpBias      {"cohere-transcribe-2.encoder.mlp_bias",                     "encoder_config.mlp_bias"};
+const Key kConvBias     {"cohere-transcribe-2.encoder.convolution_bias",             "encoder_config.convolution_bias"};
+const Key kQkNorm       {"cohere-transcribe-2.encoder.qk_norm",                      "encoder_config.qk_norm"};
+const Key kFfScale      {"cohere-transcribe-2.encoder.feed_forward_residual_scale",  "encoder_config.feed_forward_residual_scale"};
+const Key kRmsEps       {"cohere-transcribe-2.encoder.rms_norm_eps",                 "encoder_config.rms_norm_eps"};
+const Key kRopeType     {"cohere-transcribe-2.encoder.rope_type",                    "encoder_config.rope_parameters.rope_type"};
+const Key kRopeTheta    {"cohere-transcribe-2.encoder.rope_theta",                   "encoder_config.rope_parameters.rope_theta"};
+const Key kVocab        {"cohere-transcribe-2.decoder.vocab_size",                   "decoder_config.vocab_size"};
+const Key kDecLayers    {"cohere-transcribe-2.decoder.num_hidden_layers",            "decoder_config.num_hidden_layers"};
+const Key kDecEmbd      {"cohere-transcribe-2.decoder.hidden_size",                  "decoder_config.hidden_size"};
+const Key kDecHeads     {"cohere-transcribe-2.decoder.num_attention_heads",          "decoder_config.num_attention_heads"};
+const Key kDecKvHeads   {"cohere-transcribe-2.decoder.num_key_value_heads",          "decoder_config.num_key_value_heads"};
+const Key kDecHeadDim   {"cohere-transcribe-2.decoder.head_dim",                     "decoder_config.head_dim"};
+const Key kDecFf        {"cohere-transcribe-2.decoder.intermediate_size",            "decoder_config.intermediate_size"};
+const Key kDecAct       {"cohere-transcribe-2.decoder.hidden_act",                   "decoder_config.hidden_act"};
+const Key kDecAttBias   {"cohere-transcribe-2.decoder.attention_bias",               "decoder_config.attention_bias"};
+const Key kDecMlpBias   {"cohere-transcribe-2.decoder.mlp_bias",                     "decoder_config.mlp_bias"};
+const Key kDecRmsEps    {"cohere-transcribe-2.decoder.rms_norm_eps",                 "decoder_config.rms_norm_eps"};
+const Key kDecRopeType  {"cohere-transcribe-2.decoder.rope_type",                    "decoder_config.rope_parameters.rope_type"};
+const Key kDecRopeTheta {"cohere-transcribe-2.decoder.rope_theta",                   "decoder_config.rope_parameters.rope_theta"};
+const Key kDecEncEmbd   {"cohere-transcribe-2.decoder.encoder_hidden_size",          "decoder_config.encoder_hidden_size"};
+const Key kEos          {"cohere-transcribe-2.eos_token_id",                         "eos_token_id"};
+const Key kStart        {"cohere-transcribe-2.decoder_start_token_id",               "decoder_start_token_id"};
+const Key kTied         {"cohere-transcribe-2.tie_word_embeddings",                  "tie_word_embeddings"};
+const Key kMaxLength    {"cohere-transcribe-2.generation.max_length",                "generation_config.json:max_length"};
+const Key kTokVocab     {"cohere-transcribe-2.tokenizer.vocab",                      "tokenizer.json:model.vocab"};
 
 // The decoder's prompt after its start token: the context is empty, the transcript has
 // punctuation and capitals, keeps what was said as it was said, and the model names the
@@ -103,7 +105,13 @@ const Key kTokVocab    {nullptr, "tokenizer.json:model.vocab"};
 const char * const kPrompt[] = {"<|startofcontext|>", "<|startoftranscript|>", "<|pnc|>", "<|verbatim|>", "<|unklang|>"};
 
 bool matches(const ModelLoader & ml) {
-    return ml.format() == Format::Safetensors && ml.get_str(kArch, "") == "cohere_asr_v2";
+    // llama.cpp's GGUFs of the model say cohere_asr_v2 too, over other keys and tensors
+    return ml.get_str(kArch, "") == (ml.format() == Format::GGUF ? "cohere-transcribe-2" : "cohere_asr_v2");
+}
+
+// the key as the checkpoint at hand spells it, for messages
+std::string name_in(const ModelLoader & ml, const Key & key) {
+    return ml.format() == Format::GGUF ? key.gguf : key.hf;
 }
 
 // What the pipeline needs. The hparams that only shape the weights are optional
@@ -162,21 +170,21 @@ void check_supported(const ModelLoader & ml, const Params & p) {
         refuse("only the default rotary positions are supported");
     }
     if (ml.get_bool(kAttBias, false) || ml.get_bool(kDecAttBias, false)) refuse("attention biases are not supported");
-    if (!ml.get_bool(kOutBias, true)) refuse(std::string(kOutBias.hf) + " = false is not supported");
-    if (!ml.get_bool(kMlpBias, true)) refuse(std::string(kMlpBias.hf) + " = false is not supported");
-    if (ml.get_bool(kDecMlpBias, false)) refuse(std::string(kDecMlpBias.hf) + " = true is not supported");
-    if (!ml.get_bool(kConvBias, true)) refuse(std::string(kConvBias.hf) + " = false is not supported");
-    if (!ml.get_bool(kQkNorm, true)) refuse(std::string(kQkNorm.hf) + " = false is not supported");
-    if (ml.get_f32(kFfScale, 0.5f) != 0.5f) refuse(std::string(kFfScale.hf) + " must be 0.5");
+    if (!ml.get_bool(kOutBias, true)) refuse(name_in(ml, kOutBias) + " = false is not supported");
+    if (!ml.get_bool(kMlpBias, true)) refuse(name_in(ml, kMlpBias) + " = false is not supported");
+    if (ml.get_bool(kDecMlpBias, false)) refuse(name_in(ml, kDecMlpBias) + " = true is not supported");
+    if (!ml.get_bool(kConvBias, true)) refuse(name_in(ml, kConvBias) + " = false is not supported");
+    if (!ml.get_bool(kQkNorm, true)) refuse(name_in(ml, kQkNorm) + " = false is not supported");
+    if (ml.get_f32(kFfScale, 0.5f) != 0.5f) refuse(name_in(ml, kFfScale) + " must be 0.5");
     if (!ml.get_bool(kTied, true)) refuse("an output projection of its own (tie_word_embeddings = false) is not supported");
     if (ml.get_u32(kSubKernel, 3) != 3 || ml.get_u32(kSubStride, 2) != 2) refuse("subsampling convs must be 3x3, stride 2");
     if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
     if (ml.get_u32(kEncMels, p.n_mels) != p.n_mels) {
-        refuse(std::string(kEncMels.hf) + " = " + std::to_string(ml.get_u32(kEncMels, 0)) + ", the feature extractor makes " +
+        refuse(name_in(ml, kEncMels) + " = " + std::to_string(ml.get_u32(kEncMels, 0)) + ", the feature extractor makes " +
                std::to_string(p.n_mels));
     }
     if (ml.get_u32(kDecEncEmbd, p.n_embd) != p.n_embd) {
-        refuse(std::string(kDecEncEmbd.hf) + " = " + std::to_string(ml.get_u32(kDecEncEmbd, 0)) + ", the encoder's width is " +
+        refuse(name_in(ml, kDecEncEmbd) + " = " + std::to_string(ml.get_u32(kDecEncEmbd, 0)) + ", the encoder's width is " +
                std::to_string(p.n_embd));
     }
 
@@ -187,22 +195,22 @@ void check_supported(const ModelLoader & ml, const Params & p) {
         {&kMaxClip, p.max_mel_frames},
     };
     for (const auto & [key, value] : needed) {
-        if (value == 0) refuse(std::string("missing hparam ") + key->hf);
+        if (value == 0) refuse("missing hparam " + name_in(ml, *key));
     }
     if (p.rope_theta <= 0.0f || p.dec_rope_theta <= 0.0f || p.rms_eps <= 0.0f || p.dec_rms_eps <= 0.0f) {
         refuse("rope_theta and rms_norm_eps of the encoder and the decoder must be positive");
     }
     if (p.n_embd % p.n_head != 0 || (p.n_embd / p.n_head) % 2 != 0) {
-        refuse(std::string(kEmbd.hf) + " = " + std::to_string(p.n_embd) + " does not give " + std::to_string(p.n_head) +
+        refuse(name_in(ml, kEmbd) + " = " + std::to_string(p.n_embd) + " does not give " + std::to_string(p.n_head) +
                " heads of an even size");
     }
     if (p.dec_head % p.dec_kv_head != 0 || p.dec_head_dim % 2 != 0) {
         refuse(std::to_string(p.dec_head) + " decoder heads of " + std::to_string(p.dec_head_dim) + " over " +
                std::to_string(p.dec_kv_head) + " key/value heads: the heads must be a multiple, their size even");
     }
-    if (p.conv_kernel % 2 != 1) refuse(std::string(kConvKernel.hf) + " = " + std::to_string(p.conv_kernel) + " is not odd");
+    if (p.conv_kernel % 2 != 1) refuse(name_in(ml, kConvKernel) + " = " + std::to_string(p.conv_kernel) + " is not odd");
     if (p.max_length <= std::size(kPrompt) + 1) {
-        refuse(std::string(kMaxLength.hf) + " = " + std::to_string(p.max_length) + " leaves no room after the prompt");
+        refuse(name_in(ml, kMaxLength) + " = " + std::to_string(p.max_length) + " leaves no room after the prompt");
     }
 }
 
@@ -213,7 +221,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
     s.vocab = ml.get_str_array(kTokVocab);
     if (s.vocab.size() != s.p.vocab_size) {
         throw std::runtime_error("cohere-transcribe-2-asr-offline: " + ml.path() + ": tokenizer has " + std::to_string(s.vocab.size()) +
-                                 " pieces, " + kVocab.hf + " = " + std::to_string(s.p.vocab_size));
+                                 " pieces, " + name_in(ml, kVocab) + " = " + std::to_string(s.p.vocab_size));
     }
     for (const char * piece : kPrompt) {
         const auto it = std::find(s.vocab.begin(), s.vocab.end(), piece);

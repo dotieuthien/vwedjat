@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -49,9 +50,9 @@ FeedForward declare_ff(ModelLoader & ml, const std::string & pre, int64_t d, int
 } // namespace
 
 // Tensor names are the checkpoint's (NeMo module paths). The weights of the matrix products
-// stay in the file's type (bfloat16 in Cohere's checkpoints), which halves their memory and
-// the time of the products; what is added, scaled or convolved is float32, as those
-// operations need.
+// stay in the file's type: bfloat16 in Cohere's checkpoints, which halves their memory and the
+// time of the products, or a GGUF's Q8_0. What is added, scaled or convolved is float32, as
+// those operations need.
 EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     const int64_t d = p.n_embd, ff = p.n_ff, c = p.sub_channels, dk = d / p.n_head;
     EncoderWeights w;
@@ -187,6 +188,18 @@ void scale_in_place(ggml_tensor * t, float factor) {
         for (float & v : x) v *= factor;
         ggml_fp32_to_bf16_row_ref(x.data(), raw.data(), int64_t(n));
         ggml_backend_tensor_set(t, raw.data(), 0, ggml_nbytes(t));
+    } else if (t->type == GGML_TYPE_Q8_0) {
+        // a block is its step, a float16, and 32 multiples of it
+        const size_t      block = ggml_type_size(t->type);
+        std::vector<char> raw(ggml_nbytes(t));
+        ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
+        for (size_t at = 0; at < raw.size(); at += block) {
+            ggml_fp16_t step;
+            std::memcpy(&step, raw.data() + at, sizeof(step));
+            step = ggml_fp32_to_fp16(ggml_fp16_to_fp32(step) * factor);
+            std::memcpy(raw.data() + at, &step, sizeof(step));
+        }
+        ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
     } else {
         throw std::logic_error(std::string("cohere-transcribe-2-asr-offline: cannot scale a ") + ggml_type_name(t->type) + " tensor");
     }
@@ -196,7 +209,8 @@ void scale_in_place(ggml_tensor * t, float factor) {
 
 // A conformer block adds half of each feed-forward's output. Half is a power of two, so
 // halving the last projection's weights and bias gives the same sums, exactly, in any float
-// type, and the graph has no scaling left.
+// type, and the graph has no scaling left. The step of a Q8_0 block of very small weights is a
+// subnormal float16 and may round, by less than the quantization did.
 void EncoderWeights::fold_half_steps() {
     for (ConformerLayer & L : layers) {
         for (FeedForward * f : {&L.ff1, &L.ff2}) {

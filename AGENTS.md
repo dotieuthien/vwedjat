@@ -40,9 +40,10 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   `VWEDJAT_TEST_PARAKEET_TEXT` and `VWEDJAT_TEST_PARAKEET_DEVICE`, with the files of
   `nvidia/parakeet-tdt-0.6b-v3`.
 
-  Cohere Transcribe 2 has only a safetensors folder (`CohereLabs/cohere-transcribe-2.0-nano`):
-  `VWEDJAT_TEST_COHERE` (the folder), `VWEDJAT_TEST_COHERE_WAV` (up to 35 s),
-  `VWEDJAT_TEST_COHERE_TEXT` and `VWEDJAT_TEST_COHERE_DEVICE`.
+  Cohere Transcribe 2 is published as a safetensors folder (`CohereLabs/cohere-transcribe-2.0-nano`);
+  `tools/convert/cohere_transcribe_to_gguf.py` makes the GGUF. `VWEDJAT_TEST_COHERE` (the folder or
+  the `.gguf`), `VWEDJAT_TEST_COHERE_WAV` (up to 35 s), `VWEDJAT_TEST_COHERE_TEXT` and
+  `VWEDJAT_TEST_COHERE_DEVICE`; `VWEDJAT_TEST_COHERE_GGUF` besides the folder compares the weights.
 
 ## Conventions
 

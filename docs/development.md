@@ -186,9 +186,14 @@ Checkpoints:
   (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
 - **Cohere Transcribe 2, safetensors:** the `model.safetensors` (bfloat16) of
   [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
-  with its configs and `tokenizer.json`; there is no GGUF for it here. The weights of the matrix
-  products stay in bfloat16. The heads that time words (`aux_ctc.*`) and `fp8_scales.safetensors`
-  are not read.
+  with its configs and `tokenizer.json`. The weights of the matrix products stay in bfloat16.
+  The heads that time words (`aux_ctc.*`) and `fp8_scales.safetensors` are not read.
+- **Cohere Transcribe 2, GGUF:** made from that folder by
+  `uv run tools/convert/cohere_transcribe_to_gguf.py --type q8_0 --out models` (or `bf16`, the
+  published weights unchanged). Cohere publishes none, and the GGUFs made for llama.cpp
+  (architecture `cohere_asr_v2`, the encoder in a file of its own) have another schema and do
+  not load. The keys in `cohere_transcribe_2_asr_offline.cpp` define ours; the tensors keep the
+  checkpoint's names. `tests/test_cohere.cpp` compares every weight of the two formats.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout
