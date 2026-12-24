@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import io
+import random
 from dataclasses import dataclass
 
 import numpy as np
@@ -86,3 +87,53 @@ def load(name: str, *, max_samples: int | None = None, min_seconds: float = 0.0,
     if not samples:
         raise SystemExit(f"{name}: no sample of {min_seconds}-{max_seconds} s")
     return samples
+
+
+def concat(parts: list[Sample]) -> Sample:
+    """Utterances one after the other as one sample: their audio back to back, their
+    transcripts joined."""
+    if len(parts) == 1:
+        return parts[0]
+    rate = parts[0].rate
+    if any(p.rate != rate for p in parts):
+        raise ValueError(f"cannot join samples of {sorted({p.rate for p in parts})} Hz")
+    audio = np.concatenate([sf.read(io.BytesIO(p.wav), dtype="int16")[0] for p in parts])
+    out = io.BytesIO()
+    sf.write(out, audio, rate, format="WAV", subtype="PCM_16")
+    return Sample("+".join(p.id for p in parts), " ".join(p.text for p in parts), out.getvalue(), len(audio) / rate, rate)
+
+
+def uniform(samples: list[Sample], target_s: float, count: int, tol: float = 0.25, seed: int = 0) -> list[Sample]:
+    """`count` samples of target_s +- tol seconds, made of whole utterances: those already that
+    long first, then utterances joined end to end, the least used first. The same samples,
+    seed and count give the same set, and a smaller count gives its first ones."""
+    rng = random.Random(f"{seed}-{target_s:g}")
+    fits = lambda x: abs(x - target_s) <= tol  # noqa: E731
+    out = [s for s in samples if fits(s.seconds)]
+    rng.shuffle(out)
+    out = out[:count]
+    shorter = [s for s in samples if s.seconds < target_s - tol]
+    shortest = min((s.seconds for s in shorter), default=0.0)
+    uses, seen = {s.id: 0 for s in shorter}, {s.id for s in out}
+    for _ in range(50 * count):
+        if len(out) >= count:
+            break
+        parts, total = [], 0.0
+        for s in sorted(shorter, key=lambda s: (uses[s.id], rng.random())):
+            rest = target_s - total - s.seconds
+            # take it if it ends the sample, or leaves room for another utterance
+            if rest >= -tol and (rest <= tol or rest >= shortest - tol):
+                parts.append(s)
+                total += s.seconds
+                if fits(total):
+                    break
+        if not fits(total) or "+".join(p.id for p in parts) in seen:
+            continue
+        joined = concat(parts)
+        for p in parts:
+            uses[p.id] += 1
+        seen.add(joined.id)
+        out.append(joined)
+    if len(out) < count:
+        raise SystemExit(f"{len(out)} samples of {target_s:g} +- {tol:g} s from {len(samples)} utterances, {count} asked")
+    return out

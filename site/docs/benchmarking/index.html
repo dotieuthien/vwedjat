@@ -33,24 +33,53 @@ vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime
       <h2>Under load</h2>
       <pre><code class="language-bash">uv venv &amp;&amp; uv pip install -r benchmarks/requirements.txt
 vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 --enable-metrics
-python -m benchmarks --dataset librispeech-clean --concurrency 1,8,32  # N requests in flight
-python -m benchmarks --dataset librispeech-clean --min-seconds 9.75 --max-seconds 10.25 \
-    --mode sustain --concurrency 64,128,256  # N users talking
-python -m benchmarks --dataset librispeech-clean --mode realtime --concurrency 8,32  # streaming
-python -m benchmarks --dataset librispeech-clean --mode suite --concurrency 8,16,32,64  # streaming: three tables
-python -m benchmarks --dataset librispeech-clean --mode suite --quick  # the same in about 3 minutes</code></pre>
-      <p>Per level: latency p50 / p90 / p95 / p99, RTFx (seconds of audio per second), WER, the share of texts equal
-        to the sample transcribed alone, and each stage's batch size and busy share (from <code>/metrics</code>).</p>
+python -m benchmarks --mode realtime --concurrency 64,128,256,512  # streaming capacity: live streams
+python -m benchmarks --mode burst --lengths 5,10,15,30,mixed --concurrency 8,16,32,64  # N files at once
+python -m benchmarks --mode sustain --concurrency 64,128,256  # N users talking without a pause
+python -m benchmarks --mode sustain --request-rate 2,4,8,16 --max-concurrency 256  # Poisson arrivals
+python -m benchmarks --concurrency 1,8,32  # N requests in flight: accuracy, alone vs in a batch
+python -m benchmarks --mode suite --concurrency 8,16,32,64  # streaming: three tables
+python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code></pre>
       <div class="table-scroll"><table>
-        <thead><tr><th>Mode</th><th>What it measures</th></tr></thead>
+        <thead><tr><th>Mode</th><th>What it measures</th><th>Passes on (P95)</th></tr></thead>
         <tbody>
-          <tr><td><code>closed</code></td><td>N requests in flight</td></tr>
-          <tr><td><code>burst</code></td><td>N requests sent at once, latency includes queueing</td></tr>
-          <tr><td><code>sustain</code></td><td>N users talking without pause; the delay from the end of each utterance to its text</td></tr>
-          <tr><td><code>realtime</code></td><td>N live sessions over <code>/v1/realtime</code>; end of speech to final text</td></tr>
-          <tr><td><code>suite</code></td><td>A streaming model's three tables in one run: whole files (<code>closed</code>), live sessions (<code>realtime</code>), and <code>--mixed-live</code> live sessions while <code>--uploads</code> whole files stay in flight</td></tr>
+          <tr><td><code>realtime</code></td><td>N users streaming at the pace of speech over <code>/v1/realtime</code> for
+            <code>--duration</code> (300 s, the first <code>--warmup</code> 15 s not counted), a session per utterance; also
+            the gaps between partials, how late the client sent its packets, and against the users asked for, the
+            WebSockets open, the streams sending audio and the sessions awaiting their final text.
+            <code>send_lag_p95_s</code> is the P95 over every paced packet of the counted sessions,
+            <code>session_max_send_lag_p95_s</code> the P95 over each session's worst packet; both in seconds, null
+            with <code>--pace 0</code></td>
+            <td>first text (audio start to the first partial with text, or to the final text without one) and final
+            text (end of the audio to final text); finals awaited must not keep growing</td></tr>
+          <tr><td><code>burst</code></td><td>N files sent at once, round after round; also each round's time</td><td>latency</td></tr>
+          <tr><td><code>sustain</code></td><td>N users talking without a pause for <code>--duration</code>, or
+            <code>--request-rate</code> Poisson arrivals with at most <code>--max-concurrency</code> in flight; also
+            the latency, the wait at the client and the backlog</td><td>delay (end of the utterance, or arrival, to its
+            text); the backlog must not keep growing</td></tr>
+          <tr><td><code>closed</code></td><td>N requests in flight; the share of texts equal to the sample transcribed alone</td><td>latency</td></tr>
+          <tr><td><code>suite</code></td><td>A streaming model's three tables in one run: whole files (<code>closed</code>), live
+            sessions, and <code>--mixed-live</code> live sessions while <code>--uploads</code> whole files stay in flight</td><td>-</td></tr>
         </tbody>
       </table></div>
+      <p>Per level: every latency at p50 / p90 / p95 / p99, RTFx (seconds of audio per second), requests per second,
+        WER, failures, rejections, retries and protocol violations apart, and from a vwedjat server with
+        <code>--enable-metrics</code> each stage's batch size, busy share, queue and running requests. The warm-up is
+        left out of all of it.</p>
+      <p>A level is <code>PASS</code>, <code>FAIL</code> or <code>INVALID</code>. It passes with no failure, at most
+        <code>--max-reject</code> (1%) rejected, the P95 of each latency it is judged on within <code>--sla</code>
+        (1 s; <code>--sla-first-text</code>, <code>--sla-final</code>, <code>--sla-latency</code> and
+        <code>--sla-delay</code> set one of them apart), and no backlog that keeps growing over
+        <code>--trend-windows</code> (6) parts of the level: a backlog that rises from part to part fails it even within
+        the SLA, while a short spike or noise does not. A realtime level is <code>INVALID</code> when the client sent
+        more than <code>--max-late-share</code> (1%) of its packets over <code>--late-ms</code> (50 ms) late: the client,
+        not the server, was the limit, so the level neither passes nor fails and the sweep stops there.</p>
+      <p>After the sweep, <code>--refine</code> (3) adds levels halfway between the last passing level and the first
+        one that failed or was <code>INVALID</code>. The capacity is the largest level that passes with every level
+        below it that is not <code>INVALID</code>; when the client gave out first, it is a lower bound.</p>
+      <p><code>--lengths</code> makes a profile per length: whole utterances of the set, joined end to end with their
+        transcripts to that length (plus or minus <code>--length-tolerance</code>, 0.25 s), the same ones for the same
+        <code>--seed</code>; <code>mixed</code> is the set as it is.</p>
       <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>
         answers 503: raise them above the highest level you measure. Results go to <code>bench-results/</code>.</p>
       <nav class="pager" data-docs-pager></nav>

@@ -1,6 +1,7 @@
-"""What the server did during a level: vwedjat's Prometheus counters (GET /metrics, with
-`vwedjat serve --enable-metrics`) before and after it, and the GPU sampled meanwhile
-(NVIDIA, when pynvml is installed). Other servers simply report none of this."""
+"""What the server did during a level's measured time: vwedjat's Prometheus counters and
+gauges (GET /metrics, with `vwedjat serve --enable-metrics`) and the client's CPU, sampled
+by Monitor, and the GPU (NVIDIA, when pynvml is installed). Other servers simply report
+none of the server's numbers."""
 
 from __future__ import annotations
 
@@ -72,6 +73,60 @@ def delta(before: dict | None, after: dict | None, wall_s: float) -> dict | None
                     n=int(n), ms_mean=1e3 * d("vwedjat_model_span_seconds_sum", labels) / n,
                     busy=d("vwedjat_model_span_seconds_sum", labels) / wall_s)
     return dict(stages=dict(stages), spans=spans)
+
+
+# gauges sampled during a level: requests the server holds, and per stage queued and running
+GAUGES = {"vwedjat_num_active_requests": "active_requests", "vwedjat_stage_queue_reqs": "queued",
+          "vwedjat_stage_running_reqs": "running"}
+
+
+def gauges(snapshots: list[dict]) -> dict:
+    """Mean and max of each gauge over the snapshots, per stage (or model)."""
+    series = defaultdict(list)
+    for snap in snapshots:
+        for (name, labels), v in snap.items():
+            if name in GAUGES:
+                lab = dict(labels)
+                series[(GAUGES[name], lab.get("stage") or lab.get("model", ""))].append(v)
+    out = defaultdict(dict)
+    for (name, key), xs in series.items():
+        out[name][key] = dict(mean=sum(xs) / len(xs), max=max(xs))
+    return dict(out)
+
+
+class Monitor:
+    """Every `period` seconds, in a thread: the server's /metrics (when it has them) and the
+    client's CPU time, so that a level's numbers cover its measured window only."""
+
+    def __init__(self, base_url: str, cpu_s, period: float = 0.5):
+        self.base_url, self.cpu_s, self.period = base_url, cpu_s, period
+        self.rows: list[tuple[float, float, dict | None]] = []  # perf_counter, CPU seconds, metrics
+        self.metrics = scrape(base_url) is not None
+        self._stop = threading.Event()
+
+    def __enter__(self):
+        threading.Thread(target=self._run, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.wait(self.period):
+            t = time.perf_counter()
+            self.rows.append((t, self.cpu_s(), scrape(self.base_url) if self.metrics else None))
+
+    def between(self, t0: float, t1: float) -> dict | None:
+        """The client's CPU cores and, from a server with metrics, delta() and gauges(),
+        between the first and the last sample in [t0, t1]; None with fewer than two."""
+        xs = [r for r in self.rows if t0 <= r[0] <= t1]
+        if len(xs) < 2:
+            return None
+        (a, ca, ma), (b, cb, mb) = xs[0], xs[-1]
+        out = dict(cpu_cores=(cb - ca) / (b - a))
+        if ma and mb:
+            out["server"] = dict(delta(ma, mb, b - a), gauges=gauges([m for _, _, m in xs if m]))
+        return out
 
 
 class GpuMonitor:
