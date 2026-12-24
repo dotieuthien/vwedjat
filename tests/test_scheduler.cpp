@@ -262,12 +262,12 @@ struct PairsOrWait : SimpleScheduler {
     }
 };
 
-// arrange() chooses and orders a step's requests: here the requests as long as the oldest,
+// choose() picks and orders a step's requests: here the requests as long as the oldest,
 // newest first, so that a request of another length between them is passed over.
 struct SameLength : SimpleScheduler {
     using SimpleScheduler::SimpleScheduler;
     const char * name() const override { return "same_length_scheduler"; }
-    void arrange(std::vector<const Request *> & ready) const override {
+    void choose(std::vector<const Request *> & ready) const override {
         const int64_t n = ready.front()->n_pending;
         ready.erase(std::remove_if(ready.begin(), ready.end(), [n](const Request * r) { return r->n_pending != n; }), ready.end());
         std::reverse(ready.begin(), ready.end());
@@ -277,7 +277,7 @@ struct SameLength : SimpleScheduler {
 struct NoneLeft : SimpleScheduler {
     using SimpleScheduler::SimpleScheduler;
     const char * name() const override { return "none_left_scheduler"; }
-    void arrange(std::vector<const Request *> & ready) const override { ready.clear(); }
+    void choose(std::vector<const Request *> & ready) const override { ready.clear(); }
 };
 
 struct TwoAtATime : StreamingSimpleScheduler {
@@ -314,14 +314,14 @@ static void test_plan() {
     (void)a; (void)b; (void)c;
 }
 
-static void test_arrange() {
+static void test_choose() {
     SchedulerParams params;
     params.max_batch_units = 8;
     SameLength s(params);
     const int64_t units[] = {4, 9, 4, 4, 9};
     for (int64_t n : units) s.push_input(s.submit(), n, /*close=*/true);
     const RequestId open = s.submit();
-    s.push_input(open, 4); // still receiving: arrange() does not see it
+    s.push_input(open, 4); // still receiving: choose() does not see it
     ScheduleBatch batch;
     // the requests of 4 units, newest first; the third does not fit and ends the batch
     CHECK(s.next_batch(batch) && batch.items.size() == 2 && batch.items[0].id == 3 && batch.items[1].id == 2);
@@ -336,7 +336,7 @@ static void test_arrange() {
     CHECK(!s.next_batch(batch));
     CHECK(s.pop_done().size() == 5);
 
-    // a step with ready requests and none arranged would never run them
+    // a step with ready requests and none chosen would never run them
     NoneLeft none(SchedulerParams{});
     none.push_input(none.submit(), 4, /*close=*/true);
     bool threw = false;
@@ -479,7 +479,7 @@ int main() {
     test_slots();
     test_names();
     test_hooks();
-    test_arrange();
+    test_choose();
     test_plan();
     test_custom_scheduler();
     test_broken_scheduler();

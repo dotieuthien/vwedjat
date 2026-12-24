@@ -5,7 +5,7 @@
 
 namespace vwedjat {
 
-void arrange_by_length(std::vector<const Request *> & ready, const SchedulerParams & params, int64_t call_units) {
+void choose_by_length(std::vector<const Request *> & ready, const SchedulerParams & params, int64_t call_units) {
     const Request * oldest = ready.front();
     std::stable_sort(ready.begin(), ready.end(), [](const Request * a, const Request * b) { return a->n_pending < b->n_pending; });
     const size_t n = ready.size(), at = size_t(std::find(ready.begin(), ready.end(), oldest) - ready.begin());
@@ -30,12 +30,6 @@ void arrange_by_length(std::vector<const Request *> & ready, const SchedulerPara
     }
     ready.erase(ready.begin() + std::ptrdiff_t(best_hi) + 1, ready.end());
     ready.erase(ready.begin(), ready.begin() + std::ptrdiff_t(best_lo));
-}
-
-bool fits_padded(const ScheduleBatch & batch, int64_t n, const SchedulerParams & params) {
-    int64_t longest = n;
-    for (const BatchItem & item : batch.items) longest = std::max(longest, item.n_units);
-    return longest * int64_t(batch.items.size() + 1) <= params.max_batch_units;
 }
 
 } // namespace vwedjat

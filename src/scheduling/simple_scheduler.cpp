@@ -18,9 +18,9 @@ Clock::duration SimpleScheduler::select(const std::vector<const Request *> & can
     if (ready.empty()) return {};
     const Clock::duration wait = hold(ready, now);
     if (wait > Clock::duration::zero()) return wait;
-    arrange(ready);
+    choose(ready);
     if (ready.empty()) {
-        throw std::logic_error(std::string("Scheduler '") + name() + "': arrange() left no request for the step");
+        throw std::logic_error(std::string("Scheduler '") + name() + "': choose() left no request for the step");
     }
 
     for (const Request * r : ready) {

@@ -415,8 +415,7 @@ public:
     const char * name() const override { return "parakeet_tdt_encoder_simple_scheduler"; }
 
 protected:
-    void arrange(std::vector<const Request *> & ready) const override { arrange_by_length(ready, params(), call_units_); }
-    bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override { return fits_padded(batch, n, params()); }
+    void choose(std::vector<const Request *> & ready) const override { choose_by_length(ready, params(), call_units_); }
 
 private:
     const int64_t call_units_;
