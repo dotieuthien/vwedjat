@@ -31,6 +31,7 @@ class Fake:
     def __init__(self, fail_every: int = 0):
         self.fail_every, self.n, self.sglang = fail_every, 0, False
         self.busy_handshakes = 0  # realtime handshakes still to refuse with 503
+        self.ga_session = False   # open a session with session.created (GA) instead of transcription_session.created
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
@@ -73,7 +74,8 @@ class Fake:
         await ws.prepare(request)
         if self.sglang:
             return await self.sglang_realtime(ws)
-        await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
+        created = "session.created" if self.ga_session else "transcription_session.created"
+        await ws.send_json({"type": created, "session": {"input_sample_rate": 16000}})
         n_bytes = 0
         async for msg in ws:
             event = json.loads(msg.data)
@@ -141,15 +143,16 @@ class Metrics(unittest.TestCase):
                    dict(ok=True, seconds=10.0, t_done=11.0, window=(0.0, 10.0))]  # after the window
         self.assertEqual(report.throughput("sustain", sustain), (1.0, 0.1))
 
-    def test_pass_needs_p90_no_failure_and_no_violation(self):
+    def test_pass_needs_p90_and_no_failure_not_protocol(self):
         rows = [dict(ok=True, rejected=False, seconds=1.0, latency_s=x, rtf=x, repeat=1, wall_s=1.0)
                 for x in (0.1,) * 9 + (2.0,)]
         self.assertTrue(report.summarize("closed", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
         rows[-2]["latency_s"] = 2.0
         self.assertFalse(report.summarize("closed", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
         rows[-2]["latency_s"] = 0.1
-        rows[0]["violations"] = ["x"]
-        self.assertFalse(report.summarize("realtime", 1, rows, sla_s=1.0, max_reject=0.0)["passed"])
+        rows[0]["violations"] = ["x"]  # counted, and the level still passes
+        level = report.summarize("realtime", 1, rows, sla_s=1.0, max_reject=0.0)
+        self.assertTrue(level["passed"] and level["violations"] == 1)
 
     def test_server_delta(self):
         before = server.parse('vwedjat_stage_batch_size_count{model="m",stage="asr"} 2\n'
@@ -210,6 +213,29 @@ class Modes(unittest.TestCase):
         self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
         self.assertIsNotNone(rows[0]["first_text_s"])
 
+    def test_realtime_session_ga_created_event(self):
+        # a server of the GA Realtime API opens with session.created
+        self.fake.ga_session = True
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:2], 2, 1, 0, 100, 0))
+        self.assertTrue(all(r["ok"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+
+    def test_realtime_for_a_duration(self):
+        # 3 users for 1.5 s: each streams sample after sample, never one another is streaming
+        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime_for(self.samples[:4], 3, 1.5, 0.0, 100, 0))
+        self.assertGreater(len(rows), 3)
+        self.assertTrue(all(r["ok"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
+        self.assertEqual({r["user"] for r in rows}, {0, 1, 2})
+        for a in rows:  # no two sessions of the same sample at once
+            for b in rows:
+                if a is not b and a["id"] == b["id"]:
+                    self.assertTrue(a["t_done"] <= b["t_send"] or b["t_done"] <= a["t_send"], (a, b))
+
+    def test_first_text_percentiles(self):
+        rows = [dict(ok=True, rejected=False, seconds=1.0, latency_s=0.1, rtf=0.1, first_text_s=0.01 * i, repeat=1, wall_s=1.0)
+                for i in range(1, 101)]
+        level = report.summarize("realtime", 8, rows, sla_s=1.0, max_reject=0.0)
+        self.assertAlmostEqual(level["first_text_p95_s"], 0.95, places=2)
+
     def test_realtime_session_sglang_protocol(self):
         self.fake.sglang = True
         client = Client(self.fake.url, "m", "en", 10, realtime_protocol="sglang")
@@ -217,9 +243,6 @@ class Modes(unittest.TestCase):
         self.assertTrue(all(r["ok"] and not r["violations"] and r["text"] == "SAMPLE NUMBER" for r in rows), rows)
         self.assertTrue(all(r["deltas_match"] and r["latency_s"] >= 0 for r in rows), rows)
         self.assertIsNotNone(rows[0]["first_text_s"])
-        # the OpenAI client does not get through this server's first event
-        rows = asyncio.run(Client(self.fake.url, "m", "en", 10).realtime(self.samples[:1], 1, 1, 0, 100, 0))
-        self.assertIn("session.created", rows[0]["error"])
 
     def test_realtime_retries_a_busy_handshake(self):
         for protocol in ("openai", "sglang"):

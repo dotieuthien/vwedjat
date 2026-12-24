@@ -129,8 +129,12 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
     row["t_send"] = start - t0
     try:
         async with await _ws_connect(session, url, row) as ws:
-            created = json.loads((await ws.receive()).data)
-            if created.get("type") != "transcription_session.created":
+            first = await ws.receive()
+            if first.type != aiohttp.WSMsgType.TEXT:  # closed or failed before the session: a failed session
+                raise ValueError(f"the server ended the connection before session.created ({first.type.name}: {first.extra})")
+            created = json.loads(first.data)
+            # the transcription session of the beta Realtime API, or the session of the GA one
+            if created.get("type") not in ("transcription_session.created", "session.created"):
                 raise ValueError(f"first event {created.get('type')!r}, not transcription_session.created")
             rate = created.get("session", {}).get("input_sample_rate", sample.rate)
             if rate != sample.rate:
@@ -321,6 +325,44 @@ class Client:
             return await self.realtime_session(s, self.ws_url, sample, t0, chunk_ms, pace)
 
         return await self._passes(samples, n, repeats, warmup, send)
+
+    async def realtime_for(self, samples: list[Sample], n: int, duration_s: float, warmup_s: float, chunk_ms: float,
+                           pace: float) -> list[dict]:
+        """n users talking without a pause for duration_s, a session per utterance: a user opens
+        its next session the moment the last one ends, with the next sample no session is
+        streaming, so users at a time never send the same one. Sessions that end in the first
+        warmup_s are not counted (warm)."""
+        rows: list[dict] = []
+        in_flight: set[int] = set()
+        nxt = 0
+
+        def take() -> int:
+            nonlocal nxt
+            for _ in range(len(samples)):
+                i, nxt = nxt, (nxt + 1) % len(samples)
+                if i not in in_flight:
+                    in_flight.add(i)
+                    return i
+            raise RuntimeError(f"{n} users but {len(samples)} samples: every sample is being streamed")
+
+        async with self.session() as s:
+            t0 = time.perf_counter()
+            end = t0 + duration_s
+
+            async def user(u):
+                k = 0
+                while time.perf_counter() < end:
+                    i = take()
+                    try:
+                        r = await self.realtime_session(s, self.ws_url, samples[i], t0, chunk_ms, pace)
+                    finally:
+                        in_flight.discard(i)
+                    rows.append(dict(r, user=u, k=k, warm=r["t_done"] < warmup_s))
+                    k += 1
+
+            await asyncio.gather(*(user(u) for u in range(n)))
+            wall = time.perf_counter() - t0
+        return [dict(r, repeat=1, wall_s=wall) for r in rows]
 
     async def mixed(self, samples: list[Sample], files: list[Sample], n: int, uploads: int, repeats: int, warmup: int,
                     chunk_ms: float, pace: float, lead_s: float = 3.0) -> tuple[list[dict], list[dict], tuple[float, float]]:
