@@ -31,6 +31,7 @@
       <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0-nano \
   --device CPU --port 8080</code></pre>
       <p>Both commands use the <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano">BF16 safetensors checkpoint</a> (912 MB). The model detects the language. Word timestamps are not supported.</p>
+      <p>For a smaller file, <code>tools/convert/cohere_transcribe_to_gguf.py</code> makes a Q8_0 GGUF (474 MB) from this checkpoint. GGUFs made for llama.cpp use another schema and do not load.</p>
       <h2 id="check">Check the server</h2>
       <p>Keep the server running. In another terminal, check that the model is loaded, then send a 16 kHz mono WAV file. Replace <code>speech.wav</code> with your recording.</p>
       <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models

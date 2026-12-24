@@ -1,18 +1,24 @@
 // Cohere Transcribe 2 (conformer encoder + autoregressive Transformer decoder), on a tiny
 // checkpoint with random weights written here, on the CPU: an utterance in a padded batch
 // against the utterance alone, transcripts that join and leave the decoder at different
-// steps, the pipeline against the networks called directly, and the variants it refuses.
+// steps, the pipeline against the networks called directly, the GGUF of the checkpoint
+// against its safetensors, and the variants it refuses.
 //
 // With a real checkpoint (CohereLabs/cohere-transcribe-2.0-nano):
 //   VWEDJAT_TEST_COHERE=<folder with model.safetensors, config.json, generation_config.json,
-//                        processor_config.json and tokenizer.json>
+//                        processor_config.json and tokenizer.json, or a GGUF that
+//                        tools/convert/cohere_transcribe_to_gguf.py made of it>
 //   VWEDJAT_TEST_COHERE_WAV=<16 kHz mono WAV, no longer than the model takes (35 s)>
 //   VWEDJAT_TEST_COHERE_DEVICE=<device of `vwedjat devices`>
 // the same is checked on the WAV and two cuts of it, on a GPU (the first one, or the one
 // named; skipped without). With VWEDJAT_TEST_COHERE_TEXT=<expected transcript> the
-// pipeline's text must match it.
+// pipeline's text must match it. With VWEDJAT_TEST_COHERE_GGUF=<a GGUF of the folder>
+// besides the folder, every weight and hparam of the two is compared, on any machine.
 
 #include <vwedjat/vwedjat.hpp>
+
+#include <ggml.h>
+#include <gguf.h>
 
 #include "core/backend.hpp"
 #include "core/graph.hpp"
@@ -34,6 +40,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace vwedjat;
@@ -234,6 +241,72 @@ static std::string write_tiny_checkpoint(const fs::path & dir, bool bf16) {
     return dir.string();
 }
 
+// The GGUF of a tiny checkpoint, with the keys tools/convert/cohere_transcribe_to_gguf.py
+// writes and the tensors as they are stored; with `q8`, the products whose rows hold a
+// whole block of 32 values, which are the last ones of the feed-forwards and of the
+// decoder's attentions, are quantized.
+static std::string write_tiny_gguf(const std::string & folder, bool q8, const char * arch = "cohere-transcribe-2") {
+    const auto st = ModelLoader::open(folder);
+    const ggml_init_params params = {size_t(4) << 20, nullptr, /*no_alloc =*/ false};
+    ggml_context * ctx = ggml_init(params);
+    gguf_context * g   = gguf_init_empty();
+
+    gguf_set_val_str (g, "general.architecture", arch);
+    const std::string root = "cohere-transcribe-2.", f = root + "features.", e = root + "encoder.", d = root + "decoder.";
+    const auto u32  = [&](const std::string & key, uint32_t v) { gguf_set_val_u32(g, key.c_str(), v); };
+    const auto f32  = [&](const std::string & key, float v) { gguf_set_val_f32(g, key.c_str(), v); };
+    const auto flag = [&](const std::string & key, bool v) { gguf_set_val_bool(g, key.c_str(), v); };
+    const auto str  = [&](const std::string & key, const char * v) { gguf_set_val_str(g, key.c_str(), v); };
+    u32(f + "sampling_rate", 16000); u32(f + "feature_size", 16);   u32(f + "n_fft", 512);
+    u32(f + "win_length", 400);      u32(f + "hop_length", 160);    f32(f + "preemphasis", 0.97f);
+    f32(f + "max_audio_clip_s", 5.0f);
+    u32(e + "hidden_size", 16);      u32(e + "num_hidden_layers", 2);         u32(e + "num_attention_heads", 2);
+    u32(e + "intermediate_size", 32); u32(e + "conv_kernel_size", 3);         u32(e + "subsampling_factor", 8);
+    u32(e + "subsampling_conv_channels", 4); u32(e + "subsampling_conv_kernel_size", 3); u32(e + "subsampling_conv_stride", 2);
+    u32(e + "num_mel_bins", 16);     str(e + "hidden_act", "silu");           str(e + "subsampling_act", "silu");
+    flag(e + "attention_bias", false); flag(e + "attention_output_bias", true); flag(e + "mlp_bias", true);
+    flag(e + "convolution_bias", true); flag(e + "qk_norm", true);            f32(e + "feed_forward_residual_scale", 0.5f);
+    f32(e + "rms_norm_eps", 1e-6f);  str(e + "rope_type", "default");         f32(e + "rope_theta", 10000.0f);
+    u32(d + "vocab_size", 24);       u32(d + "hidden_size", 16);              u32(d + "num_hidden_layers", 2);
+    u32(d + "num_attention_heads", 4); u32(d + "num_key_value_heads", 2);     u32(d + "head_dim", 8);
+    u32(d + "intermediate_size", 32); str(d + "hidden_act", "silu");          u32(d + "encoder_hidden_size", 16);
+    flag(d + "attention_bias", false); flag(d + "mlp_bias", false);           f32(d + "rms_norm_eps", 1e-6f);
+    str(d + "rope_type", "default"); f32(d + "rope_theta", 10000.0f);
+    u32(root + "eos_token_id", 3);   u32(root + "decoder_start_token_id", 4); flag(root + "tie_word_embeddings", true);
+    u32(root + "generation.max_length", uint32_t(kMaxLength));
+    const std::vector<std::string> vocab = st->get_str_array({nullptr, "tokenizer.json:model.vocab"});
+    std::vector<const char *> pieces;
+    for (const std::string & piece : vocab) pieces.push_back(piece.c_str());
+    gguf_set_arr_str(g, (root + "tokenizer.vocab").c_str(), pieces.data(), pieces.size());
+
+    const auto starts = [](const std::string & name, const char * prefix) { return name.rfind(prefix, 0) == 0; };
+    size_t quantized = 0;
+    for (const TensorInfo & t : st->tensors()) {
+        if (starts(t.name, "aux_ctc.") || starts(t.name, "preprocessor.") || t.type == GGML_TYPE_COUNT ||
+            fs::path(t.file).filename() != "model.safetensors") continue;
+        const bool product = t.name.find("down_proj.weight") != std::string::npos || t.name.find("o_proj.weight") != std::string::npos;
+        const ggml_type type = q8 && product ? GGML_TYPE_Q8_0 : t.type;
+        ggml_tensor * out = ggml_new_tensor(ctx, type, int(t.shape.size()), t.shape.data());
+        ggml_set_name(out, t.name.c_str());
+        if (type == t.type) {
+            std::ifstream in(t.file, std::ios::binary);
+            in.seekg(std::streamoff(t.offset));
+            CHECK(in.read(static_cast<char *>(out->data), std::streamsize(t.size)));
+        } else {
+            const std::vector<float> x = st->read_host(t.name, t.shape);
+            ggml_quantize_chunk(type, x.data(), out->data, 0, ggml_nrows(out), out->ne[0], nullptr);
+            ++quantized;
+        }
+        gguf_add_tensor(g, out);
+    }
+    CHECK(quantized == (q8 ? 2 * 2 + 2 * 3 : 0)); // 2 a conformer layer, 3 a decoder layer
+    const std::string path = folder + (q8 ? ".q8_0" : "") + "." + arch + ".gguf";
+    CHECK(gguf_write_to_file(g, path.c_str(), false));
+    gguf_free(g);
+    ggml_free(ctx);
+    return path;
+}
+
 // a tone that drifts, with some noise: features that differ from frame to frame
 static std::vector<float> test_signal(size_t n, float f0, uint32_t seed) {
     std::vector<float> pcm(n);
@@ -424,6 +497,25 @@ static void test_tiny_model(const fs::path & dir, bool bf16) {
     for (const std::vector<float> & a : pcm) enc.push_back(net.encode({a})[0]);
     test_staggered(net, enc, tokens);
 
+    // the same weights from a GGUF give the same frames and tokens, to the bit
+    {
+        Networks gguf(write_tiny_gguf(path, /*q8 =*/ false), cpu);
+        CHECK(gguf.s.prompt == net.s.prompt && gguf.s.p.max_mel_frames == net.s.p.max_mel_frames);
+        for (size_t i = 0; i < pcm.size(); ++i) CHECK(gguf.encode({pcm[i]})[0] == enc[i]);
+        CHECK(gguf.decode(enc) == tokens);
+    }
+    // Quantized, about the same frames. The feed-forwards' last products are among the
+    // quantized ones, and their weights are halved at load.
+    {
+        Networks gguf(write_tiny_gguf(path, /*q8 =*/ true), cpu);
+        CHECK(gguf.s.enc.layers[0].ff1.down_w->type == GGML_TYPE_Q8_0 && gguf.s.dec.layers[0].out->type == GGML_TYPE_Q8_0);
+        double worst = 0;
+        for (size_t i = 0; i < pcm.size(); ++i) worst = std::max(worst, rel_diff(gguf.encode({pcm[i]})[0], enc[i]));
+        std::printf("cohere (tiny, %s): q8_0 products against the file's type, relative error up to %.1e\n", bf16 ? "bf16" : "f32", worst);
+        CHECK(worst > 0 && worst < 5e-2);
+        CHECK(!gguf.decode({enc[0]})[0].empty());
+    }
+
     // the 500 mel frames the model takes are 63 encoder frames
     const std::vector<float> too_long(size_t(64 * net.s.p.dec_embd), 0.0f);
     check_throws("encoder frames, the decoder takes 1 to 63", [&] { net.decoder->join(0, too_long.data(), 64); });
@@ -465,6 +557,10 @@ static void test_refused(const fs::path & dir) {
     refuses(R"("encoder_hidden_size": 16)", R"("encoder_hidden_size": 32)", "encoder_hidden_size = 32");
     refuses(R"("num_key_value_heads": 2)", R"("num_key_value_heads": 3)", "key/value heads");
     refuses(R"("vocab_size": 24)", R"("vocab_size": 25)", "tokenizer has 24");
+    // a GGUF of llama.cpp's, which has the checkpoint's model_type as its architecture and another schema
+    std::ofstream(fs::path(path) / "config.json") << tiny_config();
+    const std::string other = write_tiny_gguf(path, /*q8 =*/ false, "cohere_asr_v2");
+    check_throws("cohere_asr_v2", [&] { load_model(other, opts); });
 }
 
 //
@@ -490,6 +586,40 @@ static const char * model_test_device() {
     return nullptr;
 }
 #endif
+
+// The converter's GGUF against the folder it was made of, without running the model.
+static void test_formats_agree() {
+    const char * gguf_path = std::getenv("VWEDJAT_TEST_COHERE_GGUF");
+    const char * st_path   = std::getenv("VWEDJAT_TEST_COHERE");
+    if (!gguf_path || !st_path || !fs::is_directory(st_path)) {
+        std::printf("skipped the format comparison (set VWEDJAT_TEST_COHERE_GGUF, and VWEDJAT_TEST_COHERE to the folder)\n");
+        return;
+    }
+    const auto gguf = ModelLoader::open(gguf_path), st = ModelLoader::open(st_path);
+    Shared a, b;
+    std::unique_ptr<Weights> none;
+    load(*gguf, nullptr, a, none);
+    load(*st, nullptr, b, none);
+    static_assert(std::is_trivially_copyable<Params>::value && sizeof(Params) % 4 == 0, "compared as bytes");
+    CHECK(std::memcmp(&a.p, &b.p, sizeof(Params)) == 0);
+    CHECK(gguf->get_str_array({"cohere-transcribe-2.tokenizer.vocab", nullptr}) == st->get_str_array({nullptr, "tokenizer.json:model.vocab"}));
+
+    size_t quantized = 0;
+    for (const TensorInfo & t : gguf->tensors()) {
+        const std::vector<float> got = gguf->read_host(t.name, t.shape), want = st->read_host(t.name, t.shape);
+        if (t.type != GGML_TYPE_Q8_0) {
+            CHECK(got == want);
+            continue;
+        }
+        ++quantized;
+        for (size_t at = 0; at < want.size(); at += 32) { // half a step of 1/127 of the block's largest value, and a float16's rounding
+            float most = 0;
+            for (size_t i = at; i < at + 32; ++i) most = std::max(most, std::fabs(want[i]));
+            for (size_t i = at; i < at + 32; ++i) CHECK(std::fabs(got[i] - want[i]) <= most / 127.0f * 0.57f + 1e-5f);
+        }
+    }
+    std::printf("cohere: %zu weights match across GGUF and safetensors, %zu of them within Q8_0 rounding\n", gguf->tensors().size(), quantized);
+}
 
 static void test_checkpoint() {
     const char * path = std::getenv("VWEDJAT_TEST_COHERE");
@@ -550,6 +680,7 @@ int main(int argc, char ** argv) {
     test_tiny_model(dir, /*bf16 =*/ false);
     test_tiny_model(dir, /*bf16 =*/ true);
     test_refused(dir);
+    test_formats_agree();
     test_checkpoint();
     std::printf("test_cohere: ok\n");
     return 0;
