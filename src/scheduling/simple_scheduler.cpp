@@ -1,5 +1,8 @@
 #include <vwedjat/schedulers.hpp>
 
+#include <stdexcept>
+#include <string>
+
 namespace vwedjat {
 
 bool SimpleScheduler::fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const {
@@ -15,6 +18,10 @@ Clock::duration SimpleScheduler::select(const std::vector<const Request *> & can
     if (ready.empty()) return {};
     const Clock::duration wait = hold(ready, now);
     if (wait > Clock::duration::zero()) return wait;
+    choose(ready);
+    if (ready.empty()) {
+        throw std::logic_error(std::string("Scheduler '") + name() + "': choose() left no request for the step");
+    }
 
     for (const Request * r : ready) {
         if (int(out.items.size()) >= params().max_batch_size) break;

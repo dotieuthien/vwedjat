@@ -7,7 +7,10 @@ add_library(vwedjat STATIC
     core/gguf_loader.cpp
     core/safetensors_loader.cpp
 
+    layers/log_mel.cpp
+    layers/lstm.cpp
     layers/mel.cpp
+    layers/rel_pos.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
@@ -15,6 +18,7 @@ add_library(vwedjat STATIC
     scheduling/session_scheduler.cpp
     scheduling/streaming_vocoder_scheduler.cpp
     scheduling/omni_scheduler.cpp
+    scheduling/padded_batch.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp
@@ -25,9 +29,12 @@ add_library(vwedjat STATIC
 
     models/registry.cpp
     models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.cpp
-    models/nemotron_3_5_asr_streaming/features.cpp
     models/nemotron_3_5_asr_streaming/encoder.cpp
     models/nemotron_3_5_asr_streaming/decoder.cpp
+
+    models/parakeet_tdt_asr_offline/parakeet_tdt_asr_offline.cpp
+    models/parakeet_tdt_asr_offline/encoder.cpp
+    models/parakeet_tdt_asr_offline/decoder.cpp
 
     models/zipformer_asr_streaming/zipformer_asr_streaming.cpp
     models/zipformer_asr_streaming/fbank.cpp
