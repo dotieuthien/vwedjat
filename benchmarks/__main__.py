@@ -17,9 +17,11 @@ Per level of --concurrency: latency (p50/p90/p95/p99), RTF, RTFx (seconds of aud
 second), corpus WER, the share of texts equal to the same sample transcribed alone, latency
 by utterance length, the first text and the gaps between partials when streaming, and,
 from a vwedjat server with --enable-metrics, each stage's mean batch size and busy share. A level passes with no failed request, at most --max-reject
-rejected, no realtime protocol violation, and P90 latency (sustain: delay; realtime:
+rejected, and P90 latency (sustain: delay; realtime:
 end of speech to final text) at most --sla seconds; the sweep stops after a
-level with failures or P90 above --stop x --sla. See benchmarks/load.py for the modes.
+level with failures or P90 above --stop x --sla. Realtime protocol violations (partials
+that do not add up to the final text) are reported, not failed. See benchmarks/load.py for
+the modes.
 
 Writes <out>/results.json and <out>/requests.jsonl; exits 1 when a request failed.
 """
@@ -80,7 +82,10 @@ def main() -> int:
                       help="suite: the tables to measure, e.g. mixed for a server whose other two are known")
     load.add_argument("--warmup-requests", type=int, help="closed: untimed requests before each level (default N)")
     load.add_argument("--duration", type=float, default=60.0, help="sustain: seconds per level")
-    load.add_argument("--warmup", type=float, default=10.0, help="sustain: seconds not counted at the start")
+    load.add_argument("--warmup", type=float, default=10.0,
+                      help="sustain, realtime with --realtime-duration: seconds not counted at the start")
+    load.add_argument("--realtime-duration", type=float,
+                      help="realtime: seconds per level, users talking without a pause (default: one pass over the samples)")
     load.add_argument("--seed", type=int, default=0, help="sustain: users' start offsets")
     load.add_argument("--timeout", type=float, default=900.0, help="per request, seconds")
     load.add_argument("--stream", action="store_true", help="closed, burst, sustain: ask for server-sent events")
@@ -135,6 +140,19 @@ def main() -> int:
     print(f"{a.dataset}: {len(samples)} samples, {min(secs):.1f}-{max(secs):.1f} s (mean {sum(secs) / len(secs):.1f} s); "
           f"{a.model} at {a.base_url}; mode {a.mode}", flush=True)
     client = Client(a.base_url, a.model, language, a.timeout, a.stream, a.realtime_protocol)
+    print(report.config_block(dict(
+        server=a.base_url, model=a.model, mode=a.mode, protocol=a.realtime_protocol if a.mode in ("realtime", "suite") else "http",
+        dataset=f"{a.dataset}: {len(samples)} distinct samples, {min(secs):.1f}-{max(secs):.1f} s",
+        concurrency=a.concurrency, pace=f"{a.pace:g}x speech, {a.chunk_ms:g} ms packets" if a.mode in ("realtime", "suite") else "-",
+        per_level=(f"{a.realtime_duration:g} s, the first {a.warmup:g} s not counted" if a.mode == "realtime" and a.realtime_duration
+                   else f"{a.duration:g} s, the first {a.warmup:g} s not counted" if a.mode == "sustain" else "one pass over the samples"),
+        pass_rule=f"no failure and P90 <= {a.sla:g} s; stop past {a.stop:g} x", out=str(out))), flush=True)
+    # more users than samples: burst and sustain users send the same sample at once, and
+    # realtime runs fewer sessions than asked
+    users = max(levels + ([int(x) for x in a.live.split(",")] if a.mode == "suite" and a.live else []))
+    if a.mode != "closed" and users > len(samples):
+        print(f"warning: {users} users but {len(samples)} samples: raise --max-samples or widen the duration range, "
+              "or users send the same sample at once", file=sys.stderr, flush=True)
 
     results = dict(
         options=vars(a), dataset=dict(name=a.dataset, **vars(datasets.DATASETS[a.dataset]), samples=len(samples),
@@ -159,7 +177,7 @@ def main() -> int:
                 continue
             live = samples[:max(4, n) if a.quick else 8 if n == 1 else 32 + 2 * n] if tab in ("live", "mixed") else samples
             warm = a.warmup_requests if a.warmup_requests is not None else 0 if a.mode == "suite" else n
-            before, c0, t0 = server.scrape(a.base_url), cpu_s(), time.perf_counter()
+            before, c0, t0, started_at = server.scrape(a.base_url), cpu_s(), time.perf_counter(), time.time()
             up = None
             if uploads is not None:
                 rows, up_rows, window = asyncio.run(client.mixed(live, samples, n, uploads, repeats, warm, a.chunk_ms, a.pace))
@@ -168,6 +186,8 @@ def main() -> int:
                 rows = asyncio.run(client.closed(samples, n, repeats, warm))
             elif mode == "burst":
                 rows = asyncio.run(client.burst(samples, n, repeats))
+            elif mode == "realtime" and a.realtime_duration:
+                rows = asyncio.run(client.realtime_for(samples, n, a.realtime_duration, a.warmup, a.chunk_ms, a.pace))
             elif mode == "realtime":
                 rows = asyncio.run(client.realtime(live, n, repeats, warm, a.chunk_ms, a.pace))
             else:
@@ -176,6 +196,7 @@ def main() -> int:
 
             report.score_rows(rows, refs, alone if mode == "closed" else None)
             level = report.summarize(mode, n, rows, sla_s=a.sla, max_reject=a.max_reject)
+            level.update(started_at=started_at, ended_at=time.time())  # wall clock: for what the server used meanwhile
             # server counters and the client's CPU cover the whole level, warm-up included
             level.update(server=server.delta(before, after, t1 - t0), gpu=gpu.between(t0, t1),
                          client_cpu_cores=(c1 - c0) / (t1 - t0))
@@ -194,12 +215,7 @@ def main() -> int:
                                         **({"uploads": uploads} if uploads is not None else {})), ensure_ascii=False) + "\n")
             (out / "results.json").write_text(json.dumps(results, indent=2, ensure_ascii=False, default=str))
 
-            print(f"{mode} c={n}{'' if uploads is None else f' next to {uploads} files'}: "
-                  f"{level['ok']}/{level['requests']} ok, {level['failed']} failed, "
-                  f"{level['rejected']} rejected | {level['metric']} P50 {report._f(level['p50_s'], '.3f')} "
-                  f"P90 {report._f(level['p90_s'], '.3f')} P99 {report._f(level['p99_s'], '.3f')} | "
-                  f"RTFx {level['rtfx']:.1f} | WER {level['wer']:.2%} match {report._f(level['match'], '.1%')} | "
-                  f"client CPU {level['client_cpu_cores']:.2f} cores | {'PASS' if level['passed'] else 'FAIL'}", flush=True)
+            print(report.level_block(mode, n, level, uploads), flush=True)
             if level["errors"]:
                 print(f"  errors: {level['errors']}", flush=True)
             if level.get("violations"):

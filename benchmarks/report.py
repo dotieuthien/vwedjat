@@ -81,12 +81,14 @@ def summarize(mode: str, concurrency: int, rows: list[dict], *, sla_s: float, ma
     first = [x for x in first if x is not None]
     gaps = [g for r in ok for g in r.get("inter_chunk_s", [])]
     if first or gaps:
-        level.update(first_text_p50_s=q(first, 50), first_text_p90_s=q(first, 90),
+        level.update(first_text_p50_s=q(first, 50), first_text_p90_s=q(first, 90), first_text_p95_s=q(first, 95),
                      inter_chunk_p50_s=q(gaps, 50), inter_chunk_p95_s=q(gaps, 95))
     if mode == "realtime":
         level["violations"] = sum(len(r.get("violations", [])) for r in counted)
     level["reject_rate"] = level["rejected"] / max(1, level["requests"])
-    level["passed"] = (level["failed"] == 0 and level["reject_rate"] <= max_reject and not level.get("violations")
+    # protocol violations (partials that do not add up to the final text) are counted, not failed:
+    # a server that revises its partials still gives every user the right final text in time
+    level["passed"] = (level["failed"] == 0 and level["reject_rate"] <= max_reject
                        and level["p90_s"] is not None and level["p90_s"] <= sla_s)
     return level
 
@@ -104,8 +106,34 @@ def _f(x, fmt):
     return "-" if x is None else format(x, fmt)
 
 
+def config_block(cfg: dict) -> str:
+    """The run's settings, before its first level."""
+    width = max(len(k) for k in cfg)
+    rule = "=" * 72
+    return "\n".join([rule, "Benchmark configuration", rule] + [f"  {k.replace('_', ' '):<{width}}  {v}" for k, v in cfg.items()] + [rule])
+
+
+def level_block(mode: str, n: int, lv: dict, uploads=None) -> str:
+    """One level as a small table: counts, then each latency with its percentiles."""
+    what = "sessions" if mode == "realtime" else "users" if mode in ("burst", "sustain") else "in flight"
+    head = (f"[{mode}] {n} {what}{'' if uploads is None else f', {uploads} files next to them'}: "
+            f"{lv['ok']}/{lv['requests']} ok, {lv['failed']} failed, {lv['rejected']} rejected  "
+            f"=> {'PASS' if lv['passed'] else 'FAIL'}")
+    name = {"latency_s": "final text after the audio" if mode == "realtime" else "latency (send -> reply)",
+            "delay_s": "delay (utterance end -> reply)"}.get(lv["metric"], lv["metric"])
+    rows = [(name, [lv.get(f"p{p}_s") for p in (50, 90, 95)])]
+    if lv.get("first_text_p50_s") is not None:
+        rows.insert(0, ("time to first text", [lv.get(f"first_text_p{p}_s") for p in (50, 90, 95)]))
+    out = [head, f"    {'metric (s)':<32}{'p50':>9}{'p90':>9}{'p95':>9}"]
+    out += [f"    {label:<32}" + "".join(f"{_f(x, '.3f'):>9}" for x in xs) for label, xs in rows]
+    out.append(f"    RTFx {lv['rtfx']:.1f} | WER {lv['wer']:.2%} | match {_f(lv['match'], '.1%')} "
+               f"| client CPU {lv['client_cpu_cores']:.2f} cores")
+    return "\n".join(out)
+
+
 def table(levels: list[dict]) -> str:
-    head = ("| conc | ok/requests | failed | rejected | p50 (s) | p90 (s) | p95 (s) | p99 (s) | first text p90 (s) "
+    head = ("| conc | ok/requests | failed | rejected | p50 (s) | p90 (s) | p95 (s) "
+            "| first text p50 (s) | p90 (s) | p95 (s) "
             "| RTF p90 | RTFx | req/s | WER | match | batch | pass |")
     lines = [head, "|" + "---:|" * (head.count("|") - 1)]
     for lv in levels:
@@ -114,7 +142,8 @@ def table(levels: list[dict]) -> str:
         lines.append(
             f"| {lv['concurrency']} | {lv['ok']}/{lv['requests']} | {lv['failed']} | {lv['rejected']} "
             f"| {_f(lv['p50_s'], '.3f')} | {_f(lv['p90_s'], '.3f')} | {_f(lv['p95_s'], '.3f')} "
-            f"| {_f(lv['p99_s'], '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} | {_f(lv['rtf_p90'], '.4f')} | {lv['rtfx']:.1f} | {lv['requests_per_s']:.2f} "
+            f"| {_f(lv.get('first_text_p50_s'), '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} "
+            f"| {_f(lv.get('first_text_p95_s'), '.3f')} | {_f(lv['rtf_p90'], '.4f')} | {lv['rtfx']:.1f} | {lv['requests_per_s']:.2f} "
             f"| {lv['wer']:.2%} | {_f(lv['match'], '.1%')} | {batch} | {'yes' if lv['passed'] else 'no'} |")
     return "\n".join(lines)
 
@@ -137,10 +166,11 @@ def suite_tables(levels: list[dict], alone: dict | None) -> str:
 
     def live(lv):
         return (f"| {_f(lv.get('first_text_p50_s'), '.3f')} | {_f(lv.get('first_text_p90_s'), '.3f')} "
-                f"| {_f(lv['p50_s'], '.3f')} | {_f(lv['p90_s'], '.3f')} | {_f(lv['p99_s'], '.3f')} "
+                f"| {_f(lv.get('first_text_p95_s'), '.3f')} "
+                f"| {_f(lv['p50_s'], '.3f')} | {_f(lv['p90_s'], '.3f')} | {_f(lv['p95_s'], '.3f')} "
                 f"| {lv['wer']:.2%} | {lv['ok']}/{lv['requests']} |")
 
-    cols = "first text p50 (s) | p90 (s) | final text p50 (s) | p90 (s) | p99 (s) | WER | ok/requests |"
+    cols = "first text p50 (s) | p90 (s) | p95 (s) | final text p50 (s) | p90 (s) | p95 (s) | WER | ok/requests |"
     lives = [lv for lv in levels if lv["table"] == "live"]
     if lives:
         out += ["Live sessions at the pace of speech (first text: from the start of a session; final text: from "
