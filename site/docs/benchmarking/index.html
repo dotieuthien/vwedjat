@@ -95,12 +95,13 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
         <code>vwedjat_audio_processed_seconds_total</code> counter and <code>vwedjat_audio_backlog_seconds</code> gauge
         from its <code>/metrics</code>, when it has them. Neither is taken on trust:</p>
       <ul>
-        <li>a report that goes back, or past the audio sent by then, is invalid, and its stream is not used;</li>
+        <li>a report that goes back, or past the audio sent by then, or that is not a finite number, is invalid, and its stream is not used;</li>
         <li>a stream counts as covered when its reports reach both ends of the measured time, none more than
           <code>--progress-max-gap</code> (5 s) from the next;</li>
         <li>the processing is <code>verified</code> only when at least <code>--min-progress-coverage</code> (99%) of
-          the streams are covered, and as much of the time, and their audio was done at
-          <code>--min-fulfillment</code> of its pace; otherwise <code>partial</code> or <code>unverified</code>, or
+          the streams are covered, and as much of the time, and the audio they show done is
+          <code>--min-fulfillment</code> of what all the streams were sent for, a stream not covered counting as
+          nothing done; otherwise <code>partial</code> or <code>unverified</code>, or
           <code>behind</code>, which fails the level, when the covered streams were done slower;</li>
         <li>three throughputs are kept apart. <em>Observed</em> is what the reports show done, a lower bound.
           <em>Estimated</em> scales the reporting streams up to all of them and is never used to judge a level.

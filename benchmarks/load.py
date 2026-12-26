@@ -181,11 +181,29 @@ async def _stream_audio(ws, packets, rate: int, pace: float, append, end: str, s
             st["late_packets"] += client > late_s
             st["blocked_packets"] += server > late_s
         prev = t_sent
+    st["t_end"] = time.perf_counter()  # before the send: no answer to `end` can come earlier
     try:
         await asyncio.wait_for(ws.send_str(end), send_timeout)
     except asyncio.TimeoutError:
         raise ValueError(f"the end of the audio not taken within {send_timeout:g} s: the server stopped reading") from None
-    st["t_end"] = time.perf_counter()
+
+
+def _check_final(t_final: float, st: dict) -> None:
+    """The final text answers the end of the audio, in both protocols (the commit, or
+    sglang.input_audio.end): one that came before it left audio out, and has no latency."""
+    if t_final < st["t_end"]:
+        raise ValueError(f"the final text came {st['t_end'] - t_final:.3f} s before the end of the audio was sent")
+
+
+def _audio_end_s(event: dict) -> float | None:
+    """audio_end_ms in seconds; nan when it is no usable number (progress() refuses it); None without one."""
+    x = event.get("audio_end_ms")
+    if x is None:
+        return None
+    try:
+        return float(x) / 1e3 if isinstance(x, (int, float)) and not isinstance(x, bool) else math.nan
+    except OverflowError:
+        return math.nan
 
 
 # per packet, perf_counter or seconds: sent and its seconds of audio (double: they are added
@@ -284,6 +302,7 @@ async def realtime_session(session: aiohttp.ClientSession, url: str, sample: Sam
             raise ValueError("the session closed without a completed transcript")
         if "".join(deltas) != transcript:
             row["violations"].append("the partials do not add up to the completed transcript")
+        _check_final(end, st)
         _times(row, st, t0, times, end)
         row.update(ok=True, text=transcript, rtf=(end - start) / sample.seconds)
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
@@ -367,6 +386,7 @@ async def sglang_session(session: aiohttp.ClientSession, url: str, sample: Sampl
         if transcript is None:
             raise ValueError("the session ended without response.output_text.done"
                              + (f" ({row['violations'][-1]})" if row["violations"] else ""))
+        _check_final(end, st)
         _times(row, st, t0, times, end)
         row.update(ok=True, text=transcript, rtf=(end - start) / sample.seconds, deltas_match="".join(deltas) == transcript)
     except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
@@ -633,8 +653,8 @@ class Client:
                     break
                 event = json.loads(msg.data)
                 now = time.perf_counter()
-                if event.get("type") in proto.progress and isinstance(event.get("audio_end_ms"), (int, float)):
-                    progress.append((now, event["audio_end_ms"] / 1e3))
+                if event.get("type") in proto.progress and (done_s := _audio_end_s(event)) is not None:
+                    progress.append((now, done_s))
                 k = proto.kind(event)
                 if k is None:
                     continue
@@ -665,6 +685,7 @@ class Client:
                 if "text" not in got:
                     raise ValueError("the session ended without a final text"
                                      + (f" ({r['violations'][-1]})" if r["violations"] else ""))
+                _check_final(got["t_final"], st)
                 await proto.close(ws, r)
                 r.update(ok=True, text=got["text"], deltas_match=got["deltas_match"], t_final=got["t_final"],
                          latency_s=got["t_final"] - st["t_end"],

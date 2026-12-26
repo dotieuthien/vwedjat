@@ -52,6 +52,7 @@ class Fake:
         # seconds; max_sessions: refuses more open at once; handshake_delay before it accepts
         self.echo, self.speed, self.progress, self.silent = False, None, False, False
         self.stop_reading, self.max_sessions, self.handshake_delay = 0.0, None, 0.0
+        self.early_final = False  # realtime: the final text at the first packet, the rest of the audio not heard
         self.sessions = self.open_sessions = 0
         self.metrics = False  # GET /metrics with the audio counters and backlog gauge
         self.processed_counter = True  # False: received and backlog only
@@ -118,6 +119,8 @@ class Fake:
             except ConnectionResetError:  # the client gave up on the handshake
                 return ws
             self.sessions += 1
+            if self.early_final:
+                return await self.early_final_realtime(ws)
             if self.sglang:
                 return await self.sglang_realtime(ws)
             if self.echo:
@@ -125,6 +128,23 @@ class Fake:
             return await self.plain_realtime(ws)
         finally:
             self.open_sessions -= 1
+
+    async def early_final_realtime(self, ws):
+        await ws.send_json({"type": "session.created"})
+        async for msg in ws:
+            kind = json.loads(msg.data)["type"]
+            if kind == "session.update":
+                await ws.send_json({"type": "session.updated"})
+            elif kind == "session.close":
+                await ws.send_json({"type": "session.closed"})
+            elif kind == "input_audio_buffer.append" and not ws.get("said"):
+                ws["said"] = True
+                for event in ([{"type": "response.output_text.done", "text": "SAMPLE NUMBER"},
+                               {"type": "sglang.input_audio.drained"}] if self.sglang else
+                              [{"type": "conversation.item.input_audio_transcription.completed",
+                                "transcript": "SAMPLE NUMBER"}]):
+                    await ws.send_json(event)
+        return ws
 
     async def echo_realtime(self, ws):
         """A stream of samples: a partial with each sample's text once its audio is done."""
@@ -947,6 +967,18 @@ class ContinuousModes(unittest.TestCase):
         self.assertTrue(all(not r["ok"] and "no final text within 0.3 s" in r["error"] for r in rows), rows)
         self.assertEqual(lv["status"], report.FAIL)
 
+    def test_final_text_before_the_end_of_the_audio_is_a_failure(self):
+        self.fake.early_final = True
+        for protocol in ("openai", "sglang"):
+            self.fake.sglang = protocol == "sglang"
+            client = Client(self.fake.url, "m", "en", 30, realtime_protocol=protocol)
+            rows, lv = self.run_level(1, duration=0.8, client=client)
+            rows += asyncio.run(client.realtime(self.samples[:1], 1, 1, 0, 20, 1.0))  # a session per utterance
+            for r in rows:
+                self.assertFalse(r["ok"], protocol)
+                self.assertIn("before the end of the audio was sent", r["error"])
+            self.assertEqual((lv["status"], lv["failed"], lv["p95_s"]), (report.FAIL, 1, None))
+
     def test_slow_handshake_is_outside_the_measured_time(self):
         self.fake.handshake_delay = 0.3
         rows, lv = self.run_level(2)
@@ -1284,6 +1316,50 @@ class VerificationEvidence(unittest.TestCase):
         lv = self.level(good, audio=dict(received_per_s=100.0, processed_per_s=100.0))
         self.assertEqual((lv["status"], lv["verification"]["level"], lv["verification"]["status"]),
                          (report.PASS, "events+metrics", "verified"))
+
+    def test_non_finite_numbers_verify_nothing(self):
+        for x in (math.nan, math.inf, -1.0):
+            lv = self.level(audio=dict(received_per_s=100.0, processed_per_s=x))
+            self.refused(lv)
+            self.assertEqual(lv["verification"]["status"], "unverified")
+            json.loads(dump(lv))
+            self.refused(self.level(audio=dict(received_per_s=x, processed_per_s=100.0)))
+            self.refused(self.level(time_coverage=x, audio=dict(received_per_s=100.0, processed_per_s=100.0)))
+            self.refused(self.level(lambda t: x if 5 < t < 5.3 else t - 0.2))
+        self.refused(self.level(audio=dict(received_per_s=100.0, processed_per_s=100.0),
+                                audio_backlog=dict(mean=math.nan, max=math.nan, windows=[math.nan] * 6)))
+        snap = server.parse('vwedjat_audio_processed_seconds_total{model="a"} NaN\nx{model="a"} +Inf\ny{model="a"} 1\n')
+        self.assertEqual([name for name, _ in snap], ["y"])
+        # the last check, whatever the level says of itself
+        ok = dict(status=report.PASS, verification=dict(status="verified"), target_audio_per_s=100.0, min_fulfillment=0.99)
+        self.assertEqual(verified_capacity({100: dict(ok, rtfx=99.0)}), 100)
+        for x in (math.nan, math.inf, None, 98.109):
+            self.assertIsNone(verified_capacity({100: dict(ok, rtfx=x)}))
+
+    def test_verified_throughput_is_of_the_whole_target(self):
+        def run(covered, rate):
+            rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]
+            for r in rows[:covered]:
+                r["_progress"] = [(float(t), rate * float(t) - 0.01) for t in np.arange(1.0, 10.0, 0.25)]
+            return report.summarize("realtime", 100, rows, sla=1.0, max_reject=0.0)
+
+        lv = run(99, 0.991)  # 99 % of the streams at 99.1 %: 98.1 of 100 s/s
+        self.refused(lv)
+        self.assertEqual(lv["verification"]["status"], "partial")
+        self.assertGreaterEqual(lv["processing"]["stream_coverage"], 0.99)  # the coverage alone is enough
+        self.refused(run(99, 0.9), report.FAIL)  # those seen fell behind
+        lv = run(100, 0.991)
+        self.assertEqual((lv["verification"]["status"], verified_capacity({100: lv})), ("verified", 100))
+        self.assertAlmostEqual(lv["rtfx"], 99.1, places=3)
+
+    def test_latency_that_is_negative_or_nan_never_passes(self):
+        for x in (-1.2, math.nan, math.inf):
+            for k in ("latency_s", "first_text_s"):
+                rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]
+                rows[3][k] = x
+                lv = report.summarize("realtime", 100, rows, sla=1.0, max_reject=0.0)
+                self.assertEqual(lv["status"], report.FAIL, (k, x))
+                self.assertIn("1 latencies are negative or not finite", lv["fail_reasons"])
 
     def test_covered_streams_that_fall_behind_fail_whatever_the_rest_says(self):
         rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]

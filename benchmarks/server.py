@@ -5,6 +5,7 @@ none of the server's numbers."""
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -31,7 +32,12 @@ def parse(text: str) -> dict:
     for line in text.splitlines():
         m = _LINE.match(line)
         if m and not line.startswith("#"):
-            out[(m[1], frozenset(_LABEL.findall(m[2] or "")))] = float(m[3])
+            try:
+                x = float(m[3])
+            except ValueError:
+                continue
+            if math.isfinite(x):  # NaN and Inf are no measurement: as if the server had not given it
+                out[(m[1], frozenset(_LABEL.findall(m[2] or "")))] = x
     return out
 
 
@@ -63,6 +69,8 @@ def delta(before: dict | None, after: dict | None, wall_s: float, model: str | N
         if (name, labels) not in before or (name, labels) not in after:
             return None
         x = after[(name, labels)] - before[(name, labels)]
+        if not math.isfinite(x):
+            return None
         if x < 0:
             resets.add(name)
             return None

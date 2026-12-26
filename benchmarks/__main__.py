@@ -163,14 +163,17 @@ def measured_at(lv: dict) -> dict:
 
 def verified_capacity(measured: dict) -> float | None:
     """The largest level that passes, with every level below it that is not INVALID, and
-    whose processing the server's own reports verified; None when none was."""
+    whose processing the server's own reports verified: a finite throughput of at least
+    min_fulfillment of all the audio asked for. None when none was."""
     best = None
     for n in sorted(measured):
         lv = measured[n]
         if lv["status"] == FAIL:
             break
+        done, asked = lv.get("rtfx"), lv.get("target_audio_per_s")
         if (lv["status"] == PASS and (lv.get("verification") or {}).get("status") == "verified"
-                and lv.get("rtfx") is not None):
+                and done is not None and asked is not None and math.isfinite(done) and math.isfinite(asked)
+                and done >= lv.get("min_fulfillment", report.MIN_FULFILLMENT) * asked - 1e-9):
             best = n
     return best
 
