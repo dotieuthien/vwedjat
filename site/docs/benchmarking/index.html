@@ -33,9 +33,9 @@ vwedjat bench --model models/nemotron.gguf --device CUDA0 --streams 8 --realtime
       <h2>Under load</h2>
       <pre><code class="language-bash">uv venv &amp;&amp; uv pip install -r benchmarks/requirements.txt
 vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 --enable-metrics
-python -m benchmarks --mode realtime --concurrency 64,128,256,512  # streaming capacity: live streams
+python -m benchmarks --mode realtime --concurrency 64,128,256,512  # streaming capacity: continuous streams
 python -m benchmarks --mode burst --lengths 5,10,15,30,mixed --concurrency 8,16,32,64  # N files at once
-python -m benchmarks --mode sustain --concurrency 64,128,256  # N users talking without a pause
+python -m benchmarks --mode sustain --concurrency 64,128,256 --speech-ratio 0.5  # N users behind a VAD
 python -m benchmarks --mode sustain --request-rate 2,4,8,16 --max-concurrency 256  # Poisson arrivals
 python -m benchmarks --concurrency 1,8,32  # N requests in flight: accuracy, alone vs in a batch
 python -m benchmarks --mode suite --concurrency 8,16,32,64  # streaming: three tables
@@ -43,43 +43,118 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
       <div class="table-scroll"><table>
         <thead><tr><th>Mode</th><th>What it measures</th><th>Passes on (P95)</th></tr></thead>
         <tbody>
-          <tr><td><code>realtime</code></td><td>N users streaming at the pace of speech over <code>/v1/realtime</code> for
-            <code>--duration</code> (300 s, the first <code>--warmup</code> 15 s not counted), a session per utterance; also
-            the gaps between partials, how late the client sent its packets, and against the users asked for, the
-            WebSockets open, the streams sending audio and the sessions awaiting their final text.
-            <code>send_lag_p95_s</code> is the P95 over every paced packet of the counted sessions,
-            <code>session_max_send_lag_p95_s</code> the P95 over each session's worst packet; both in seconds, null
-            with <code>--pace 0</code></td>
-            <td>first text (audio start to the first partial with text, or to the final text without one) and final
-            text (end of the audio to final text); finals awaited must not keep growing</td></tr>
+          <tr><td><code>realtime</code></td><td>N continuous streams over <code>/v1/realtime</code>, a WebSocket each for
+            the whole level (<code>--duration</code> 300 s, the first <code>--warmup</code> 15 s not counted). Every
+            stream opens before the level starts (<code>--handshake-timeout</code>); each sends the set's utterances
+            back to back at the pace of speech on a fixed schedule, never waiting for text, the streams' starts spread
+            over the warm-up, and commits at its end. Measured: the audio asked for (N x <code>--pace</code>), the audio
+            sent (from the packets that went out in the window) and, when the server reports it, the audio processed;
+            the streams sending audio, the WebSockets open and the streams awaiting their final text; the handshake,
+            the gaps between partials and the WER. Each packet's lag is split into the client's part (its event loop
+            sent it late) and the server's (its socket held it): <code>send_lag_p95_s</code> is the P95 over every
+            packet due in the window, <code>session_max_send_lag_p95_s</code> the P95 over each stream's worst packet.
+            <code>--realtime-workload sessions</code> keeps the session-per-utterance workload (session churn)</td>
+            <td>first text (audio start to the first partial with text, during the ramp-up, reported with the streams
+            sending then) and final text (commit to final text); at least <code>--min-fulfillment</code> (99%) of the
+            audio asked for sent; no growing processing lag or backlog the server reports</td></tr>
           <tr><td><code>burst</code></td><td>N files sent at once, round after round; also each round's time</td><td>latency</td></tr>
-          <tr><td><code>sustain</code></td><td>N users talking without a pause for <code>--duration</code>, or
-            <code>--request-rate</code> Poisson arrivals with at most <code>--max-concurrency</code> in flight; also
-            the latency, the wait at the client and the backlog</td><td>delay (end of the utterance, or arrival, to its
-            text); the backlog must not keep growing</td></tr>
+          <tr><td><code>sustain</code></td><td>N users behind a VAD for <code>--duration</code>: each speaks an
+            utterance, is silent (exponential pauses that make speech <code>--speech-ratio</code>, 0.5, of the time),
+            and a request goes out the moment an utterance ends. The schedule is fixed beforehand: users never wait
+            for replies, so requests pile up when the server is slow. Or <code>--request-rate</code> Poisson arrivals
+            with at most <code>--max-concurrency</code> in flight. Also requests and audio offered and done, the
+            requests in flight, the latency, the wait at the client and the backlog</td><td>delay (end of the utterance,
+            or arrival, to its text); the backlog must not keep growing</td></tr>
           <tr><td><code>closed</code></td><td>N requests in flight; the share of texts equal to the sample transcribed alone</td><td>latency</td></tr>
           <tr><td><code>suite</code></td><td>A streaming model's three tables in one run: whole files (<code>closed</code>), live
             sessions, and <code>--mixed-live</code> live sessions while <code>--uploads</code> whole files stay in flight</td><td>-</td></tr>
         </tbody>
       </table></div>
-      <p>Per level: every latency at p50 / p90 / p95 / p99, RTFx (seconds of audio per second), requests per second,
-        WER, failures, rejections, retries and protocol violations apart, and from a vwedjat server with
-        <code>--enable-metrics</code> each stage's batch size, busy share, queue and running requests. The warm-up is
-        left out of all of it.</p>
+      <p>Per level: every latency at p50 / p90 / p95 / p99, RTFx (seconds of audio done per second), requests per
+        second, WER, failures, rejections, retries and protocol violations apart, the client's CPU, the GPU, and from a
+        vwedjat server with <code>--enable-metrics</code> each stage's batch size, busy share, queue and running
+        requests. The warm-up is left out of all of it but the first text, which comes during it, and the final text,
+        which comes after the measured time.</p>
       <p>A level is <code>PASS</code>, <code>FAIL</code> or <code>INVALID</code>. It passes with no failure, at most
         <code>--max-reject</code> (1%) rejected, the P95 of each latency it is judged on within <code>--sla</code>
         (1 s; <code>--sla-first-text</code>, <code>--sla-final</code>, <code>--sla-latency</code> and
-        <code>--sla-delay</code> set one of them apart), and no backlog that keeps growing over
-        <code>--trend-windows</code> (6) parts of the level: a backlog that rises from part to part fails it even within
-        the SLA, while a short spike or noise does not. A realtime level is <code>INVALID</code> when the client sent
-        more than <code>--max-late-share</code> (1%) of its packets over <code>--late-ms</code> (50 ms) late: the client,
-        not the server, was the limit, so the level neither passes nor fails and the sweep stops there.</p>
+        <code>--sla-delay</code> set one of them apart), no backlog that keeps growing over <code>--trend-windows</code>
+        (6) parts of the level (a backlog that rises from part to part fails it even within the SLA, a short spike or
+        noise does not), and a WER gate that does not fail (below). A realtime level fails
+        when the server's socket held more than <code>--max-late-share</code> (1%) of the packets over
+        <code>--late-ms</code> (50 ms), and a continuous one when not every stream opened, when a stream failed or
+        timed out (<code>--send-timeout</code>, <code>--final-timeout</code>), or when less than
+        <code>--min-fulfillment</code> of the audio went out because the server took less.</p>
+      <p>A level is <code>INVALID</code> when the client, not the server, was the limit: more than
+        <code>--max-late-share</code> of its packets over <code>--late-ms</code> late through its own event loop, the
+        loop's P99 lag over <code>--late-ms</code>, its own open-file limit, or too little audio sent with no sign of
+        why at either end. It neither passes nor fails, does not count towards the capacity, and stops the sweep.
+        Server backpressure is never taken for a client limit.</p>
+      <p>Where the audio the server processed is read: <code>--progress auto</code> takes <code>audio_end_ms</code>
+        (milliseconds of the stream's audio transcribed so far) from the server's transcription events, and the
+        <code>vwedjat_audio_processed_seconds_total</code> counter and <code>vwedjat_audio_backlog_seconds</code> gauge
+        from its <code>/metrics</code>, when it has them. Neither is taken on trust:</p>
+      <ul>
+        <li>a report that goes back, or past the audio sent by then, is invalid, and its stream is not used;</li>
+        <li>a stream counts as covered when its reports reach both ends of the measured time, none more than
+          <code>--progress-max-gap</code> (5 s) from the next;</li>
+        <li>the processing is <code>verified</code> only when at least <code>--min-progress-coverage</code> (99%) of
+          the streams are covered, and as much of the time, and their audio was done at
+          <code>--min-fulfillment</code> of its pace; otherwise <code>partial</code> or <code>unverified</code>, or
+          <code>behind</code>, which fails the level, when the covered streams were done slower;</li>
+        <li>three throughputs are kept apart. <em>Observed</em> is what the reports show done, a lower bound.
+          <em>Estimated</em> scales the reporting streams up to all of them and is never used to judge a level.
+          <em>Verified</em> is the covered streams' rate, and is null unless the processing is verified.</li>
+      </ul>
+      <p>From the metrics, only the processed counter verifies, on the same terms. The backlog gauge only shows whether a
+        backlog grows, which fails the level: a backlog of 0 verifies nothing. When one source verifies and the other
+        shows the server behind, or a backlog keeps growing, the processing is <code>conflict</code>, not verified:
+        the better answer is not picked. When both verify, the lower throughput is reported.</p>
+      <p>Metrics count only when they are the benchmarked model's. vwedjat labels its metrics with the model's
+        architecture (<code>arch</code> in <code>/v1/models</code>), not its served name, so two served models of
+        one architecture cannot be told apart: their metrics are reported ambiguous and verify nothing (until vwedjat
+        labels them with the served name, serve one model of an architecture when its metrics should verify a level).
+        <code>--metrics-model</code> names the label for other servers. Metrics also do not verify when they cover
+        too little of the measured time, or when the model received more audio than the benchmark sent (other
+        traffic). Counters that reset or are missing give null, not 0. The GPU numbers are the whole device's.</p>
+      <p>Without progress from either source, a level is verified <code>final-only</code>: each stream's final text
+        shows the server got through its audio by the end, but the backlog during the measured time was not
+        observed. The audio a server received (<code>vwedjat_audio_input_seconds_total</code>) is reported, never
+        taken for processed audio, and neither are the text or the gaps between partials.</p>
+      <p>The WER gate compares a sample of each level with the same audio sent alone, one at a time, the same way.
+        The sample is <code>--wer-sample</code> (16) streams spread evenly over the stream indices, or 16 distinct
+        samples in an order fixed by their ids. Realtime baselines go at <code>--wer-baseline-pace</code>: the default
+        0 sends as fast as the server takes it, which assumes the text does not depend on the pace. Baselines are
+        kept in <code>wer-baseline.json</code> next to the output folder (<code>--wer-baseline-cache</code>), and used
+        again only for the same server address, model, dataset revision, language, endpoint, protocol, packet length and
+        pace, and the same audio: a stream's id holds a digest of all its utterances in order. A stream is the same audio
+        at every level, so one baseline serves them all. vwedjat does not name its checkpoint, only its size and
+        shape: after changing the checkpoint or the server, pass <code>--wer-baseline-refresh</code>, or name the
+        checkpoint with <code>--checkpoint-id</code>.</p>
+      <p>The gate reports the whole level's WER, the sample's WER at the level and alone, their difference, the
+        sampled streams or samples matched, and the share of the level's reference words they cover. It
+        <code>fail</code>s past <code>--max-wer-delta</code> (1 point). It <code>pass</code>es on the sample, with
+        scope <code>level</code> only when the sample is the whole level. It is <code>partial</code> or
+        <code>unverified</code> when baselines are missing.</p>
       <p>After the sweep, <code>--refine</code> (3) adds levels halfway between the last passing level and the first
         one that failed or was <code>INVALID</code>. The capacity is the largest level that passes with every level
-        below it that is not <code>INVALID</code>; when the client gave out first, it is a lower bound.</p>
+        below it that is not <code>INVALID</code>, in its unit (streams, users, requests in flight, requests a second).
+        With no level failed it is a lower bound; when the client gave out first, run it on more cores or machines to
+        go higher.</p>
+      <p>For continuous streams there are two capacities:</p>
+      <ul>
+        <li>the <em>client-side SLA capacity</em>: the audio sent, and the final texts in time;</li>
+        <li>the <em>verified processing capacity</em>: the largest of those levels whose processing the server's own
+          reports verified, null without them.</li>
+      </ul>
+      <p>Both are printed and written next to what was measured at the capacity (streams sending audio, audio sent,
+        processed audio observed and verified, and the coverage of the processing and of the WER), so that a
+        client-side pass is not read as the server having processed N streams.</p>
       <p><code>--lengths</code> makes a profile per length: whole utterances of the set, joined end to end with their
         transcripts to that length (plus or minus <code>--length-tolerance</code>, 0.25 s), the same ones for the same
-        <code>--seed</code>; <code>mixed</code> is the set as it is.</p>
+        <code>--seed</code>; <code>mixed</code> is the set as it is. Continuous streams start at different utterances of
+        the set, shuffled with <code>--seed</code>; a set with fewer utterances than streams is refused before the
+        run. Results are standard JSON: an infinite request rate is <code>"inf"</code>.</p>
       <p>Past <code>--max-running-requests</code> plus <code>--max-queued-requests</code> in flight, <code>serve</code>
         answers 503: raise them above the highest level you measure. Results go to <code>bench-results/</code>.</p>
       <nav class="pager" data-docs-pager></nav>

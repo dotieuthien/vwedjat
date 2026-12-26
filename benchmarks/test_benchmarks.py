@@ -4,25 +4,35 @@ fake server (no model, no network)."""
 from __future__ import annotations
 
 import asyncio
+import base64
+import contextlib
 import io
 import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 import unittest
+from array import array
+from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 from aiohttp import web
 
-from benchmarks import datasets, report, server, wer
-from benchmarks.__main__ import capacity_of, next_refine
+from benchmarks import baseline, datasets, report, server, wer
+from benchmarks.__main__ import capacity_of, dump, main, measured_at, next_refine, parse, verified_capacity
 from benchmarks.datasets import Sample
 from benchmarks.load import Client
 
 
 def sample(i: int, seconds: float = 0.3) -> Sample:
+    """Its audio is the value i + 1 throughout, so that the fake server can tell what it hears."""
     buf = io.BytesIO()
-    sf.write(buf, np.zeros(int(16000 * seconds), dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+    sf.write(buf, np.full(int(16000 * seconds), i + 1, dtype=np.int16), 16000, format="WAV", subtype="PCM_16")
     return Sample(f"s{i}", f"Sample number {i}.", buf.getvalue(), seconds)
 
 
@@ -36,9 +46,21 @@ class Fake:
         self.in_flight = self.max_in_flight = 0  # transcriptions being answered
         self.blank_first = False  # realtime: an empty and a blank partial as soon as the session opens
         self.no_partials = False  # realtime: the final text only
+        # realtime, as a streaming model: the text of each sample it hears (echo), done at
+        # `speed` x real time (None: at once), with audio_end_ms in its partials (progress);
+        # silent: no event after the session opens; stop_reading: reads nothing for that many
+        # seconds; max_sessions: refuses more open at once; handshake_delay before it accepts
+        self.echo, self.speed, self.progress, self.silent = False, None, False, False
+        self.stop_reading, self.max_sessions, self.handshake_delay = 0.0, None, 0.0
+        self.sessions = self.open_sessions = 0
+        self.metrics = False  # GET /metrics with the audio counters and backlog gauge
+        self.processed_counter = True  # False: received and backlog only
+        self.received_s = self.processed_s = 0.0
+        self.transcribe_delay = 0.01
         app = web.Application()
         app.router.add_post("/v1/audio/transcriptions", self.transcribe)
         app.router.add_get("/v1/realtime", self.realtime)
+        app.router.add_get("/metrics", self.prometheus)
         self.loop = asyncio.new_event_loop()
         self.runner = web.AppRunner(app)
         self.loop.run_until_complete(self.runner.setup())
@@ -62,7 +84,7 @@ class Fake:
         text = "SAMPLE NUMBER " + form["file"].filename[1:].split(".")[0]
         self.in_flight += 1
         self.max_in_flight = max(self.max_in_flight, self.in_flight)
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(self.transcribe_delay)
         self.in_flight -= 1
         if form.get("stream") != "true":
             return web.json_response({"text": text})
@@ -73,14 +95,101 @@ class Fake:
         await resp.write(f"data: {json.dumps({'type': 'transcript.text.done', 'text': text})}\n\n".encode())
         return resp
 
+    async def prometheus(self, request):
+        if not self.metrics:
+            return web.Response(status=404)
+        return web.Response(text=f'vwedjat_audio_input_seconds_total{{model="m"}} {self.received_s}\n'
+                                 + (f'vwedjat_audio_processed_seconds_total{{model="m"}} {self.processed_s}\n'
+                                    if self.processed_counter else "") +
+                                 f'vwedjat_audio_backlog_seconds{{model="m"}} {self.received_s - self.processed_s}\n')
+
     async def realtime(self, request):
         if self.busy_handshakes > 0:
             self.busy_handshakes -= 1
             return web.Response(status=503, text="busy")
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
-        if self.sglang:
-            return await self.sglang_realtime(ws)
+        if self.max_sessions is not None and self.open_sessions >= self.max_sessions:
+            return web.Response(status=503, text="busy")
+        self.open_sessions += 1
+        try:
+            await asyncio.sleep(self.handshake_delay)
+            ws = web.WebSocketResponse()
+            try:
+                await ws.prepare(request)
+            except ConnectionResetError:  # the client gave up on the handshake
+                return ws
+            self.sessions += 1
+            if self.sglang:
+                return await self.sglang_realtime(ws)
+            if self.echo:
+                return await self.echo_realtime(ws)
+            return await self.plain_realtime(ws)
+        finally:
+            self.open_sessions -= 1
+
+    async def echo_realtime(self, ws):
+        """A stream of samples: a partial with each sample's text once its audio is done."""
+        await ws.send_json({"type": "transcription_session.created", "session": {"input_sample_rate": 16000}})
+        if self.stop_reading:
+            await asyncio.sleep(self.stop_reading)
+            return ws
+        # the audio as runs of one value: [value, end sample]
+        segs, state = [], dict(committed=False, first=None, done=0, total=0, next=0, text=[])
+
+        async def work():
+            while True:
+                await asyncio.sleep(0.01)
+                if state["first"] is None:
+                    continue
+                target = state["total"] if self.speed is None else min(
+                    state["total"], int(self.speed * (time.perf_counter() - state["first"]) * 16000))
+                while state["next"] < len(segs) and (segs[state["next"] - 1][1] if state["next"] else 0) < target:
+                    v = segs[state["next"]][0]
+                    state["next"] += 1
+                    if v <= 0:
+                        continue
+                    state["text"].append(f"SAMPLE NUMBER {v - 1}. ")
+                    if not self.silent:
+                        event = {"type": "conversation.item.input_audio_transcription.delta", "delta": state["text"][-1]}
+                        if self.progress:
+                            event["audio_end_ms"] = target / 16
+                        await ws.send_json(event)
+                self.processed_s += (target - state["done"]) / 16000
+                state["done"] = target
+                if state["committed"] and target == state["total"] and state["next"] == len(segs):
+                    if not self.silent:
+                        await ws.send_json({"type": "conversation.item.input_audio_transcription.completed",
+                                            "transcript": "".join(state["text"])})
+                    return
+
+        worker = asyncio.create_task(work())
+        try:
+            async for msg in ws:
+                event = json.loads(msg.data)
+                if event["type"] == "input_audio_buffer.append":
+                    pcm = np.frombuffer(base64.b64decode(event["audio"]), dtype="<i2")
+                    starts = np.concatenate([[0], np.flatnonzero(np.diff(pcm)) + 1])
+                    for a, b in zip(starts, list(starts[1:]) + [len(pcm)]):
+                        if segs and segs[-1][0] == pcm[a]:
+                            segs[-1][1] += int(b - a)
+                        else:
+                            segs.append([int(pcm[a]), state["total"] + int(b)])
+                    state["total"] += len(pcm)
+                    self.received_s += len(pcm) / 16000
+                    if state["first"] is None:
+                        state["first"] = time.perf_counter()
+                elif event["type"] == "input_audio_buffer.commit":
+                    state["committed"] = True
+                    await asyncio.wait_for(asyncio.shield(worker), 30)
+                    if self.silent:  # say nothing, and keep the connection until the client leaves
+                        async for _ in ws:
+                            pass
+                    break
+        finally:
+            worker.cancel()
+        await ws.close()
+        return ws
+
+    async def plain_realtime(self, ws):
         created = "session.created" if self.ga_session else "transcription_session.created"
         await ws.send_json({"type": created, "session": {"input_sample_rate": 16000}})
         if self.blank_first:
@@ -267,7 +376,7 @@ class Metrics(unittest.TestCase):
         self.assertEqual(report.summarize("realtime", 8, rows(1), sla=1.0, max_reject=0.0)["status"], report.PASS)
         level = report.summarize("realtime", 8, rows(2), sla=1.0, max_reject=0.0)  # 2% > 1%
         self.assertEqual((level["status"], level["passed"]), (report.INVALID, False))
-        self.assertIn("2.0% of its packets late", level["invalid_reasons"][0])
+        self.assertIn("event loop sent 2.0% of its packets over 50 ms late", level["invalid_reasons"][0])
         self.assertEqual(report.summarize("realtime", 8, rows(2), sla=1.0, max_reject=0.0, max_late_share=0.05)["status"],
                          report.PASS)
         # failing and late: INVALID, the failure kept apart
@@ -390,7 +499,7 @@ class Modes(unittest.TestCase):
         self.assertEqual(level["metric"], "delay_s")
         self.assertLess(level["p95_s"], 0.5)
         self.assertFalse(level["backlog_growing"])
-        self.assertLessEqual(level["backlog"]["max"], 2)  # one in flight per user
+        self.assertLessEqual(level["backlog"]["max"], 2)  # a fast server: each reply in before the next utterance ends
 
     def test_poisson_arrivals_capped_in_flight(self):
         client = Client(self.fake.url, "m", "en", 10)
@@ -399,7 +508,8 @@ class Modes(unittest.TestCase):
         self.assertLessEqual(self.fake.max_in_flight, 2)
         self.assertTrue(all(r["delay_s"] >= r["latency_s"] for r in rows))
         level = report.summarize("sustain", 2, rows, sla=1.0, max_reject=0.0, rate=40.0)
-        self.assertEqual(level["offered_rps"], 40.0)
+        self.assertEqual(level["request_rate"], 40.0)
+        self.assertAlmostEqual(level["offered_rps"], len(rows) / 1.0)  # what arrived, not the rate asked for
         self.assertIsNotNone(level["wait_p95_s"])
         again = asyncio.run(client.poisson(self.samples, 40.0, 1.0, 0.0, 0, max_concurrency=2))
         self.assertEqual(len(again), len(rows))  # the same seed, the same arrivals
@@ -565,6 +675,743 @@ class Modes(unittest.TestCase):
         level = self.run_level("closed", rows, 1)
         self.assertEqual((level["failed"], level["rejected"]), (0, 2))
         self.assertFalse(level["passed"])
+
+def stream_row(i, sent, client=None, server=None, window=(1.0, 10.0), pace=1.0, packet_s=0.1, **kw):
+    """A continuous stream that sent packets of packet_s at `sent` (relative times), each due
+    packet_s of audio after the last: its lag split as given (default none)."""
+    sent = list(sent)
+    due = [packet_s * (j + 1) / pace for j in range(len(sent))]
+    client = list(client) if client is not None else [max(0.0, a - b) for a, b in zip(sent, due)]
+    server = list(server) if server is not None else [0.0] * len(sent)
+    late = kw.pop("late_s", 0.05)
+    row = dict(id=f"x{i}", seconds=len(sent) * packet_s, ok=True, rejected=False, violations=[], stream=i, pace=pace,
+               workload="continuous", t_send=-1.0, t_open=-0.9, t_ready=-0.5, handshake_s=0.5, t_audio=0.0,
+               t_commit=(sent[-1] if sent else 0.5), t_final=(sent[-1] if sent else 0.5) + 0.2,
+               t_close=(sent[-1] if sent else 0.5) + 0.3, latency_s=0.2, first_text_s=0.3, packets=len(sent),
+               late_packets=sum(c > late for c in client), blocked_packets=sum(x > late for x in server),
+               _sent=array("d", sent), _audio=array("d", [packet_s] * len(sent)),
+               _send_lags=array("d", [a - b for a, b in zip(sent, due)]), _client_lags=array("d", client),
+               _server_lags=array("d", server), _partials=array("d"), _progress=[], window=window)
+    row["t_done"] = row["t_close"]
+    row.update(kw)
+    return row
+
+
+class Continuous(unittest.TestCase):
+    """Continuous realtime: what a level says it measured, and whose fault a shortfall is."""
+
+    def level(self, rows, n, **kw):
+        return report.summarize("realtime", n, rows, sla=1.0, max_reject=0.0, **kw)
+
+    def test_on_time_streams_pass(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(4)]
+        lv = self.level(rows, 4)
+        self.assertEqual(lv["status"], report.PASS, lv["fail_reasons"] + lv["invalid_reasons"])
+        self.assertAlmostEqual(lv["fulfillment"], 1.0, places=2)
+        self.assertAlmostEqual(lv["offered_audio_per_s"], 4.0, places=1)
+        self.assertAlmostEqual(lv["streams"]["active_audio"]["mean"], 4.0, places=1)
+        self.assertEqual(lv["verification"]["level"], "final-only")
+        self.assertIsNone(lv["rtfx"])  # processed audio is the server's to say
+
+    def test_warmup_packets_are_not_offered_load(self):
+        # sending only during the warm-up (before 1 s), then nothing: none of it counts
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(9)]) for i in range(2)]
+        lv = self.level(rows, 2)
+        self.assertEqual(lv["offered_audio_s"], 0.0)
+        self.assertNotEqual(lv["status"], report.PASS)
+
+    def test_100_streams_sending_33_audio_per_s_never_pass(self):
+        full = [0.1 * (j + 1) for j in range(100)]
+        # (a) 33 streams send, 67 stop early: nothing at the client or the server says why
+        rows = [stream_row(i, full if i < 33 else [0.1, 0.2]) for i in range(100)]
+        lv = self.level(rows, 100)
+        self.assertAlmostEqual(lv["offered_audio_per_s"], 33.0, delta=0.5)
+        self.assertAlmostEqual(lv["fulfillment"], 0.33, delta=0.01)
+        self.assertEqual(lv["status"], report.INVALID)
+        self.assertIn("no sign of why", lv["invalid_reasons"][-1])
+        # (b) the server's socket takes a packet every 0.3 s: backpressure, the server fails
+        slow = [0.3 * (j + 1) for j in range(33)]
+        rows = [stream_row(i, slow, client=[0.0] * 33, server=[0.2 * (j + 1) for j in range(33)]) for i in range(100)]
+        lv = self.level(rows, 100)
+        self.assertLess(lv["fulfillment"], 0.4)
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertTrue(any(r.startswith("server backpressure") for r in lv["fail_reasons"]), lv["fail_reasons"])
+        self.assertFalse(lv["invalid_reasons"])  # not put on the client
+        # (c) the client's event loop is the one behind: INVALID, never a server capacity
+        rows = [stream_row(i, slow) for i in range(100)]
+        lv = self.level(rows, 100)
+        self.assertEqual(lv["status"], report.INVALID)
+        self.assertIn("event loop", lv["invalid_reasons"][0])
+        self.assertEqual(capacity_of({50: dict(status=report.PASS), 100: lv}), (50, None, 100))
+
+    def test_event_loop_lag_makes_a_level_invalid(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(2)]
+        t = array("d", [0.01 * k for k in range(1000)])
+        lags = array("d", [0.2 if k % 10 == 0 else 0.0 for k in range(1000)])
+        lv = self.level(rows, 2, loop_lag=(t, lags))
+        self.assertGreater(lv["loop_lag_p99_s"], 0.05)
+        self.assertEqual(lv["status"], report.INVALID)
+
+    def test_streams_that_did_not_open_are_not_run(self):
+        rows = [stream_row(i, [], setup_failed=True, ok=False, error="not run: not every stream opened", not_run=True)
+                for i in range(33)]
+        rows += [dict(stream_row(i, []), setup_failed=True, ok=False, rejected=True, error="HTTP 503")
+                 for i in range(33, 100)]
+        lv = self.level(rows, 100)
+        self.assertTrue(lv["not_run"])
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertEqual(lv["verification"]["status"], "not-run")
+        self.assertIsNone(lv["fulfillment"])  # nothing measured: null, not 0
+        report.verify_metrics(lv, dict(metrics_model=dict(label="m", status="matched"), time_coverage=1.0,
+                                       audio=dict(received_per_s=0.0, processed_per_s=0.0)))
+        self.assertEqual(lv["verification"]["status"], "not-run")
+        self.assertEqual(lv["failed"], 0)  # the 33 that opened did nothing wrong
+        self.assertIn("67 of 100 streams did not open", lv["fail_reasons"][-1])
+        # out of open files at the client: its own limit
+        for r in rows[33:]:
+            r.update(rejected=False, error="OSError: too many open files", client_error=True)
+        self.assertEqual(self.level(rows, 100)["status"], report.INVALID)
+
+    def test_processing_lag_from_events(self):
+        # the server says how far it got: 0.2 s behind, then falling behind by 0.3 s a second
+        def row(i, behind):
+            r = stream_row(i, [0.1 * (j + 1) for j in range(100)])
+            r["_progress"] = [(t, max(0.0, t - behind(t))) for t in np.arange(0.5, 10.0, 0.25)]
+            return r
+
+        lv = self.level([row(i, lambda t: 0.2) for i in range(2)], 2)
+        self.assertEqual((lv["verification"]["level"], lv["verification"]["status"]), ("events", "verified"))
+        self.assertAlmostEqual(lv["processing_lag_p50_s"], 0.2, delta=0.11)
+        self.assertGreater(lv["processing"]["processed_share"], 0.95)
+        self.assertEqual(lv["status"], report.PASS, lv["fail_reasons"])
+        lv = self.level([row(i, lambda t: 0.2 + 0.3 * t) for i in range(2)], 2)
+        self.assertTrue(lv["backlog_growing"])
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertTrue(any("processing lag" in r for r in lv["fail_reasons"]), lv["fail_reasons"])
+
+    def test_server_metrics_verify_processing(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(2)]
+        lv = self.level(rows, 2)
+        mine = dict(metrics_model=dict(label="m", status="matched"), time_coverage=1.0)
+        report.verify_metrics(lv, dict(mine, audio=dict(received_per_s=2.0, processed_per_s=2.0),
+                                       audio_backlog=dict(mean=0.1, max=0.2, windows=[0.1] * 6)))
+        self.assertEqual((lv["verification"]["level"], lv["verification"]["status"], lv["status"]),
+                         ("metrics", "verified", report.PASS))
+        self.assertEqual((lv["server_received_audio_per_s"], lv["rtfx"]), (2.0, 2.0))
+        lv = self.level(rows, 2)
+        report.verify_metrics(lv, dict(mine, audio=dict(received_per_s=2.0, processed_per_s=1.0),
+                                       audio_backlog=dict(mean=3, max=6, windows=[1, 2, 3, 4, 5, 6])))
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertEqual(len(lv["fail_reasons"]), 2)  # processed 50 %, and the backlog grows
+        # received only (vwedjat today): not a verification of processing
+        lv = self.level(rows, 2)
+        report.verify_metrics(lv, dict(mine, audio=dict(received_per_s=2.0, processed_per_s=None), audio_backlog=None))
+        self.assertEqual(lv["verification"]["level"], "final-only")
+        # metrics over a third of the window only: partial, not judged on
+        lv = self.level(rows, 2)
+        report.verify_metrics(lv, dict(mine, time_coverage=0.3, audio=dict(received_per_s=2.0, processed_per_s=1.0)))
+        self.assertEqual((lv["verification"]["status"], lv["status"]), ("partial", report.PASS))
+        self.assertIsNone(lv["rtfx"])
+        # other traffic on the same model: its counters are not the benchmark's
+        lv = self.level(rows, 2)
+        report.verify_metrics(lv, dict(mine, audio=dict(received_per_s=9.0, processed_per_s=9.0)))
+        self.assertEqual(lv["verification"]["status"], "partial")
+
+    def test_wer_gate(self):
+        def rows(errors):
+            return [dict(id=f"s{i}", ok=True, substitutions=errors, deletions=0, insertions=0, hits=100 - errors)
+                    for i in range(3)]
+
+        planned = report.wer_sample(rows(0), 16)
+        base = report.edits_by_id(rows(1))
+        new = lambda: report.finish(dict(fail_reasons=[], invalid_reasons=[]))  # noqa: E731
+        g = report.wer_gate(new(), rows(2), base, planned, 0.01)["wer_gate"]  # +1 point
+        self.assertEqual((g["status"], g["scope"], g["word_coverage"]), ("pass", "level", 1.0))
+        lv = report.wer_gate(new(), rows(3), base, planned, 0.01)
+        self.assertEqual((lv["wer_gate"]["status"], lv["status"]), ("fail", report.FAIL))
+        self.assertAlmostEqual(lv["wer_gate"]["delta"], 0.02)
+        lv = report.wer_gate(new(), rows(3), {}, planned, 0.01)
+        self.assertEqual((lv["wer_gate"]["status"], lv["status"]), ("unverified", report.PASS))
+        self.assertIsNone(lv["wer_gate"]["delta"])  # null, not 0
+        self.assertEqual(report.wer_gate(new(), rows(50), base, planned, None)["wer_gate"], dict(status="off"))
+
+    def test_measured_is_not_the_level_asked(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)] if i < 3 else [0.1]) for i in range(4)]
+        m = measured_at(self.level(rows, 4))
+        self.assertAlmostEqual(m["active_audio_streams"], 3.0, delta=0.1)
+
+
+class Streams(unittest.TestCase):
+    def test_streams_are_whole_utterances_and_reproducible(self):
+        src = [sample(i, 0.3 + 0.1 * (i % 3)) for i in range(12)]
+        made = datasets.streams(src, 3, 2.0, seed=0)
+        self.assertEqual(len(made), 3)
+        self.assertTrue(all(m.seconds >= 2.0 for m in made))
+        self.assertEqual(len({m.parts[0].id for m in made}), 3)  # each starts at its own utterance
+        self.assertEqual(made[0].text, " ".join(p.text for p in made[0].parts))
+        self.assertEqual([m.id for m in datasets.streams(src, 3, 2.0, seed=0)], [m.id for m in made])
+        self.assertNotEqual([m.id for m in datasets.streams(src, 3, 2.0, seed=1)], [m.id for m in made])
+        # stream 0 is the same audio at every level: the WER baseline at concurrency 1
+        self.assertEqual(datasets.streams(src, 1, 2.0, seed=0)[0].id, made[0].id)
+        pcm = b"".join(made[1].chunks(3200))
+        self.assertEqual(pcm, b"".join(p.pcm16() for p in made[1].parts))  # packets run across utterances
+        self.assertTrue(all(len(c) == 3200 for c in list(made[1].chunks(3200))[:-1]))
+        with self.assertRaises(SystemExit):
+            datasets.streams(src, 13, 2.0)
+
+
+class ContinuousModes(unittest.TestCase):
+    """Continuous realtime against the fake server."""
+
+    def setUp(self):
+        self.fake = Fake()
+        self.fake.echo = True
+        self.samples = [sample(i) for i in range(20)]
+
+    def tearDown(self):
+        self.fake.close()
+
+    def run_level(self, n, duration=1.5, warmup=0.3, chunk_ms=20, pace=1.0, client=None, **kw):
+        made = datasets.streams(self.samples, n, duration * pace, warmup * pace, seed=0)
+        refs = {m.id: m.text for m in made}
+        client = client or Client(self.fake.url, "m", "en", 30)
+        rows = asyncio.run(client.realtime_continuous(made, duration, warmup, chunk_ms, pace, 0, **kw))
+        report.score_rows(rows, refs, None)
+        level = report.summarize("realtime", n, rows, sla=1.0, max_reject=0.0, min_fulfillment=0.95,
+                                 loop_lag=client.loop_lag)
+        return rows, level
+
+    def test_one_session_per_stream_for_the_level(self):
+        rows, lv = self.run_level(3)
+        self.assertEqual(self.fake.sessions, 3)  # no session opened and closed between utterances
+        self.assertTrue(all(r["ok"] for r in rows), [r.get("error") for r in rows])
+        self.assertEqual(lv["status"], report.PASS, lv["fail_reasons"] + lv["invalid_reasons"])
+        self.assertEqual(lv["wer"], 0.0)  # every utterance of every stream, in order
+        self.assertGreater(lv["fulfillment"], 0.95)
+        self.assertAlmostEqual(lv["streams"]["active_audio"]["mean"], 3.0, delta=0.2)
+        self.assertEqual(lv["streams"]["websockets"]["min"], 3)
+        self.assertIsNotNone(lv["handshake_p95_s"])
+        self.assertIsNotNone(lv["first_text_streams"])
+        self.assertIsNotNone(lv["loop_lag_p99_s"])
+        self.assertEqual(lv["verification"]["level"], "final-only")
+        # streams open before the start, start spread over the warm-up, commit after the measured time
+        self.assertTrue(all(r["t_ready"] <= 0 <= r["t_audio"] < 0.3 for r in rows), rows)
+        self.assertGreater(len({round(r["t_audio"], 3) for r in rows}), 1)
+        self.assertTrue(all(r["t_commit"] >= 1.5 for r in rows))
+        self.assertTrue(all(len(r["_sent"]) == r["packets"] for r in rows))
+
+    def test_sglang_protocol_stream(self):
+        self.fake.sglang = True
+        rows, lv = self.run_level(2, client=Client(self.fake.url, "m", "en", 30, realtime_protocol="sglang"))
+        self.assertTrue(all(r["ok"] and r["text"] == "SAMPLE NUMBER" for r in rows), [r.get("error") for r in rows])
+        self.assertFalse(any(r["violations"] for r in rows), rows[0]["violations"])  # numbered appends in order
+        self.assertEqual(self.fake.sessions, 2)
+        self.assertEqual(lv["verification"]["level"], "final-only")
+
+    def test_baseline_alone_as_fast_as_the_server_goes(self):
+        # the WER baseline: one stream alone at pace 0, both protocols, its text that of the level
+        made = datasets.streams(self.samples, 3, 1.5, seed=0)
+        for protocol in ("openai", "sglang"):
+            self.fake.sglang = protocol == "sglang"
+            client = Client(self.fake.url, "m", "en", 30, realtime_protocol=protocol)
+            t = time.perf_counter()
+            r = asyncio.run(client.realtime_continuous([made[2]], 1.5, 0.0, 100, 0.0, 0))[0]
+            self.assertTrue(r["ok"], r.get("error"))
+            self.assertLess(time.perf_counter() - t, 1.0, protocol)  # 1.5 s of audio, not in real time
+        self.fake.sglang = False
+        rows, _ = self.run_level(3)
+        self.assertEqual(r["id"], rows[2]["id"])
+
+    def test_progress_events_verify_processing(self):
+        self.fake.progress = True
+        rows, lv = self.run_level(2)
+        self.assertEqual(lv["verification"]["level"], "events")
+        # a lower bound: what the sparse reports show done, never more than was sent
+        self.assertGreater(lv["processing"]["observed_audio_per_s"], 0.5 * 2)
+        self.assertLessEqual(lv["processing"]["observed_audio_per_s"], lv["offered_audio_per_s"] + 0.1)
+        self.assertLess(lv["processing_lag_p95_s"], 0.5)
+
+    def test_slow_server_fails_on_finalization_and_lag(self):
+        self.fake.progress, self.fake.speed = True, 0.5
+        rows, lv = self.run_level(2, duration=2.0)
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertGreater(lv["p95_s"], 1.0)  # the final text waits for half the audio
+        self.assertTrue(any(r.startswith("final text P95") for r in lv["fail_reasons"]), lv["fail_reasons"])
+        self.assertTrue(lv["backlog_growing"], lv.get("processing_lag_windows_s"))
+        self.assertLess(lv["processing"]["observed_audio_per_s"], 0.95 * 2)
+        self.assertFalse(lv["invalid_reasons"])
+
+    def test_silent_server_times_out(self):
+        self.fake.silent = True
+        rows, lv = self.run_level(2, final_s=0.3)
+        self.assertTrue(all(not r["ok"] and "no final text within 0.3 s" in r["error"] for r in rows), rows)
+        self.assertEqual(lv["status"], report.FAIL)
+
+    def test_slow_handshake_is_outside_the_measured_time(self):
+        self.fake.handshake_delay = 0.3
+        rows, lv = self.run_level(2)
+        self.assertGreater(lv["handshake_p50_s"], 0.3)
+        self.assertEqual(lv["status"], report.PASS, lv["fail_reasons"] + lv["invalid_reasons"])
+        rows, lv = self.run_level(2, handshake_s=0.1)
+        self.assertTrue(lv["not_run"] and all(r.get("setup_failed") for r in rows))
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertIn("handshake timeout", lv["fail_reasons"][-1])
+
+    def test_100_streams_on_a_server_of_33(self):
+        self.fake.max_sessions = 33
+        self.samples = [sample(i) for i in range(100)]
+        rows, lv = self.run_level(100, duration=1.0, warmup=0.2, chunk_ms=100)
+        self.assertNotEqual(lv["status"], report.PASS)
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertEqual((lv["rejected"], lv["failed"]), (67, 0))
+        self.assertIn("67 of 100 streams did not open", lv["fail_reasons"][-1])
+
+    def test_server_that_stops_reading_is_backpressure_not_the_client(self):
+        self.fake.stop_reading = 5.0
+        # large packets fast, so that the socket buffers fill within the test
+        rows, lv = self.run_level(1, duration=3.0, warmup=0.0, chunk_ms=1000, pace=20.0, send_s=0.5)
+        self.assertTrue(rows[0]["error"].startswith("ValueError: packet"), rows[0].get("error"))
+        self.assertIn("the server stopped reading", rows[0]["error"])
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertFalse(lv["invalid_reasons"], lv["invalid_reasons"])
+
+    def test_client_event_loop_overload_is_invalid(self):
+        client = Client(self.fake.url, "m", "en", 30)
+        made = datasets.streams(self.samples, 2, 1.5, 0.3, seed=0)
+
+        async def level():
+            async def stall():  # something else hogging the client's event loop
+                for _ in range(8):
+                    await asyncio.sleep(0.05)
+                    time.sleep(0.15)
+
+            rows, _ = await asyncio.gather(client.realtime_continuous(made, 1.5, 0.3, 20, 1.0, 0), stall())
+            return rows
+
+        rows = asyncio.run(level())
+        lv = report.summarize("realtime", 2, rows, sla=5.0, max_reject=0.0, loop_lag=client.loop_lag)
+        self.assertEqual(lv["status"], report.INVALID, lv)
+        self.assertGreater(lv["late_share"], 0.01)
+        self.assertLess(lv["blocked_share"], 0.01)  # not put on the server
+
+
+class Sustain(unittest.TestCase):
+    def setUp(self):
+        self.fake = Fake()
+        self.samples = [sample(i) for i in range(5)]
+
+    def tearDown(self):
+        self.fake.close()
+
+    def test_speech_ratio_spaces_requests_out(self):
+        client = Client(self.fake.url, "m", "en", 10)
+        full = asyncio.run(client.sustain(self.samples, 4, 2.0, 0.0, 0, speech_ratio=1.0))
+        half = asyncio.run(client.sustain(self.samples, 4, 2.0, 0.0, 0, speech_ratio=0.5))
+        self.assertLess(len(half), 0.8 * len(full))
+        self.assertGreater(len(half), 0.25 * len(full))
+        again = asyncio.run(client.sustain(self.samples, 4, 2.0, 0.0, 0, speech_ratio=0.5))
+        self.assertEqual(sorted(round(r["t_due"], 6) for r in again), sorted(round(r["t_due"], 6) for r in half))
+        lv = report.summarize("sustain", 4, half, sla=1.0, max_reject=0.0)
+        self.assertAlmostEqual(lv["offered_audio_per_s"], 4 * 0.5, delta=1.2)
+        self.assertIsNotNone(lv["in_flight"])
+
+    def test_schedule_does_not_wait_for_the_server(self):
+        self.fake.transcribe_delay = 0.6  # replies take two utterances' time
+        client = Client(self.fake.url, "m", "en", 10)
+        rows = asyncio.run(client.sustain(self.samples, 2, 1.5, 0.0, 0, speech_ratio=1.0))
+        self.assertTrue(all(r["t_send"] - r["t_due"] < 0.05 for r in rows))  # sent when due, reply or not
+        lv = report.summarize("sustain", 2, rows, sla=1.0, max_reject=0.0)
+        self.assertGreater(lv["in_flight"]["max"], 2)  # more than one a user waits on the server
+        self.assertGreaterEqual(lv["p50_s"], 0.6)  # the wait counts in the delay
+
+
+class Cli(unittest.TestCase):
+    def parse_fails(self, *argv):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            parse(list(argv))
+
+    def test_checks(self):
+        self.parse_fails("--mode", "sustain", "--request-rate", "2", "--max-concurrency", "0")
+        self.parse_fails("--mode", "sustain", "--speech-ratio", "0")
+        self.parse_fails("--mode", "sustain", "--speech-ratio", "1.5")
+        self.parse_fails("--duration", "0")
+        self.parse_fails("--warmup", "20", "--duration", "10")
+        self.parse_fails("--sla-final", "-1")
+        self.parse_fails("--concurrency", "0")
+        self.parse_fails("--mode", "sustain", "--request-rate", "inf")
+        self.parse_fails("--min-fulfillment", "0")
+        self.parse_fails("--max-wer-delta", "x")
+        self.parse_fails("--mode", "realtime", "--pace", "0")
+        self.parse_fails("--mode", "realtime", "--lengths", "5")
+
+    def test_compatibility(self):
+        _, a, levels, sla, rate, _, cont = parse(["--mode", "realtime", "--realtime-duration", "120", "--concurrency", "4"])
+        self.assertEqual((a.duration, levels, cont), (120.0, [4], True))
+        self.assertEqual(sla["first_text"], 1.0)
+        _, a, *_ = parse(["--mode", "realtime", "--realtime-workload", "sessions", "--lengths", "5"])
+        self.assertEqual(a.realtime_workload, "sessions")
+        _, a, levels, _, rate, _, _ = parse(["--mode", "sustain", "--request-rate", "2,inf", "--max-concurrency", "8"])
+        self.assertTrue(rate and math.isinf(levels[-1]))
+        self.assertIsNone(parse(["--max-wer-delta", "off"])[1].max_wer_delta)
+
+    def test_json_is_standard_with_an_infinite_rate(self):
+        text = dump(dict(rate=float("inf"), low=-float("inf"), x=float("nan"), n=np.float64(2.5), xs=[float("inf")]))
+        self.assertEqual(json.loads(text), dict(rate="inf", low="-inf", x=None, n=2.5, xs=["inf"]))
+        self.assertNotIn("Infinity", text)
+        self.assertNotIn("NaN", text)
+
+
+
+class ProgressCoverage(unittest.TestCase):
+    """The processing the server reports counts only as far as it covers the streams and the
+    measured time: nothing is extrapolated from a few streams or a moment."""
+
+    def level(self, rows, n):
+        return report.summarize("realtime", n, rows, sla=1.0, max_reject=0.0)
+
+    def rows(self, n, report_t=lambda i: np.arange(1.0, 10.0, 0.25), behind=0.2):
+        out = []
+        for i in range(n):
+            r = stream_row(i, [0.1 * (j + 1) for j in range(100)])
+            ts = report_t(i)
+            r["_progress"] = [(float(t), max(0.0, float(t) - behind)) for t in ts]
+            out.append(r)
+        return out
+
+    def test_one_stream_of_100_reporting_is_not_verified(self):
+        lv = self.level(self.rows(100, lambda i: np.arange(1.0, 10.0, 0.25) if i == 0 else []), 100)
+        p = lv["processing"]
+        self.assertEqual(p["streams_reporting"], 1)
+        self.assertNotEqual(lv["verification"]["status"], "verified")
+        self.assertIsNone(p["verified_audio_per_s"])
+        self.assertAlmostEqual(p["observed_audio_per_s"], 1.0, delta=0.1)  # what that one stream showed, no more
+        self.assertIsNone(lv["rtfx"])  # never the extrapolated 100
+
+    def test_every_stream_reporting_only_at_the_start_is_not_verified(self):
+        lv = self.level(self.rows(100, lambda i: [1.0, 1.1]), 100)
+        self.assertLess(lv["processing"]["time_coverage"], 0.05)
+        self.assertNotEqual(lv["verification"]["status"], "verified")
+        self.assertIsNone(lv["processing"]["verified_audio_per_s"])
+
+    def test_streams_that_stop_reporting_halfway(self):
+        lv = self.level(self.rows(100, lambda i: np.arange(1.0, 10.0, 0.25) if i >= 20 else np.arange(1.0, 5.0, 0.25)), 100)
+        p = lv["processing"]
+        self.assertEqual((p["streams_reporting"], p["streams_covered"]), (100, 80))
+        self.assertEqual(lv["verification"]["status"], "partial")
+        self.assertIsNone(p["verified_audio_per_s"])
+
+    def test_full_and_accurate_progress_is_verified(self):
+        lv = self.level(self.rows(100), 100)
+        p = lv["processing"]
+        self.assertEqual((lv["verification"]["status"], p["streams_covered"]), ("verified", 100))
+        self.assertAlmostEqual(p["verified_audio_per_s"], 100.0, delta=3.0)
+        self.assertAlmostEqual(lv["rtfx"], p["verified_audio_per_s"])
+        self.assertEqual(lv["status"], report.PASS, lv["fail_reasons"])
+
+    def test_progress_that_goes_back_or_past_the_audio_sent_is_refused(self):
+        rows = self.rows(2)
+        rows[0]["_progress"][10] = (rows[0]["_progress"][10][0], 0.0)          # goes back
+        rows[1]["_progress"][10] = (rows[1]["_progress"][10][0], 1000.0)       # past what was sent
+        lv = self.level(rows, 2)
+        self.assertEqual(lv["processing"]["invalid_samples"], 2)
+        self.assertEqual(lv["processing"]["streams_covered"], 0)
+        self.assertNotEqual(lv["verification"]["status"], "verified")
+
+
+class MetricsPerModel(unittest.TestCase):
+    TEXT = ('vwedjat_audio_input_seconds_total{{model="a"}} {ra}\n'
+            'vwedjat_audio_processed_seconds_total{{model="a"}} {pa}\n'
+            'vwedjat_audio_input_seconds_total{{model="b"}} {rb}\n'
+            'vwedjat_audio_processed_seconds_total{{model="b"}} {pb}\n'
+            'vwedjat_stage_busy_seconds_total{{model="a",stage="asr"}} {pa}\n'
+            'vwedjat_stage_busy_seconds_total{{model="b",stage="asr"}} {pb}\n')
+
+    def snap(self, **kw):
+        return server.parse(self.TEXT.format(**kw))
+
+    def test_another_model_does_not_count(self):
+        # A, benchmarked, does 30 s of audio a second; B next to it 70
+        before, after = self.snap(ra=0, pa=0, rb=0, pb=0), self.snap(ra=100, pa=30, rb=70, pb=70)
+        d = server.delta(before, after, 1.0, model="a")
+        self.assertEqual(d["audio"]["processed_per_s"], 30.0)
+        self.assertEqual(set(d["stages"]), {"asr"})
+        self.assertEqual(d["stages"]["asr"]["busy"], 30.0)
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]
+        lv = report.summarize("realtime", 100, rows, sla=1.0, max_reject=0.0)
+        report.verify_metrics(lv, dict(d, metrics_model=dict(label="a", status="matched"), time_coverage=1.0))
+        self.assertEqual(lv["status"], report.FAIL)
+        self.assertEqual(lv["server_processed_audio_per_s"], 30.0)
+
+    def test_the_label_comes_from_the_served_model(self):
+        snap = self.snap(ra=0, pa=0, rb=0, pb=0)
+        info = dict(data=[dict(id="m1", arch="a"), dict(id="m2", arch="b")])
+        self.assertEqual(server.model_label(info, "m1", snap), dict(label="a", status="matched",
+                                                                    note="served m1, metrics label a (its arch)"))
+        both = dict(data=[dict(id="m1", arch="a"), dict(id="m2", arch="a")])
+        self.assertEqual(server.model_label(both, "m1", snap)["status"], "ambiguous")
+        self.assertIsNone(server.model_label(both, "m1", snap)["label"])
+        # a label given cannot split two models that share it
+        self.assertEqual(server.model_label(both, "m1", snap, explicit="a")["status"], "ambiguous")
+        other = dict(data=[dict(id="m1"), dict(id="m2")])  # a server without arch
+        self.assertEqual(server.model_label(other, "m1", snap, explicit="a")["status"], "explicit")
+        one = server.parse('vwedjat_audio_input_seconds_total{model="x"} 1\n')
+        self.assertEqual(server.model_label(dict(data=[dict(id="m")]), "m", one)["label"], "x")
+        self.assertEqual(server.model_label(dict(data=[dict(id="m"), dict(id="n")]), "m", snap)["status"], "ambiguous")
+        self.assertEqual(server.model_label(None, "m", None)["status"], "none")
+
+    def test_ambiguous_metrics_do_not_verify(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(2)]
+        lv = report.summarize("realtime", 2, rows, sla=1.0, max_reject=0.0)
+        report.verify_metrics(lv, dict(audio=dict(received_per_s=2.0, processed_per_s=2.0),
+                                       metrics_model=dict(label=None, status="ambiguous", note="x")))
+        self.assertEqual(lv["verification"]["level"], "final-only")
+        self.assertIsNone(lv.get("server_processed_audio_per_s"))
+
+    def test_counter_reset_and_missing_metrics_are_null(self):
+        before, after = self.snap(ra=50, pa=50, rb=0, pb=0), self.snap(ra=10, pa=5, rb=0, pb=0)  # restarted
+        d = server.delta(before, after, 1.0, model="a")
+        self.assertIsNone(d["audio"]["processed_per_s"])
+        self.assertIn("vwedjat_audio_processed_seconds_total", d["resets"])
+        first = server.parse('vwedjat_audio_input_seconds_total{model="a"} 0\n')
+        d = server.delta(first, self.snap(ra=1, pa=1, rb=0, pb=0), 1.0, model="a")
+        self.assertIsNone(d["audio"]["processed_per_s"])  # not in the first snapshot: no delta, not 0
+        self.assertEqual(d["audio"]["received_per_s"], 1.0)
+
+
+class WerCoverage(unittest.TestCase):
+    def rows(self, n, wrong):
+        return [dict(id=f"x{i}", stream=i, ok=True, substitutions=100 if i in wrong else 0, deletions=0, insertions=0,
+                     hits=0 if i in wrong else 100) for i in range(n)]
+
+    def test_one_good_stream_does_not_vouch_for_99_bad_ones(self):
+        rows = self.rows(100, wrong=set(range(1, 100)))
+        planned = report.wer_sample(rows, 16)
+        self.assertEqual(len(planned), 16)
+        self.assertGreater(len({int(i[1:]) for i in planned} - {0}), 10)  # spread over the streams, not the first
+        base = {i: [wer.Edits(hits=100)] for i in planned}
+        lv = report.wer_gate(report.finish(dict(fail_reasons=[], invalid_reasons=[])), rows, base, planned, 0.01)
+        g = lv["wer_gate"]
+        self.assertEqual((g["status"], lv["status"]), ("fail", report.FAIL))
+        self.assertEqual(g["matched_streams"], 16)
+        self.assertAlmostEqual(g["word_coverage"], 0.16)
+        self.assertAlmostEqual(g["level_wer"], 0.99)
+
+    def test_missing_baselines_make_it_partial(self):
+        rows = self.rows(20, wrong=set())
+        planned = report.wer_sample(rows, 8)
+        base = {i: [wer.Edits(hits=100)] for i in planned[:4]}
+        g = report.wer_gate(report.finish(dict(fail_reasons=[], invalid_reasons=[])), rows, base, planned, 0.01)["wer_gate"]
+        self.assertEqual((g["status"], g["matched_streams"], g["planned"]), ("partial", 4, 8))
+        g = report.wer_gate(report.finish(dict(fail_reasons=[], invalid_reasons=[])), rows, {}, planned, 0.01)["wer_gate"]
+        self.assertEqual(g["status"], "unverified")
+
+    def test_sample_is_reproducible_and_takes_every_stream_when_few(self):
+        rows = self.rows(5, wrong=set())
+        self.assertEqual(report.wer_sample(rows, 16), [f"x{i}" for i in range(5)])
+        big = self.rows(300, wrong=set())
+        self.assertEqual(report.wer_sample(big, 16), report.wer_sample(list(reversed(big)), 16))
+        offline = [dict(id=f"s{i % 40}") for i in range(200)]  # requests: distinct samples
+        self.assertEqual(len(report.wer_sample(offline, 16)), 16)
+        self.assertEqual(report.wer_sample(offline, 16), report.wer_sample(offline[::-1], 16))
+
+    def test_streams_keep_their_audio_at_every_level(self):
+        src = [sample(i) for i in range(40)]
+        small, large = datasets.streams(src, 4, 2.0, seed=0), datasets.streams(src, 16, 2.0, seed=0)
+        self.assertEqual([m.id for m in small], [m.id for m in large[:4]])  # a baseline holds for every level
+        self.assertEqual(len({m.parts[0].id for m in large}), 16)
+
+
+class VerificationEvidence(unittest.TestCase):
+    """Only processed audio verifies processing: not a backlog of 0, not received audio, and
+    not the better of two sources that disagree."""
+
+    def level(self, progress=None, **seen):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]
+        if progress:
+            for r in rows:
+                r["_progress"] = [(float(t), progress(float(t))) for t in np.arange(1.0, 10.0, 0.25)]
+        lv = report.summarize("realtime", 100, rows, sla=1.0, max_reject=0.0)
+        if seen:
+            report.verify_metrics(lv, dict(dict(metrics_model=dict(label="m", status="matched"), time_coverage=1.0), **seen))
+        return lv
+
+    def refused(self, lv, status=report.PASS):
+        self.assertEqual(lv["status"], status, lv["fail_reasons"])
+        self.assertNotEqual(lv["verification"]["status"], "verified")
+        self.assertIsNone(lv["rtfx"])
+        self.assertIsNone(verified_capacity({100: lv}))
+        self.assertIsNone(measured_at(lv)["verified_processed_audio_per_s"])
+
+    FLAT = dict(mean=0.0, max=0.0, windows=[0.0] * 6)
+
+    def test_backlog_gauge_alone(self):
+        lv = self.level(audio=dict(received_per_s=None, processed_per_s=None), audio_backlog=self.FLAT)
+        self.refused(lv)
+        self.assertEqual(capacity_of({100: lv})[0], 100)  # the client-side capacity stands
+
+    def test_received_counter_alone(self):
+        self.refused(self.level(audio=dict(received_per_s=100.0, processed_per_s=None)))
+        self.refused(self.level(audio=dict(received_per_s=100.0, processed_per_s=None), audio_backlog=self.FLAT))
+
+    def test_growing_backlog_without_a_processed_counter_fails(self):
+        lv = self.level(audio=dict(received_per_s=100.0, processed_per_s=None),
+                        audio_backlog=dict(mean=30, max=60, windows=[10, 20, 30, 40, 50, 60]))
+        self.refused(lv, report.FAIL)
+        self.assertTrue(any("backlog" in r for r in lv["fail_reasons"]), lv["fail_reasons"])
+
+    def test_valid_processed_counter_verifies(self):
+        lv = self.level(audio=dict(received_per_s=100.0, processed_per_s=100.0), audio_backlog=self.FLAT)
+        self.assertEqual((lv["status"], lv["verification"]["status"], lv["rtfx"]), (report.PASS, "verified", 100.0))
+        self.assertEqual(verified_capacity({100: lv}), 100)
+
+    def test_processed_past_the_audio_sent_is_not_a_valid_counter(self):
+        self.refused(self.level(audio=dict(received_per_s=None, processed_per_s=170.0)))
+
+    def test_a_growing_backlog_takes_a_verified_counter_back(self):
+        self.refused(self.level(audio=dict(received_per_s=100.0, processed_per_s=100.0),
+                                audio_backlog=dict(mean=30, max=60, windows=[10, 20, 30, 40, 50, 60])), report.FAIL)
+
+    def test_sources_that_disagree(self):
+        good, slow = (lambda t: t - 0.2), (lambda t: 0.5 * t)
+        # the counter shows half of what the events do, and the other way round
+        self.refused(self.level(good, audio=dict(received_per_s=100.0, processed_per_s=50.0)), report.FAIL)
+        self.refused(self.level(slow, audio=dict(received_per_s=100.0, processed_per_s=100.0)), report.FAIL)
+        # a counter over part of the time only is no ground to fail on, but one to doubt the events
+        lv = self.level(good, time_coverage=0.6, audio=dict(received_per_s=100.0, processed_per_s=50.0))
+        self.refused(lv)
+        self.assertEqual(lv["verification"]["status"], "conflict")
+        # both agree
+        lv = self.level(good, audio=dict(received_per_s=100.0, processed_per_s=100.0))
+        self.assertEqual((lv["status"], lv["verification"]["level"], lv["verification"]["status"]),
+                         (report.PASS, "events+metrics", "verified"))
+
+    def test_covered_streams_that_fall_behind_fail_whatever_the_rest_says(self):
+        rows = [stream_row(i, [0.1 * (j + 1) for j in range(100)]) for i in range(100)]
+        for r in rows[:50]:  # half of the streams report, all along, half of their audio done
+            r["_progress"] = [(float(t), 0.5 * float(t)) for t in np.arange(1.0, 10.0, 0.25)]
+        lv = report.summarize("realtime", 100, rows, sla=1.0, max_reject=0.0)
+        report.verify_metrics(lv, dict(metrics_model=dict(label="m", status="matched"), time_coverage=1.0,
+                                       audio=dict(received_per_s=100.0, processed_per_s=100.0)))
+        self.refused(lv, report.FAIL)
+
+
+class StreamIdentity(unittest.TestCase):
+    def test_same_first_sample_and_count_in_another_order(self):
+        src = [sample(i) for i in range(4)]
+        seen = {}
+        for seed in range(40):
+            st = datasets.streams(src, 1, 1.2, seed=seed)[0]
+            order = tuple(p.id for p in st.parts)
+            self.assertEqual(seen.setdefault(st.id, order), order)  # one id, one audio
+        self.assertGreater(len(seen), 10)
+
+    def test_id_is_the_same_in_every_process(self):
+        st = datasets.streams([sample(i) for i in range(4)], 1, 1.2, seed=0)[0]
+        code = ("from benchmarks import datasets; from benchmarks.test_benchmarks import sample; "
+                "print(datasets.streams([sample(i) for i in range(4)], 1, 1.2, seed=0)[0].id)")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                             env=dict(os.environ, PYTHONHASHSEED="7")).stdout.strip()
+        self.assertEqual(out, st.id)
+
+
+class BaselineCache(unittest.TestCase):
+    MODEL = baseline.model_identity("m", dict(data=[dict(id="m", arch="a", created=1)]), None, None)
+    BASE = dict(model=MODEL, base_url="http://h", dataset=dict(name="d", revision="r1"), language="en",
+                path=dict(endpoint="realtime", protocol="openai", chunk_ms=100.0, pace=0.0))
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = Path(self.dir.name) / "wer-baseline.json"
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def test_reused_for_the_same_identity_only(self):
+        k = baseline.key(**self.BASE)
+        c = baseline.Cache(self.path)
+        c.texts(k)["x"] = "text"
+        c.save()
+        self.assertEqual(baseline.Cache(self.path).texts(baseline.key(**self.BASE)), {"x": "text"})
+        other = baseline.model_identity("m", None, None, "sha256:1")
+        for change in (dict(dataset=dict(name="d", revision="r2")), dict(language="de"), dict(model=other),
+                       dict(base_url="http://other"), dict(path=dict(self.BASE["path"], protocol="sglang")),
+                       dict(path=dict(self.BASE["path"], chunk_ms=200.0)), dict(path=dict(self.BASE["path"], pace=1.0))):
+            self.assertEqual(baseline.Cache(self.path).texts(baseline.key(**dict(self.BASE, **change))), {}, change)
+        # asked to refresh: this run's identity starts empty, once
+        c = baseline.Cache(self.path, refresh=True)
+        self.assertEqual(c.texts(k), {})
+        c.texts(k)["x"] = "new"
+        self.assertEqual(c.texts(k), {"x": "new"})
+
+    def test_model_identity(self):
+        again = baseline.model_identity("m", dict(data=[dict(id="m", arch="a", created=2, permission=[1])]), None, None)
+        self.assertEqual(again, self.MODEL)  # a time or a random id in the answer does not lose the cache
+        self.assertFalse(self.MODEL["checkpoint_known"])
+        q8 = baseline.model_identity("m", None, dict(models=[dict(id="m", details="700 MiB")]), None)
+        f16 = baseline.model_identity("m", None, dict(models=[dict(id="m", details="1300 MiB")]), None)
+        self.assertNotEqual(q8, f16)
+        self.assertTrue(baseline.model_identity("m", None, None, "rev1")["checkpoint_known"])
+
+    def test_an_older_cache_is_not_read_and_another_file_not_replaced(self):
+        old = {json.dumps([dict(id="m"), "http://h", "d", "r1", "en", 0, "http"]): {"s3~4": "old"}}
+        for text in (json.dumps(old), json.dumps(dict(schema=1, baselines=old))):
+            self.path.write_text(text)
+            c = baseline.Cache(self.path)
+            self.assertEqual(c.data, {})
+            self.assertIn("schema 1", c.ignored)
+        for text in ("not json", "[1]", '{"name": "a file of the user"}'):
+            self.path.write_text(text)
+            with self.assertRaises(ValueError):
+                baseline.Cache(self.path)
+            self.assertEqual(self.path.read_text(), text)
+
+
+class EndToEnd(unittest.TestCase):
+    """main() against the fake server: what is printed and written."""
+
+    def setUp(self):
+        self.fake = Fake()
+        self.fake.echo = True
+        self.dir = tempfile.TemporaryDirectory()
+        self.load, datasets.load = datasets.load, lambda *a, **k: [sample(i) for i in range(20)]
+
+    def tearDown(self):
+        datasets.load = self.load
+        self.dir.cleanup()
+        self.fake.close()
+
+    def run_main(self, name, *argv):
+        out, text = Path(self.dir.name) / name, io.StringIO()
+        with contextlib.redirect_stdout(text), contextlib.redirect_stderr(io.StringIO()):
+            code = main(["--base-url", self.fake.url, "--model", "m", "--wait", "0", "--out", str(out), "--mode", "realtime",
+                         "--duration", "1.2", "--warmup", "0.2", "--chunk-ms", "20", "--min-fulfillment", "0.9",
+                         "--refine", "0", *argv])
+        self.assertEqual(code, 0, text.getvalue())
+        return json.loads((out / "results.json").read_text()), text.getvalue()
+
+    def test_a_backlog_of_zero_is_not_a_verified_capacity(self):
+        self.fake.metrics, self.fake.processed_counter = True, False
+        res, text = self.run_main("a", "--concurrency", "2", "--min-progress-coverage", "0.1")
+        b, lv = res["capacity_bounds"]["all"], res["levels"][0]
+        self.assertEqual((b["capacity"], b["client_sla_capacity"]), (2, 2), text)
+        self.assertIsNone(b["verified_processing_capacity"])
+        self.assertIsNone(b["measured"]["verified_processed_audio_per_s"])
+        self.assertIsNone(lv["rtfx"])
+        self.assertIsNotNone(lv["server_audio_backlog"])
+        self.assertEqual(lv["server_metrics"]["status"], "no-processed-counter")
+        self.assertIn("verified processing capacity: none", text)
+        self.assertNotIn("and no growing backlog", text)  # not claimed for a backlog nobody verified
+
+    def test_baselines_are_sent_once(self):
+        res, _ = self.run_main("a", "--concurrency", "1,2")
+        self.assertEqual((res["wer_baseline"]["sent"], res["wer_baseline"]["reused"]), (2, 1))  # stream 0 at both levels
+        res, _ = self.run_main("b", "--concurrency", "1,2")
+        self.assertEqual((res["wer_baseline"]["sent"], res["wer_baseline"]["reused"]), (0, 3))
+        res, _ = self.run_main("c", "--concurrency", "1", "--checkpoint-id", "other")
+        self.assertEqual(res["wer_baseline"]["sent"], 1)
+        res, text = self.run_main("d", "--concurrency", "1", "--wer-baseline-refresh")
+        self.assertEqual(res["wer_baseline"]["sent"], 1)
+        self.assertIn("the server does not name its checkpoint", text)
 
 
 if __name__ == "__main__":

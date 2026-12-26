@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import hashlib
+
 import numpy as np
 
 from benchmarks import wer
@@ -14,6 +16,17 @@ PCTS = (50, 90, 95, 99)  # every latency is reported at these
 GATE_PCT = 95            # and passes or fails at this one
 MAX_LATE_SHARE = 0.01    # realtime: past this share of packets sent late, the client is the bottleneck
 TREND_WINDOWS = 6        # windows of the measured time a backlog trend is read over
+MIN_FULFILLMENT = 0.99   # continuous realtime: at least this share of the audio asked for must go out
+MAX_WER_DELTA = 0.01     # WER may rise at most this much (absolute) over the same audio alone
+WER_SAMPLE = 16          # streams or samples per level whose WER is compared with the same audio alone
+LATE_S = 0.05            # a packet whose client or server part of its lag passes this is late or blocked
+
+# progress the server reports, by source: "events" (audio_end_ms in its events), "metrics"
+# (Prometheus counters and gauges); "final-only" without either
+MIN_PROGRESS_COVERAGE = 0.99  # share of the streams, and of the measured time, progress must cover to verify
+PROGRESS_MAX_GAP_S = 5.0     # a stream whose reports are further apart than this is not covered
+FINAL_ONLY = ("only the final text of each stream shows that the server got through its audio: the backlog "
+              "during the measured time was not observed")
 
 # A level's status. INVALID: the client could not keep its own pace, so the level says
 # nothing about the server; it neither passes nor fails.
@@ -105,6 +118,198 @@ def rising(means: list[float], min_growth: float = 2.0, rel_growth: float = 0.5,
     return None
 
 
+def _a(x) -> np.ndarray:
+    return np.asarray(x, dtype=np.float64)
+
+
+def _spread(xs) -> dict | None:
+    return None if not len(xs) else dict(mean=float(np.mean(xs)), min=float(np.min(xs)), max=float(np.max(xs)))
+
+
+def continuous(rows: list[dict], n: int, window: tuple[float, float], late_s: float = LATE_S,
+               windows: int = TREND_WINDOWS, loop_lag=None, min_coverage: float = MIN_PROGRESS_COVERAGE,
+               max_gap_s: float = PROGRESS_MAX_GAP_S, min_fulfillment: float = MIN_FULFILLMENT) -> dict:
+    """The numbers of a continuous realtime level over its measured window, from what each
+    stream sent and received (times relative to the level's start):
+
+    offered audio/s   seconds of audio in the packets sent within the window / its length
+    fulfillment       offered audio / (n x pace x window): the load asked for that went out
+    active streams    offered audio of each second of the window / pace: how many streams
+                      the server really got, at least, then (mean, min, max)
+    packets           those due in the window: their lag (sent - due), late when its client
+                      part passes late_s (the event loop was behind), blocked when its server
+                      part does (the socket did not take them)
+    loop lag          how late a 10 ms sleep of the client's event loop woke, P99
+    processing        with audio_end_ms in the server's events: see progress()
+
+    Nothing here is taken from the text: a partial says nothing of the audio a server has
+    left to do, as speech has pauses."""
+    lo, hi = window
+    span = hi - lo
+    streams = [r for r in rows if "_sent" in r]
+    pace = rows[0].get("pace", 1.0) if rows else 1.0
+    bins = np.linspace(lo, hi, max(windows, int(round(span))) + 1)
+    per_bin = np.zeros(len(bins) - 1)
+    parts = np.linspace(lo, hi, windows + 1)
+    per_part = np.zeros(windows)
+    offered = 0.0
+    counted = late = blocked = 0
+    lags, peaks, client, server = [], [], [], []
+    for r in streams:
+        sent, audio = _a(r["_sent"]), _a(r["_audio"])
+        inside = (sent >= lo) & (sent < hi)
+        offered += float(audio[inside].sum())
+        per_bin += np.histogram(sent, bins=bins, weights=audio)[0]
+        per_part += np.histogram(sent, bins=parts, weights=audio)[0]
+        if len(r["_send_lags"]) == len(sent) and len(sent):
+            lag = _a(r["_send_lags"])
+            due = (sent - lag >= lo) & (sent - lag < hi)
+            if due.any():
+                c, sv = _a(r["_client_lags"])[due], _a(r["_server_lags"])[due]
+                counted += int(due.sum())
+                late += int((c > late_s).sum())
+                blocked += int((sv > late_s).sum())
+                lags.append(lag[due])
+                peaks.append(float(lag[due].max()))
+                client.append(c)
+                server.append(sv)
+    target = n * pace * span
+    out = dict(
+        offered_audio_s=offered, offered_audio_per_s=offered / span if span > 0 else 0.0,
+        target_audio_per_s=n * pace, fulfillment=offered / target if target > 0 else None,
+        effective_streams=offered / span / pace if span > 0 and pace > 0 else None,
+        packets=counted, late_packets=late, blocked_packets=blocked,
+        late_share=late / counted if counted else None, blocked_share=blocked / counted if counted else None,
+        send_lag_p95_s=float(np.percentile(np.concatenate(lags), 95)) if lags else None,
+        session_max_send_lag_p95_s=q(peaks, 95), send_lag_max_s=max(peaks, default=None),
+        client_lag_p95_s=float(np.percentile(np.concatenate(client), 95)) if client else None,
+        server_lag_p95_s=float(np.percentile(np.concatenate(server), 95)) if server else None)
+    active = per_bin / (np.diff(bins) * pace) if pace > 0 else per_bin
+    out["streams"] = dict(
+        target=n,
+        active_audio=dict(_spread(active) or {}, windows=list(per_part / (np.diff(parts) * pace))) if streams else None,
+        websockets=occupancy(rows, "t_open", "t_close", window, windows=windows),
+        sending_audio=occupancy(rows, "t_audio", "t_commit", window, windows=windows))
+    # after the measured time: from the first commit to the last final text
+    finals = [r["t_final"] for r in rows if r.get("t_final") is not None]
+    commits = [r["t_commit"] for r in rows if r.get("t_commit") is not None]
+    out["streams"]["awaiting_final"] = (occupancy(rows, "t_commit", "t_final", (min(commits), max(finals)), windows=windows)
+                                        if finals and commits else None)
+    if loop_lag is not None:
+        t, x = _a(loop_lag[0]), _a(loop_lag[1])
+        x = x[(t >= lo) & (t < hi)]
+        out.update(loop_lag_p99_s=q(x, 99), loop_lag_max_s=float(x.max()) if len(x) else None)
+    gaps = []
+    for r in streams:
+        p = _a(r.get("_partials", []))
+        p = p[(p >= lo) & (p < hi)]
+        gaps += list(np.diff(p))
+    out.update(**pcts(gaps, "inter_chunk"), **pcts([r["handshake_s"] for r in rows if "handshake_s" in r], "handshake"))
+    # the first text comes during the ramp: how many streams were sending audio then
+    at = []
+    for r in rows:
+        if r["ok"] and r.get("first_text_s") is not None:
+            tf = r["t_audio"] + r["first_text_s"]
+            at.append(sum(1 for o in streams if o["t_audio"] <= tf < o.get("t_commit", np.inf)))
+    out["first_text_streams"] = _spread(at)
+    out["processing"] = progress(streams, n, window, pace, windows, min_coverage, max_gap_s, min_fulfillment)
+    if out["processing"]:
+        p = out["processing"]
+        out.update(**pcts(p.pop("_lags"), "processing_lag"), processing_lag_windows_s=p.pop("_lag_windows"))
+    return out
+
+
+def progress(streams: list[dict], n: int, window: tuple[float, float], pace: float, windows: int,
+             min_coverage: float = MIN_PROGRESS_COVERAGE, max_gap_s: float = PROGRESS_MAX_GAP_S,
+             min_fulfillment: float = MIN_FULFILLMENT) -> dict | None:
+    """What the server's own reports (audio_end_ms: seconds of a stream's audio it got
+    through) show of its processing over the window, and how far they can be trusted;
+    None when it sent none.
+
+    A report is invalid when it goes back, or past the audio sent by then (one packet of
+    slack); a stream with one is not used. A stream is covered when its reports reach
+    both ends of the window and none is more than the gap (max_gap_s, or a trend window
+    if shorter) from the next. Throughput, seconds of audio a second:
+
+    observed    the audio the reports show done within the window, all streams, / the
+                window: a lower bound, nothing assumed of what was not reported
+    estimated   each reporting stream's rate between its first and last report, scaled to
+                all n streams: an estimate, never used to judge the level
+    verified    the covered streams' rates added up, only when at least min_coverage of the
+                streams are covered, as much of the window is, and they were done at
+                min_fulfillment of the pace of their audio; else null
+
+    status: verified as above; behind when the covered streams, few or many, were done
+    slower than that (each of them is seen all along, so it counts against the server
+    whatever the others would show); partial when too little is covered; unverified when
+    no report can be used.
+
+    Also the processing lag (audio sent by then - audio done) of the valid reports."""
+    lo, hi = window
+    span = hi - lo
+    gap = min(max_gap_s, span / windows) if windows else max_gap_s
+    reporting = covered = invalid = duplicates = 0
+    observed = estimated = verified = 0.0
+    covered_time = 0.0
+    lag_t, lag_x = [], []
+    seen = False
+    for r in streams:
+        pr = r.get("_progress") or []
+        if not pr:
+            continue
+        seen = True
+        sent, audio = _a(r["_sent"]), _a(r["_audio"])
+        done = np.cumsum(audio)
+        slack = float(audio.max()) if len(audio) else 0.0
+        t, x = _a([a for a, _ in pr]), _a([b for _, b in pr])
+        i = np.searchsorted(sent, t, "right") - 1
+        sent_by = np.where(i >= 0, done[np.clip(i, 0, None)], 0.0)
+        # past the audio sent; then, of the rest, back below a report before it, or out of time order
+        past = x > sent_by + slack + 1e-9
+        xs, ts = x[~past], t[~past]
+        back = (xs < np.maximum.accumulate(np.concatenate([[-np.inf], xs]))[:-1]).sum() + (np.diff(ts) < 0).sum()
+        bad = int(past.sum() + back)
+        duplicates += int((np.diff(x) == 0).sum())
+        if bad:
+            invalid += bad
+            continue
+        inside = (t >= lo) & (t < hi)
+        if not inside.any():
+            continue
+        reporting += 1
+        ti, xi = t[inside], x[inside]
+        lag_t += list(ti)
+        lag_x += list(sent_by[inside] - xi)
+        observed += float(xi[-1] - xi[0])  # between reports inside the window only: a lower bound
+        rate = float(xi[-1] - xi[0]) / float(ti[-1] - ti[0]) if ti[-1] > ti[0] else None
+        if rate is not None:
+            estimated += rate
+        edges = np.diff(np.concatenate([[lo], ti, [hi]]))
+        covered_time += float(edges[edges <= gap].sum()) / span if span > 0 else 0.0
+        if rate is not None and edges.max() <= gap:
+            covered += 1
+            verified += rate
+    if not seen:
+        return None
+    stream_cov, time_cov = covered / n if n else 0.0, covered_time / n if n else 0.0
+    ok = stream_cov >= min_coverage and time_cov >= min_coverage
+    share = verified / (covered * pace) if covered and pace > 0 else None  # of the covered streams' audio
+    status = ("behind" if share is not None and share < min_fulfillment else "verified" if ok
+              else "partial" if reporting else "unverified")
+    lt, lx = _a(lag_t), _a(lag_x)
+    parts = np.linspace(lo, hi, windows + 1)
+    return dict(
+        source="events", status=status, streams_reporting=reporting, streams_covered=covered,
+        stream_coverage=stream_cov, time_coverage=time_cov, max_gap_s=gap, min_coverage=min_coverage,
+        invalid_samples=invalid, duplicate_samples=duplicates,
+        observed_audio_per_s=observed / span if span > 0 else None,
+        estimated_audio_per_s=estimated * n / reporting if reporting else None,
+        verified_audio_per_s=verified if status == "verified" else None,
+        processed_share=share,
+        _lags=lx, _lag_windows=[float(lx[(lt >= a) & (lt < b)].mean()) if ((lt >= a) & (lt < b)).any() else None
+                                for a, b in zip(parts, parts[1:])])
+
+
 def score_rows(rows: list[dict], refs: dict[str, str], alone: dict[str, str] | None) -> None:
     """Per request: WER fields against the transcript, and whether the text equals the one
     the server gave for the same sample alone."""
@@ -120,13 +325,22 @@ def score_rows(rows: list[dict], refs: dict[str, str], alone: dict[str, str] | N
 
 
 def summarize(mode: str, concurrency, rows: list[dict], *, sla, max_reject: float, rate: float | None = None,
-              max_late_share: float = MAX_LATE_SHARE, windows: int = TREND_WINDOWS) -> dict:
-    """One level. sla: seconds for every SLA, or {name: seconds} (SLAS). A level passes with
-    no failed request, at most max_reject rejected, each P95 of gates(mode) within its SLA,
-    and no backlog that keeps growing (sustain: requests due and not answered; realtime:
-    finals awaited) over `windows` parts of the measured time. It is INVALID, neither passed
-    nor failed, when the client sent more than max_late_share of its realtime packets late.
-    Protocol violations, retries and rejections are counted apart."""
+              max_late_share: float = MAX_LATE_SHARE, windows: int = TREND_WINDOWS,
+              min_fulfillment: float = MIN_FULFILLMENT, late_s: float = LATE_S, loop_lag=None,
+              min_progress_coverage: float = MIN_PROGRESS_COVERAGE, progress_max_gap_s: float = PROGRESS_MAX_GAP_S) -> dict:
+    """One level. sla: seconds for every SLA, or {name: seconds} (SLAS).
+
+    PASS: no failed request, at most max_reject rejected, each P95 of gates(mode) within its
+    SLA, no backlog that keeps growing over `windows` parts of the measured time (sustain:
+    requests due and not answered; realtime sessions: finals awaited; continuous: the
+    processing lag, when the server reports it), and for realtime no more than
+    max_late_share of the packets blocked by the server's socket; continuous realtime also
+    needs min_fulfillment of the audio asked for sent, and every stream open before it starts.
+    INVALID, neither passed nor failed: the client was the bottleneck (more than
+    max_late_share of the packets late through its own event loop, the loop's P99 lag past
+    late_s, out of open files) or a continuous level sent too little audio with no sign of
+    why. Anything else wrong: FAIL. Protocol violations, retries and rejections are counted
+    apart. finish() turns the reasons into the status, again after more checks."""
     if not isinstance(sla, dict):
         sla = dict.fromkeys(SLAS, float(sla))
     metric = "delay_s" if mode == "sustain" else "latency_s"
@@ -139,13 +353,14 @@ def summarize(mode: str, concurrency, rows: list[dict], *, sla, max_reject: floa
     matches = [r["match"] for r in ok if "match" in r]
     retries = [r.get("retries", 0) for r in counted]
     rejected = sum(1 for r in counted if r["rejected"])
-    failed = sum(1 for r in counted if not r["ok"] and not r["rejected"])
+    failed = sum(1 for r in counted if not r["ok"] and not r["rejected"] and not r.get("not_run"))
+    is_continuous = bool(rows) and rows[0].get("workload") == "continuous"
     level = dict(
         mode=mode, concurrency=concurrency, metric=metric,
         requests=len(counted), ok=len(ok), rejected=rejected, failed=failed,
         error_rate=failed / max(1, len(counted)), reject_rate=rejected / max(1, len(counted)),
         retries=sum(retries), retried=sum(1 for x in retries if x),
-        errors=sorted({r["error"] for r in counted if not r["ok"]})[:3],
+        errors=sorted({r["error"] for r in counted if not r["ok"] and "error" in r})[:3],
         mean_s=float(np.mean(xs)) if xs else None, **pcts(xs), max_s=max(xs, default=None),
         rtf_mean=float(np.mean(rtfs)) if rtfs else None, rtf_p90=q(rtfs, 90), rtf_p95=q(rtfs, 95),
         rtfx=audio_per_s, requests_per_s=req_per_s,
@@ -164,16 +379,24 @@ def summarize(mode: str, concurrency, rows: list[dict], *, sla, max_reject: floa
     gaps = [g for r in ok for g in r.get("inter_chunk_s", [])]
     if first or gaps:
         level.update(**pcts(first, "first_text"), **pcts(gaps, "inter_chunk"))
-    if mode == "realtime":
+    reasons, invalid = [], []
+    if mode == "realtime" and is_continuous:
+        level.update(workload="continuous", violations=sum(len(r.get("violations", [])) for r in counted),
+                     **continuous(rows, concurrency, window, late_s, windows, loop_lag, min_progress_coverage,
+                                  progress_max_gap_s, min_fulfillment))
+        level.update(rtfx=None, requests_per_s=None)  # processed audio is the server's to say: settle()
+    elif mode == "realtime":
         packets = [r for r in counted if "packets" in r]
         # Unequal utterance lengths give each session a different number of packets.
         samples = [r["_send_lags"] for r in packets if r.get("_send_lags")]
         peaks = [r["send_lag_max_s"] for r in packets if r.get("send_lag_max_s") is not None]
         n_packets, late = sum(r["packets"] for r in packets), sum(r["late_packets"] for r in packets)
+        blocked = sum(r.get("blocked_packets", 0) for r in packets)
         level.update(
-            violations=sum(len(r.get("violations", [])) for r in counted),
+            workload="sessions", violations=sum(len(r.get("violations", [])) for r in counted),
             connect_p95_s=q([r["connect_s"] for r in ok if "connect_s" in r], 95),
             packets=n_packets, late_packets=late, late_share=late / n_packets if n_packets else None,
+            blocked_packets=blocked, blocked_share=blocked / n_packets if n_packets else None,
             send_lag_p95_s=float(np.percentile(np.concatenate(samples), 95, overwrite_input=True)) if samples else None,
             session_max_send_lag_p95_s=q(peaks, 95),
             send_lag_max_s=max(peaks, default=None),
@@ -186,42 +409,292 @@ def summarize(mode: str, concurrency, rows: list[dict], *, sla, max_reject: floa
         spans = [hi - lo for lo, hi in rounds(counted).values()]
         level.update(**pcts(spans, "round"), round_max_s=max(spans, default=None))
     if mode == "sustain":
+        lo, hi = window
+        span = hi - lo
+        due = [r for r in counted if "t_due" in r and lo <= r["t_due"] < hi]
         level.update(**pcts([r["latency_s"] for r in ok], "latency"),
                      **pcts([r["t_send"] - r["t_due"] for r in ok if "t_due" in r], "wait"),
-                     backlog=occupancy(rows, "t_due", "t_done", window, windows=windows))
-        lo, hi = window
+                     backlog=occupancy(rows, "t_due", "t_done", window, windows=windows),
+                     in_flight=occupancy(rows, "t_send", "t_done", window, windows=windows),
+                     # what the users asked for in the window, whatever the server did
+                     offered_rps=len(due) / span if span > 0 else 0.0,
+                     offered_audio_per_s=sum(r["seconds"] for r in due) / span if span > 0 else 0.0)
+        level["offered_rtfx"] = level["offered_audio_per_s"]
         edges = np.linspace(lo, hi, windows + 1)
         level["delay_p95_windows_s"] = [q([r["delay_s"] for r in ok if a <= r["t_due"] < b], 95)
                                         for a, b in zip(edges, edges[1:])]
-        if rate is None:
-            level["offered_rtfx"] = float(concurrency)  # N users talking = N s of audio per s
-        else:
-            level["offered_rps"] = rate
+        if rate is not None:
+            level["request_rate"] = rate
     level["sla"] = {name: sla[name] for name, _ in gates(mode)}
-    reasons = [f"{level['failed']} failed"] if level["failed"] else []
+    if level["failed"]:
+        reasons.append(f"{level['failed']} failed")
     # sustainable: what waits on the server does not keep growing. Only over a level of a set
     # duration: a pass over the samples (the suite) fills and drains by design
-    backlog = level.get("backlog") if mode == "sustain" else (level.get("streams") or {}).get("awaiting_final")
+    if mode == "sustain":
+        backlog = level.get("backlog")
+    elif mode == "realtime" and not is_continuous:
+        backlog = (level.get("streams") or {}).get("awaiting_final")
+    else:
+        backlog = None
     growth = rising(backlog["windows"]) if backlog and rows and "window" in rows[0] else None
-    level["backlog_growing"] = growth is not None
     if growth:
         what = "requests due and not answered" if mode == "sustain" else "finals awaited"
         reasons.append(f"not sustainable: {what} grew {growth}")
+    if is_continuous and level.get("processing_lag_windows_s"):
+        # the windows the server reported in: sparse reports leave some empty
+        lag = [x for x in level["processing_lag_windows_s"] if x is not None]
+        g = rising(lag, min_growth=0.5) if len(lag) >= 3 else None
+        if g:
+            growth = growth or g
+            reasons.append(f"not sustainable: the processing lag (s of audio) grew {g}")
+    level["backlog_growing"] = growth is not None
     if level["reject_rate"] > max_reject:
         reasons.append(f"{level['reject_rate']:.1%} rejected > {max_reject:.1%}")
-    for name, key in gates(mode):
+    if mode == "realtime":
+        if (level.get("late_share") or 0) > max_late_share:
+            invalid.append(f"the client's event loop sent {level['late_share']:.1%} of its packets over "
+                           f"{late_s * 1e3:g} ms late (> {max_late_share:.1%}): it could not keep the pace of speech")
+        if (level.get("loop_lag_p99_s") or 0) > late_s:
+            invalid.append(f"the client's event loop lagged {level['loop_lag_p99_s'] * 1e3:.0f} ms at P99 "
+                           f"(> {late_s * 1e3:g} ms)")
+        if (level.get("blocked_share") or 0) > max_late_share:
+            reasons.append(f"server backpressure: its socket held {level['blocked_share']:.1%} of the packets over "
+                           f"{late_s * 1e3:g} ms (> {max_late_share:.1%})")
+    if is_continuous:
+        _continuous_gates(level, rows, min_fulfillment, reasons, invalid)
+        settle(level)
+    for name, key in [] if level.get("not_run") else gates(mode):
         v = level.get(key)
         if v is None or v > sla[name]:
             reasons.append(f"{SLAS[name]} P{GATE_PCT} {_f(v, '.3f')} > {sla[name]:g} s")
-    level["fail_reasons"] = reasons
-    invalid = []
-    if mode == "realtime" and (level.get("late_share") or 0) > max_late_share:
-        invalid.append(f"the client sent {level['late_share']:.1%} of its packets late (> {max_late_share:.1%}): "
-                       "it could not keep the pace of speech, so this level says nothing about the server")
-    level["invalid_reasons"] = invalid
-    level["status"] = INVALID if invalid else FAIL if reasons else PASS
+    level["fail_reasons"], level["invalid_reasons"] = reasons, invalid
+    return finish(level)
+
+
+def _continuous_gates(level: dict, rows: list[dict], min_fulfillment: float, reasons: list, invalid: list) -> None:
+    """A continuous level: every stream open before it starts; the audio asked for sent, and
+    when it was not, whose fault: the client's (INVALID), the server's (FAIL: its socket held
+    the packets, or streams failed) or nobody's that the client can see (INVALID)."""
+    n = level["concurrency"]
+    if any(r.get("setup_failed") for r in rows):
+        bad = [r for r in rows if not r.get("not_run") and r.get("error")]
+        why = "; ".join(sorted({r["error"] for r in bad})[:3])
+        level["not_run"] = True
+        # nothing was measured: no number stands for it
+        level.update(offered_audio_s=None, offered_audio_per_s=None, fulfillment=None, effective_streams=None,
+                     verification=dict(level="none", status="not-run", sources=[], note="the level was not run"))
+        line = f"{len(bad)} of {n} streams did not open, so the level was not run: {why}"
+        (invalid if bad and all(r.get("client_error") for r in bad) else reasons).append(
+            line + (" (the client's own limit)" if bad and all(r.get("client_error") for r in bad) else ""))
+        return
+    f = level.get("fulfillment")
+    if f is not None and f < min_fulfillment:
+        short = (f"{f:.1%} of the audio asked for went out ({level['offered_audio_per_s']:.1f} of "
+                 f"{level['target_audio_per_s']:g} s/s, about {level['effective_streams']:.1f} of {n} streams) "
+                 f"< {min_fulfillment:.0%}")
+        if invalid:
+            invalid.append(short)
+        elif level["failed"] or (level.get("blocked_packets") or 0) > 0:
+            reasons.append(short + ": the server took less (failed streams or socket backpressure)")
+        else:
+            invalid.append(short + ", with no sign of why at the client or the server: the level says nothing")
+    p = level.get("processing") or {}
+    if p.get("processed_share") is not None and p["processed_share"] < min_fulfillment:
+        reasons.append(f"the server's events show {p['processed_share']:.1%} of the audio of the "
+                       f"{p['streams_covered']} streams they cover done (< {min_fulfillment:.0%})")
+
+
+def finish(level: dict) -> dict:
+    """The status from the reasons: any INVALID one wins (the failures are kept, as what the
+    level would have failed on), then any FAIL."""
+    level["status"] = INVALID if level["invalid_reasons"] else FAIL if level["fail_reasons"] else PASS
     level["passed"] = level["status"] == PASS
     return level
+
+
+def settle(level: dict, metrics: str | None = None, processed: float | None = None, doubt: str | None = None) -> None:
+    """How the processing of a continuous level is verified, from the audio the server says
+    it processed: its events (progress()) and its processed counter (metrics: the status
+    verify_metrics() gives it, processed: its audio a second). Sets `verification` and
+    `rtfx`, the verified throughput or null. status:
+
+    verified    a source shows the audio done at the pace asked for, and nothing trustworthy
+                says otherwise; with two such sources, rtfx is the lower one
+    behind      a source shows the server did less
+    conflict    a source verifies, but the other shows the server behind, or gives ground to
+                doubt it (`doubt`), or a backlog or the processing lag kept growing: the
+                better of two answers is not taken
+    partial, unverified    the reports cover too little, or cannot be used
+    final-only  the server reported no processed audio"""
+    if level.get("not_run"):
+        return
+    p = level.get("processing") or {}
+    sources = {k: v for k, v in (("events", p.get("status")), ("metrics", metrics)) if v is not None}
+    level["rtfx"] = None
+    if not sources:
+        level["verification"] = dict(level="final-only", status="final-only", sources=[], note=FINAL_ONLY)
+        return
+    said = set(sources.values())
+    against = [f"the server's {k} show it behind" for k, v in sources.items() if v == "behind"]
+    if doubt:
+        against.append(doubt)
+    if level.get("backlog_growing"):
+        against.append("its backlog kept growing")
+    note = None
+    if "verified" in said and against:
+        status, note = "conflict", "one source shows the audio processed in time, but " + "; ".join(against)
+    elif "verified" in said:
+        status = "verified"
+        level["rtfx"] = min(x for k, x in (("events", p.get("verified_audio_per_s")), ("metrics", processed))
+                            if sources.get(k) == "verified")
+    elif "behind" in said:
+        status, note = "behind", "the server processed less audio than it was sent"
+    else:
+        status = "partial" if "partial" in said else "unverified"
+        note = ("the server's reports cover too few streams or too little of the measured time to verify its "
+                "processing, or cannot be trusted; " + FINAL_ONLY)
+    if status != "verified" and p:
+        p["verified_audio_per_s"] = None
+    level["verification"] = dict(level="+".join(sources), status=status, sources=list(sources), **sources)
+    if note:
+        level["verification"]["note"] = note
+
+
+def verify_metrics(level: dict, seen: dict | None, min_fulfillment: float = MIN_FULFILLMENT,
+                   windows: int = TREND_WINDOWS, min_coverage: float = MIN_PROGRESS_COVERAGE) -> dict:
+    """A continuous level, again with the server's Prometheus numbers over the window (from
+    server.Monitor, for the benchmarked model only). Only its processed counter can verify
+    the processing: when it is the model's (metrics_model matched), covers the window,
+    reaches min_fulfillment of the audio asked for, and no other traffic shows in it (the
+    model received, and processed, no more than the benchmark sent). The received counter
+    is reported, never used in its place. The backlog gauge only tells whether a backlog
+    grows, which fails the level: one of 0 proves nothing, a server that drops audio or
+    does not count it shows the same."""
+    if level.get("workload") != "continuous" or not seen or level.get("not_run"):
+        return level
+    model = seen.get("metrics_model") or {}
+    if model.get("status") not in ("matched", "explicit"):
+        level["server_metrics"] = dict(status=model.get("status", "none"), note=model.get("note"))
+        return level
+    audio = seen.get("audio") or {}
+    backlog = seen.get("audio_backlog") or {}
+    received, processed = audio.get("received_per_s"), audio.get("processed_per_s")
+    offered, asked, cov = level.get("offered_audio_per_s"), level.get("target_audio_per_s"), seen.get("time_coverage")
+    if received is not None:
+        level["server_received_audio_per_s"] = received  # received, not processed
+    if backlog:
+        level["server_audio_backlog"] = backlog
+        means = backlog.get("windows") or []
+        g = rising(means, min_growth=0.5) if len(means) == windows else None
+        if g:
+            level["backlog_growing"] = True
+            level["fail_reasons"].append(f"not sustainable: the server's audio backlog (s) grew {g}")
+    status, notes, doubt = None, [], None
+    if processed is None or not asked:
+        notes.append("no processed audio counter: the metrics verify no processing")
+    else:
+        covered = cov is not None and cov >= min_coverage
+        share = processed / asked
+        level.update(server_processed_audio_per_s=processed, server_processed_share=share)
+        if not covered:
+            notes.append(f"the metrics cover {_f(cov, '.0%')} of the measured time")
+        for what, x in (("received", received), ("processed", processed)):
+            if x is not None and offered is not None and x > offered * 1.02 + 0.5:
+                notes.append(f"the model {what} {x:.1f} s/s, more than the {offered:.1f} the benchmark sent: other "
+                             "traffic, or not seconds of audio")
+        if share < min_fulfillment and covered:  # other traffic could only add to it
+            status = "behind"
+            level["fail_reasons"].append(f"the server's metrics show {processed:.1f} s of audio done a second, "
+                                         f"{share:.1%} of the {asked:g} asked for (< {min_fulfillment:.0%})")
+        else:
+            status = "partial" if notes else "verified"
+            if share < min_fulfillment:
+                doubt = (f"its processed counter shows {share:.1%} of the audio asked for over the "
+                         f"{_f(cov, '.0%')} of the time it covers")
+        if received is None:
+            notes.append("no received audio counter: other traffic on the model cannot be ruled out")
+    settle(level, status, processed, doubt)
+    level["server_metrics"] = dict(status=status or "no-processed-counter", label=model.get("label"), time_coverage=cov,
+                                   note="; ".join(notes) or None)
+    return finish(level)
+
+
+def wer_sample(rows: list[dict], size: int = None) -> list[str]:
+    """The ids a level's WER is checked on against the same audio alone: continuous
+    streams spread evenly over the stream indices (not the first ones: a server can fail
+    the streams that came last), other modes' distinct samples in an order fixed by their
+    ids; all of them when there are no more than `size`. The same rows give the same ids."""
+    size = WER_SAMPLE if size is None else size
+    if rows and "stream" in rows[0]:
+        by = sorted(rows, key=lambda r: r["stream"])
+        n = len(by)
+        picks = range(n) if n <= size else sorted({int((j + 0.5) * n / size) for j in range(size)})
+        return [by[i]["id"] for i in picks]
+    ids = sorted({r["id"] for r in rows}, key=lambda i: hashlib.sha1(i.encode()).hexdigest())
+    return ids[:size]
+
+
+def wer_gate(level: dict, rows: list[dict], baseline: dict, planned: list[str], max_delta: float | None) -> dict:
+    """The level's WER against the same audio sent alone (baseline: {id: [Edits]}) on the
+    planned sample (wer_sample()). Reports the WER of the whole level, the matched one
+    (the sample's, at the level), the baseline's, their difference, and how much of the
+    level the sample covers (streams or samples, reference words).
+
+    fail       the matched WER is past the baseline's by more than max_delta (absolute)
+    pass       it is not, on every planned id: verified on the sample (scope), not on the rest
+    partial    it is not, but some planned ids have no baseline or no text at the level
+    unverified no planned id has both
+    off        max_delta None"""
+    if max_delta is None:
+        level["wer_gate"] = dict(status="off")
+        return level
+    mine = edits_by_id(rows)
+    level_words = sum(e.ref_words for es in mine.values() for e in es)
+    matched = [i for i in planned if i in baseline and i in mine]
+    gate = dict(level_wer=wer.corpus([e for es in mine.values() for e in es])["wer"] if mine else None,
+                planned=len(planned), matched_streams=len(matched), max_delta=max_delta,
+                ids=len({r["id"] for r in rows}))
+    if not matched:
+        level["wer_gate"] = dict(gate, status="unverified", matched_wer=None, baseline_wer=None, delta=None,
+                                 word_coverage=0.0 if level_words else None,
+                                 note="no sampled audio has both a baseline and a text at this level")
+        return finish(level)
+    now_e = [e for i in matched for e in mine[i]]
+    base_e = [baseline[i][0] for i in matched for _ in mine[i]]  # the alone text once per time the level sent it
+    now, base = wer.corpus(now_e)["wer"], wer.corpus(base_e)["wer"]
+    words = sum(e.ref_words for e in now_e)
+    status = "fail" if now - base > max_delta else "pass" if len(matched) == len(planned) else "partial"
+    # scope: what a pass speaks for, the whole level or the sample of it only
+    level["wer_gate"] = dict(gate, status=status, matched_wer=now, baseline_wer=base, delta=now - base,
+                             word_coverage=words / level_words if level_words else None,
+                             stream_coverage=len(matched) / gate["ids"] if gate["ids"] else None,
+                             scope="level" if len(matched) == gate["ids"] else "sample")
+    if status == "fail":
+        level["fail_reasons"].append(f"WER {now:.2%} against {base:.2%} for the same audio alone, on {len(matched)} "
+                                     f"sampled (+{(now - base) * 100:.2f} points > {max_delta * 100:g})")
+    return finish(level)
+
+
+def edits_by_id(rows: list[dict]) -> dict[str, list]:
+    """The scored rows' word edits, by sample or stream id (warm-up ones too: the same audio)."""
+    out: dict[str, list] = {}
+    for r in rows:
+        if r.get("ok") and "hits" in r:
+            out.setdefault(r["id"], []).append(wer.Edits(r["substitutions"], r["deletions"], r["insertions"], r["hits"]))
+    return out
+
+
+def jsonable(x):
+    """x with inf as "inf" and nan as None, so that json.dumps(allow_nan=False) takes it."""
+    if isinstance(x, float):
+        return None if x != x else ("inf" if x == float("inf") else "-inf" if x == -float("inf") else x)
+    if isinstance(x, dict):
+        return {k: jsonable(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [jsonable(v) for v in x]
+    if isinstance(x, np.generic):
+        return jsonable(x.item())
+    return x
 
 
 def uploads(in_flight: int, rows: list[dict], window: tuple[float, float]) -> dict:
@@ -248,6 +721,8 @@ def _level_name(lv: dict) -> str:
     if "request_rate" in lv:
         cap = f", at most {lv['concurrency']} in flight" if lv.get("concurrency") else ""
         return f"{lv['request_rate']:g} req/s{cap}"
+    if lv.get("workload") == "continuous":
+        return f"{lv['concurrency']} stream{'' if lv['concurrency'] == 1 else 's'}"
     return f"{lv['concurrency']} {'in flight' if lv['mode'] == 'closed' else 'user' if lv['concurrency'] == 1 else 'users'}"
 
 
@@ -257,10 +732,15 @@ def level_block(mode: str, n, lv: dict, uploads=None) -> str:
             f"{'' if uploads is None else f', {uploads} files next to them'}: "
             f"{lv['ok']}/{lv['requests']} ok, {lv['failed']} failed, {lv['rejected']} rejected, "
             f"{lv['retries']} retries  => {lv['status']}")
+    cont = lv.get("workload") == "continuous"
     primary = {"realtime": "final text (commit -> final)", "sustain": "delay (due -> reply)"}.get(mode, "latency (send -> reply)")
-    rows = [("first text (audio -> text)" if mode == "realtime" else "first text", "first_text", "first_text"),
+    rows = [("first text (ramp-up, audio -> text)" if cont else "first text (audio -> text)" if mode == "realtime"
+             else "first text", "first_text", "first_text"),
             (primary, "", "final" if mode == "realtime" else "delay" if mode == "sustain" else "latency"),
             ("gap between partials", "inter_chunk", None)]
+    if cont:
+        rows += [("handshake (connect -> session)", "handshake", None),
+                 ("processing lag (s of audio)", "processing_lag", None)]
     if mode == "burst":
         rows.append(("round (first send -> last reply)", "round", None))
     if mode == "sustain":
@@ -273,19 +753,57 @@ def level_block(mode: str, n, lv: dict, uploads=None) -> str:
             continue
         cell = f"{'<= ' + format(lv['sla'][sla], 'g'):>10}" if sla in gated else ""
         out.append(f"    {label:<34}" + "".join(f"{_f(lv.get(key(p)), '.3f'):>9}" for p in PCTS) + cell)
-    out.append(f"    RTFx {lv['rtfx']:.1f} | req/s {lv['requests_per_s']:.2f}"
-               + (f" (offered {lv['offered_rps']:g})" if lv.get("offered_rps") is not None else "")
-               + f" | WER {lv['wer']:.2%} | match {_f(lv['match'], '.1%')} | client CPU {lv['client_cpu_cores']:.2f} cores")
-    if mode == "realtime":
+    wg = lv.get("wer_gate") or {}
+    gate = (f" (gate {wg['status']}: {wg['matched_wer']:.2%} vs {wg['baseline_wer']:.2%} alone, "
+            f"{wg['delta'] * 100:+.2f} points, on {wg['matched_streams']} of {wg['ids']} sampled, "
+            f"{_f(wg['word_coverage'], '.1%')} of the words)" if wg.get("delta") is not None
+            else f" (gate {wg['status']}" + (f": {wg['note']}" if wg.get("note") else "") + ")" if wg else "")
+    if cont:
+        st = lv.get("streams") or {}
+        occ = lambda o: "-" if not o else f"{o['mean']:.1f} (min {_n(o['min'])}, max {_n(o['max'])})"  # noqa: E731
+        v = lv.get("verification") or {}
+        out.append(f"    load: {_f(lv['offered_audio_per_s'], '.1f')} s of audio a second sent of "
+                   f"{lv['target_audio_per_s']:g} asked "
+                   f"({_f(lv['fulfillment'], '.1%')}) | streams asked {st.get('target')}: sending audio "
+                   f"{occ(st.get('active_audio'))}, WebSockets open {occ(st.get('websockets'))}, awaiting the final "
+                   f"{occ(st.get('awaiting_final'))}")
+        out.append(f"    packets: late at the client {_f(lv['late_share'], '.2%')}, blocked by the server "
+                   f"{_f(lv['blocked_share'], '.2%')}, lag P95 {_f(lv['send_lag_p95_s'], '.4f')} s (client "
+                   f"{_f(lv['client_lag_p95_s'], '.4f')}, server {_f(lv['server_lag_p95_s'], '.4f')}), worst "
+                   f"{_f(lv['send_lag_max_s'], '.3f')} s | event loop lag P99 {_f(lv.get('loop_lag_p99_s'), '.4f')} s | "
+                   f"first text with {occ(lv.get('first_text_streams'))} streams sending")
+        p = lv.get("processing") or {}
+        out.append(f"    processing: {v.get('status')}" + (f" by {v['level']}" if v.get("sources") else "")
+                   + (f" (events cover {_f(p.get('stream_coverage'), '.0%')} of the streams, "
+                      f"{_f(p.get('time_coverage'), '.0%')} of the time; {p.get('invalid_samples')} invalid reports)"
+                      if p else "")
+                   + f" | processed: observed {_f(p.get('observed_audio_per_s'), '.1f')}, verified "
+                   f"{_f(lv['rtfx'] if v.get('status') == 'verified' else None, '.1f')} s/s"
+                   + (f" | server metrics {lv['server_metrics']['status']}" if lv.get("server_metrics") else "")
+                   + (f" | server received {lv['server_received_audio_per_s']:.1f} s/s (received, not processed)"
+                      if lv.get("server_received_audio_per_s") is not None else ""))
+        if v.get("note"):
+            out.append(f"      {v['note']}")
+        out.append(f"    WER {lv['wer']:.2%}{gate} | {lv['violations']} protocol violations | client CPU "
+                   f"{lv['client_cpu_cores']:.2f} cores")
+    else:
+        out.append(f"    RTFx {_f(lv['rtfx'], '.1f')} | req/s {_f(lv['requests_per_s'], '.2f')}"
+                   + (f" (offered {lv['offered_rps']:.2f})" if lv.get("offered_rps") is not None else "")
+                   + f" | WER {lv['wer']:.2%}{gate} | match {_f(lv['match'], '.1%')} | client CPU "
+                   f"{lv['client_cpu_cores']:.2f} cores")
+    if mode == "realtime" and not cont:
         st = lv.get("streams") or {}
         occ = lambda o: "-" if not o else f"{o['mean']:.1f} (min {o['min']}, max {o['max']})"  # noqa: E731
         out.append(f"    streams for {st.get('target')} users: WebSockets open {occ(st.get('websockets'))} | sending audio "
                    f"{occ(st.get('sending_audio'))} | awaiting the final {occ(st.get('awaiting_final'))}")
-        out.append(f"    packets late {_f(lv['late_share'], '.2%')}, packet lag P95 {_f(lv['send_lag_p95_s'], '.4f')} s, "
+        out.append(f"    packets late at the client {_f(lv['late_share'], '.2%')}, blocked by the server "
+                   f"{_f(lv.get('blocked_share'), '.2%')}, packet lag P95 {_f(lv['send_lag_p95_s'], '.4f')} s, "
                    f"worst lag {_f(lv['send_lag_max_s'], '.4f')} s | "
                    f"{lv['violations']} protocol violations")
     if mode == "sustain" and lv.get("backlog"):
-        b = lv["backlog"]
+        b, inf = lv["backlog"], lv.get("in_flight") or {}
+        out.append(f"    offered {lv['offered_rps']:.2f} req/s, {lv['offered_audio_per_s']:.1f} s of audio a second; "
+                   f"in flight mean {_f(inf.get('mean'), '.1f')}, max {_f(inf.get('max'), 'g')}")
         out.append(f"    backlog (due, not answered) mean {b['mean']:.1f}, max {b['max']}, by window "
                    + " ".join(f"{x:.1f}" for x in b["windows"]))
     gauges = ((lv.get("server") or {}).get("gauges") or {})
@@ -299,9 +817,22 @@ def level_block(mode: str, n, lv: dict, uploads=None) -> str:
     return "\n".join(out)
 
 
+def _n(x) -> str:
+    """A count as a whole number, a measured amount with one decimal."""
+    return "-" if x is None else f"{x:.0f}" if float(x).is_integer() else f"{x:.1f}"
+
+
 def _occ(lv, what):
     o = (lv.get("streams") or {}).get(what)
-    return "-" if not o else f"{o['mean']:.1f} ({o['min']}-{o['max']})"
+    return "-" if not o else f"{o['mean']:.1f} ({_n(o['min'])}-{_n(o['max'])})"
+
+
+def _wer_cell(wg: dict) -> str:
+    if not wg:
+        return "-"
+    if wg.get("word_coverage") is None or wg["status"] == "off":
+        return wg["status"]
+    return f"{wg['status']} ({wg['word_coverage']:.0%} of words)"
 
 
 def _batch(lv):
@@ -324,19 +855,33 @@ def table(levels: list[dict]) -> str:
              lambda lv: _f(lv["request_rate"] if rate else lv["concurrency"], "g")),
             ("ok/requests", lambda lv: f"{lv['ok']}/{lv['requests']}"), ("failed", g("failed", "d")),
             ("rejected", g("rejected", "d")), ("retries", g("retries", "d"))]
-    if mode == "realtime":
+    if levels[0].get("workload") == "continuous":
+        cols[0] = ("streams", lambda lv: _f(lv["concurrency"], "g"))
+        cols += pc("first text", "first_text") + pc("final") + [
+            ("audio sent", g("fulfillment", ".1%")),
+            ("sending audio", lambda lv: _occ(lv, "active_audio")),
+            ("late (client)", g("late_share", ".2%")), ("blocked (server)", g("blocked_share", ".2%")),
+            ("loop lag p99 (s)", g("loop_lag_p99_s", ".3f")),
+            ("processing", lambda lv: (lv.get("verification") or {}).get("status", "-")),
+            ("processed verified (s/s)", lambda lv: _f(lv["rtfx"] if (lv.get("verification") or {}).get("status")
+                                                       == "verified" else None, ".1f"))]
+    elif mode == "realtime":
         cols += pc("first text", "first_text") + pc("final") + [
             ("gap p95 (s)", g("inter_chunk_p95_s")),
             ("sending audio", lambda lv: _occ(lv, "sending_audio")),
             ("awaiting final", lambda lv: _occ(lv, "awaiting_final")),
             ("late packets", g("late_share", ".2%"))]
     elif mode == "sustain":
-        cols += pc("delay") + [("wait p95 (s)", g("wait_p95_s")), ("req/s", g("requests_per_s", ".2f")),
+        cols += pc("delay") + [("wait p95 (s)", g("wait_p95_s")), ("req/s offered", g("offered_rps", ".2f")),
+                               ("req/s done", g("requests_per_s", ".2f")),
+                               ("in flight", lambda lv: "-" if not lv.get("in_flight") else
+                                f"{lv['in_flight']['mean']:.1f} ({lv['in_flight']['min']}-{lv['in_flight']['max']})"),
                                ("backlog first -> last window", lambda lv: "-" if not lv.get("backlog") else
                                 f"{lv['backlog']['windows'][0]:.1f} -> {lv['backlog']['windows'][-1]:.1f}")]
     else:
         cols += pc("latency") + ([("round p95 (s)", g("round_p95_s"))] if mode == "burst" else [])
-    cols += [("RTFx", g("rtfx", ".1f")), ("WER", g("wer", ".2%")), ("match", g("match", ".1%")),
+    cols += [("RTFx", g("rtfx", ".1f")), ("WER", g("wer", ".2%")),
+             ("WER gate", lambda lv: _wer_cell(lv.get("wer_gate") or {})), ("match", g("match", ".1%")),
              ("batch", _batch), ("status", lambda lv: lv["status"])]
     return _rows("| " + " | ".join(h for h, _ in cols) + " |", ["| " + " | ".join(f(lv) for _, f in cols) + " |" for lv in levels])
 
