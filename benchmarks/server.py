@@ -16,18 +16,25 @@ _LINE = re.compile(r'^(\w+)(?:\{([^}]*)\})?\s+(\S+)$')
 _LABEL = re.compile(r'(\w+)="([^"]*)"')
 
 
-def scrape(base_url: str) -> dict | None:
-    """{(name, frozenset(labels)): value}, or None without /metrics."""
+def scrape(base_url: str, keys: dict | None = None) -> dict | None:
+    """{(name, frozenset(labels)): value}, or None without /metrics. keys: see parse()."""
     try:
         with urllib.request.urlopen(base_url.rstrip("/") + "/metrics", timeout=5) as r:
             text = r.read().decode()
     except Exception:  # noqa: BLE001 - not every server has it
         return None
-    return parse(text)
+    return parse(text, keys)
 
 
-def parse(text: str) -> dict:
-    """Prometheus text format -> {(name, frozenset(labels)): value}."""
+MAX_SERIES = 4096  # keys a Monitor shares between its snapshots; a server with more gets keys of their own past it
+
+
+def parse(text: str, keys: dict | None = None) -> dict:
+    """Prometheus text format -> {(name, frozenset(labels)): value}. keys: {(name, labels as
+    written): key} kept by the caller, so that the snapshots of one server share their key
+    objects: Monitor holds hundreds of snapshots during a level, and with keys of their own
+    every pass of Python's garbage collector, which stops the event loop that sends the
+    audio, got longer with each of them (73 ms after 300 s)."""
     out = {}
     for line in text.splitlines():
         m = _LINE.match(line)
@@ -37,7 +44,13 @@ def parse(text: str) -> dict:
             except ValueError:
                 continue
             if math.isfinite(x):  # NaN and Inf are no measurement: as if the server had not given it
-                out[(m[1], frozenset(_LABEL.findall(m[2] or "")))] = x
+                raw = (m[1], m[2] or "")
+                key = keys.get(raw) if keys is not None else None
+                if key is None:
+                    key = (m[1], frozenset(_LABEL.findall(raw[1])))
+                    if keys is not None and len(keys) < MAX_SERIES:
+                        keys[raw] = key
+                out[key] = x
     return out
 
 
@@ -104,17 +117,20 @@ def delta(before: dict | None, after: dict | None, wall_s: float, model: str | N
         return sum(xs) / wall_s if keys and all(x is not None for x in xs) else None
 
     out = dict(stages=dict(stages), spans=spans,
-               audio=dict(received_per_s=total(AUDIO_RECEIVED), processed_per_s=total(AUDIO_PROCESSED)))
+               audio=dict(received_per_s=total(AUDIO_RECEIVED), processed_per_s=total(AUDIO_PROCESSED),
+                          dropped_per_s=total(AUDIO_DROPPED)))
     if resets:
         out["resets"] = sorted(resets)
     return out
 
 
-# Seconds of audio a server took in, and got through (both counters, per model): received
-# is not processed. vwedjat has the first; the second and the backlog gauge (received and
-# not yet processed) are what a server reports to have its processing seen.
+# Seconds of audio a server took in, got through its whole pipeline, and gave up on (requests
+# that failed or were aborted), all counters per model, and the gauge of what it holds and
+# has not got through yet: received = processed + dropped + backlog. Received is not
+# processed: only the processed counter shows a server's processing.
 AUDIO_RECEIVED = "vwedjat_audio_input_seconds_total"
 AUDIO_PROCESSED = "vwedjat_audio_processed_seconds_total"
+AUDIO_DROPPED = "vwedjat_audio_dropped_seconds_total"
 AUDIO_BACKLOG = "vwedjat_audio_backlog_seconds"
 
 # gauges sampled during a level: requests the server holds, and per stage queued and running
@@ -174,6 +190,7 @@ class Monitor:
         self.metrics = scrape(base_url) is not None
         # which label of the metrics is the benchmarked model's (model_label()); None: all
         self.model: dict | None = None
+        self._keys: dict = {}
         self._stop = threading.Event()
 
     def __enter__(self):
@@ -183,10 +200,14 @@ class Monitor:
     def __exit__(self, *exc):
         self._stop.set()
 
+    def reset(self) -> None:
+        """Forgets the samples so far: a level reads only its own (between())."""
+        self.rows = []
+
     def _run(self):
         while not self._stop.wait(self.period):
             t = time.perf_counter()
-            self.rows.append((t, self.cpu_s(), scrape(self.base_url) if self.metrics else None))
+            self.rows.append((t, self.cpu_s(), scrape(self.base_url, self._keys) if self.metrics else None))
 
     def between(self, t0: float, t1: float, windows: int = 6) -> dict | None:
         """The client's CPU cores and, from a server with metrics, the benchmarked model's
@@ -206,7 +227,8 @@ class Monitor:
                 return out
             label = resolved["label"]
             out["server"] = dict(delta(ma, mb, b - a, label), gauges=gauges([m for _, _, m in xs if m], label),
-                                 metrics_model=resolved, time_coverage=(b - a) / (t1 - t0) if t1 > t0 else None)
+                                 metrics_model=resolved, time_coverage=(b - a) / (t1 - t0) if t1 > t0 else None,
+                                 span_s=b - a)
             out["server"]["audio_backlog"] = backlog([(t, m) for t, _, m in xs if m], t0, t1, windows, label)
         return out
 
@@ -223,7 +245,7 @@ def backlog(snapshots: list[tuple[float, dict]], t0: float, t1: float, windows: 
     step = (t1 - t0) / windows
     parts = [[v for t, v in pts if t0 + i * step <= t < t0 + (i + 1) * step] for i in range(windows)]
     xs = [v for _, v in pts]
-    return dict(mean=sum(xs) / len(xs), max=max(xs),
+    return dict(mean=sum(xs) / len(xs), max=max(xs), first=xs[0], last=xs[-1],
                 windows=[sum(p) / len(p) for p in parts] if all(parts) else None)
 
 
@@ -248,6 +270,9 @@ class GpuMonitor:
 
     def __exit__(self, *exc):
         self._stop.set()
+
+    def reset(self) -> None:
+        self.rows = []
 
     def _run(self):
         while not self._stop.wait(0.5):

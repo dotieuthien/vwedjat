@@ -56,6 +56,7 @@ import asyncio
 import base64
 import errno
 import functools
+import gc
 import itertools
 import json
 import math
@@ -404,7 +405,8 @@ class _OpenAIStream:
     # (ms from its start). OpenAI's API defines no such field on these: a server that sends
     # it keeps this contract. VAD events (speech_started, speech_stopped) carry audio times
     # too, of speech, not of work done, and are not read.
-    progress = ("conversation.item.input_audio_transcription.delta",
+    progress = ("vwedjat.input_audio.processed",  # vwedjat's own, sent to a session opened with ?progress=true
+                "conversation.item.input_audio_transcription.delta",
                 "conversation.item.input_audio_transcription.completed")
 
     @staticmethod
@@ -508,12 +510,15 @@ REALTIME_PROTOCOLS = {"openai": realtime_session, "sglang": sglang_session}
 
 class Client:
     def __init__(self, base_url: str, model: str, language: str, timeout_s: float, stream: bool = False,
-                 realtime_protocol: str = "openai", late_s: float = LATE_S):
+                 realtime_protocol: str = "openai", late_s: float = LATE_S, progress: bool = False):
         self.realtime_session = functools.partial(REALTIME_PROTOCOLS[realtime_protocol], late_s=late_s)
         self.stream_protocol, self.late_s, self.timeout_s = STREAM_PROTOCOLS[realtime_protocol], late_s, timeout_s
         base = base_url.rstrip("/")
         self.url = base + "/v1/audio/transcriptions"
         self.ws_url = base.replace("http", "ws", 1) + "/v1/realtime?model=" + model
+        # continuous streams ask the server to say how far it is with each of them: vwedjat
+        # answers with events of its own, another server does not know the parameter
+        self.stream_url = self.ws_url + ("&progress=true" if progress and realtime_protocol == "openai" else "")
         self.model, self.language, self.stream = model, language, stream
         self.timeout = aiohttp.ClientTimeout(total=timeout_s)
         # the last level's measured time, warm-up left out (perf_counter): what the server
@@ -625,7 +630,7 @@ class Client:
         async def open_one(s, r, x):
             r["t_send"] = time.perf_counter()
             try:
-                ws = await asyncio.wait_for(_ws_connect(s, self.ws_url, r), handshake_s)
+                ws = await asyncio.wait_for(_ws_connect(s, self.stream_url, r), handshake_s)
             except asyncio.TimeoutError:
                 r["error"] = f"no WebSocket within the {handshake_s:g} s handshake timeout"
                 return None
@@ -654,7 +659,8 @@ class Client:
                 event = json.loads(msg.data)
                 now = time.perf_counter()
                 if event.get("type") in proto.progress and (done_s := _audio_end_s(event)) is not None:
-                    progress.append((now, done_s))
+                    progress[0].append(now)
+                    progress[1].append(done_s)
                 k = proto.kind(event)
                 if k is None:
                     continue
@@ -673,7 +679,9 @@ class Client:
                     r["violations"].append(f"error event: {text}")
 
         async def run(s, i, ws):
-            r, st, partials, progress, got = rows[i], {}, array("d"), [], {}
+            # flat arrays: a server reports three times a second on every stream, and a list of
+            # tuples per report would be a million objects for the garbage collector to walk
+            r, st, partials, progress, got = rows[i], {}, array("d"), (array("d"), array("d")), {}
             receiver = asyncio.create_task(receive(ws, r, partials, progress, got))
             try:
                 await _stream_audio(ws, streams[i].chunks(packet_bytes(streams[i].rate, chunk_ms)), streams[i].rate,
@@ -702,7 +710,7 @@ class Client:
                              blocked_packets=st["blocked_packets"], **{k: st[k] for k in PACKET_ARRAYS})
                     if "t_end" in st:
                         r["t_commit"] = st["t_end"]
-                r["_partials"], r["_progress"] = partials, progress
+                r["_partials"], r["_progress"] = partials, list(zip(*progress))
 
         async def guarded(s, i, ws):
             try:
@@ -729,7 +737,17 @@ class Client:
             else:
                 stop, times, lags = asyncio.Event(), array("d"), array("d")
                 prober = asyncio.create_task(probe(stop, times, lags))
-                await asyncio.gather(*(guarded(s, i, ws) for i, ws in enumerate(sockets)))
+                # A full pass of the cyclic garbage collector stops the loop that sends every
+                # stream's audio for tens of ms, more as the level's objects add up: none
+                # during the level (reference counting still frees what is not a cycle).
+                collecting = gc.isenabled()
+                gc.collect()
+                gc.disable()
+                try:
+                    await asyncio.gather(*(guarded(s, i, ws) for i, ws in enumerate(sockets)))
+                finally:
+                    if collecting:
+                        gc.enable()
                 stop.set()
                 await prober
                 self.loop_lag = (array("d", (t - start for t in times)), lags)

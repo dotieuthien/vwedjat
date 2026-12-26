@@ -44,7 +44,8 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
         <thead><tr><th>Mode</th><th>What it measures</th><th>Passes on (P95)</th></tr></thead>
         <tbody>
           <tr><td><code>realtime</code></td><td>N continuous streams over <code>/v1/realtime</code>, a WebSocket each for
-            the whole level (<code>--duration</code> 300 s, the first <code>--warmup</code> 15 s not counted). Every
+            the whole level (<code>--duration</code> 300 s measured, after <code>--warmup</code> 15 s that are not counted:
+            a level lasts 315 s). Every
             stream opens before the level starts (<code>--handshake-timeout</code>); each sends the set's utterances
             back to back at the pace of speech on a fixed schedule, never waiting for text, the streams' starts spread
             over the warm-up, and commits at its end. Measured: the audio asked for (N x <code>--pace</code>), the audio
@@ -56,9 +57,10 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
             <code>--realtime-workload sessions</code> keeps the session-per-utterance workload (session churn)</td>
             <td>first text (audio start to the first partial with text, during the ramp-up, reported with the streams
             sending then) and final text (commit to final text); at least <code>--min-fulfillment</code> (99%) of the
-            audio asked for sent; no growing processing lag or backlog the server reports</td></tr>
+            audio asked for sent; no growing processing lag or backlog the server reports; when it reports its progress,
+            the processing lag of the worst stream (P95 over the measured time, <code>--sla-lag</code>)</td></tr>
           <tr><td><code>burst</code></td><td>N files sent at once, round after round; also each round's time</td><td>latency</td></tr>
-          <tr><td><code>sustain</code></td><td>N users behind a VAD for <code>--duration</code>: each speaks an
+          <tr><td><code>sustain</code></td><td>N users behind a VAD for <code>--duration</code> after <code>--warmup</code>: each speaks an
             utterance, is silent (exponential pauses that make speech <code>--speech-ratio</code>, 0.5, of the time),
             and a request goes out the moment an utterance ends. The schedule is fixed beforehand: users never wait
             for replies, so requests pile up when the server is slow. Or <code>--request-rate</code> Poisson arrivals
@@ -85,30 +87,50 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
         <code>--late-ms</code> (50 ms), and a continuous one when not every stream opened, when a stream failed or
         timed out (<code>--send-timeout</code>, <code>--final-timeout</code>), or when less than
         <code>--min-fulfillment</code> of the audio went out because the server took less.</p>
+      <p>A P95 says nothing of the worst 5% of the streams, so a continuous level also fails on any one stream, by
+        what the client itself sees and with no threshold of its own: a final text so late that the stream was done
+        slower than <code>--min-fulfillment</code> of its pace (never less than the final text's SLA); speech that came
+        back as an empty transcript; or all of a stream's text coming with its final one while other streams of the
+        level got theirs as they spoke. A stream that stalls and catches up before its end, or loses part of its text,
+        cannot be told from silence by the client: the longest time a stream went without new text is reported
+        (<code>text_gap_max_s</code>), not judged, and such a stream is caught by the server's own progress
+        (below) and by the WER gate.</p>
       <p>A level is <code>INVALID</code> when the client, not the server, was the limit: more than
         <code>--max-late-share</code> of its packets over <code>--late-ms</code> late through its own event loop, the
         loop's P99 lag over <code>--late-ms</code>, its own open-file limit, or too little audio sent with no sign of
         why at either end. It neither passes nor fails, does not count towards the capacity, and stops the sweep.
         Server backpressure is never taken for a client limit.</p>
-      <p>Where the audio the server processed is read: <code>--progress auto</code> takes <code>audio_end_ms</code>
-        (milliseconds of the stream's audio transcribed so far) from the server's transcription events, and the
-        <code>vwedjat_audio_processed_seconds_total</code> counter and <code>vwedjat_audio_backlog_seconds</code> gauge
-        from its <code>/metrics</code>, when it has them. Neither is taken on trust:</p>
+      <p>Where the audio the server processed is read: <code>--progress auto</code> opens each stream with
+        <code>?progress=true</code>, to which vwedjat answers with <code>vwedjat.input_audio.processed</code> events
+        (<code>audio_end_ms</code>: milliseconds of the stream's audio that are through the model, text or not; another
+        server ignores the parameter), and reads the <code>vwedjat_audio_processed_seconds_total</code> and
+        <code>vwedjat_audio_dropped_seconds_total</code> counters and the <code>vwedjat_audio_backlog_seconds</code>
+        gauge from <code>/metrics</code>. Neither is taken on trust:</p>
       <ul>
         <li>a report that goes back, or past the audio sent by then, or that is not a finite number, is invalid, and its stream is not used;</li>
-        <li>a stream counts as covered when its reports reach both ends of the measured time, none more than
-          <code>--progress-max-gap</code> (5 s) from the next;</li>
-        <li>the processing is <code>verified</code> only when at least <code>--min-progress-coverage</code> (99%) of
-          the streams are covered, and as much of the time, and the audio they show done is
-          <code>--min-fulfillment</code> of what all the streams were sent for, a stream not covered counting as
-          nothing done; otherwise <code>partial</code> or <code>unverified</code>, or
-          <code>behind</code>, which fails the level, when the covered streams were done slower;</li>
-        <li>three throughputs are kept apart. <em>Observed</em> is what the reports show done, a lower bound.
-          <em>Estimated</em> scales the reporting streams up to all of them and is never used to judge a level.
-          <em>Verified</em> is the covered streams' rate, and is null unless the processing is verified.</li>
+        <li>between two reports nothing more is taken as done. The <em>processing lag</em> is read at every packet a
+          stream sent in the measured time: the audio sent by then less the audio done by then, in seconds of audio.
+          It holds the packet just sent and the part of a model's chunk still open (up to 0.42 s for Nemotron's
+          320 ms chunks and 100 ms packets), and it grows for as long as a stream gets no report, so a stall shows
+          whether or not the stream catches up. A server that reports only with its text (<code>audio_end_ms</code> on
+          its transcription events) shows a lag that holds its silences too;</li>
+        <li>per stream, the audio done over the measured time (done at its end less done at its start) gives its rate.
+          The processing is <code>behind</code>, which fails the level, when any reporting stream was done slower
+          than <code>--min-fulfillment</code> of its pace by more than its largest step between two reports (how
+          finely the server reports); <code>verified</code> when at least <code>--min-progress-coverage</code> (99%)
+          of the streams report and their rates, each counted at its pace at most, add up to
+          <code>--min-fulfillment</code> of what all the streams were sent for; otherwise <code>partial</code> or
+          <code>unverified</code>;</li>
+        <li>two throughputs are kept apart. <em>Observed</em> is what the reports show done, a lower bound.
+          <em>Verified</em> is the same with each stream counted at its pace at most, and is null unless the
+          processing is verified;</li>
+        <li>the lag has an SLA of its own, <code>--sla-lag</code> (1 s): the P95 over the measured time of the worst
+          stream. Past it the level fails as it does on its other latencies, and still counts as kept up with.</li>
       </ul>
-      <p>From the metrics, only the processed counter verifies, on the same terms. The backlog gauge only shows whether a
-        backlog grows, which fails the level: a backlog of 0 verifies nothing. When one source verifies and the other
+      <p>Verification from metrics requires both the processed and received counters. The received counter helps
+        detect other traffic. The backlog gauge only shows whether a backlog grows, which fails the level: a backlog of 0 verifies nothing. Audio the server dropped (received by
+        requests that failed or were aborted) fails the level, and counters that do not add up (received = processed +
+        dropped + what the backlog grew by) verify nothing. When one source verifies and the other
         shows the server behind, or a backlog keeps growing, the processing is <code>conflict</code>, not verified:
         the better answer is not picked. When both verify, the lower throughput is reported.</p>
       <p>Metrics count only when they are the benchmarked model's. vwedjat labels its metrics with the model's
@@ -142,11 +164,20 @@ python -m benchmarks --mode suite --quick  # the same in about 3 minutes</code><
         below it that is not <code>INVALID</code>, in its unit (streams, users, requests in flight, requests a second).
         With no level failed it is a lower bound; when the client gave out first, run it on more cores or machines to
         go higher.</p>
-      <p>For continuous streams there are two capacities:</p>
+      <p>For continuous streams three capacities are kept apart:</p>
       <ul>
-        <li>the <em>client-side SLA capacity</em>: the audio sent, and the final texts in time;</li>
+        <li>the <em>client-side SLA capacity</em>: the audio sent, and every P95 within its SLA;</li>
         <li>the <em>verified processing capacity</em>: the largest of those levels whose processing the server's own
-          reports verified, null without them.</li>
+          reports verified, null without them;</li>
+        <li>the <em>processing capacity</em> (<code>processing_capacity</code>): the largest level the server kept up
+          with, whatever the latency SLAs say: its reports verified the processing, and nothing failed but those
+          SLAs. A model whose first text is later than the SLA at any load (Nemotron's comes with its second or third
+          320 ms chunk) has no SLA capacity and still has a breaking point: the sweep goes on past a level that
+          only missed a latency SLA, <code>--refine</code> also halves the gap between the last level kept up with
+          and the first that was not (<code>processing_first_fail</code>), and the peak verified throughput and the
+          latencies of the lowest level (the model alone) are reported with them. A level nobody can judge
+          (<code>INVALID</code>, or no report from the server) is passed over: without reports there is no
+          processing capacity, only the client-side one.</li>
       </ul>
       <p>Both are printed and written next to what was measured at the capacity (streams sending audio, audio sent,
         processed audio observed and verified, and the coverage of the processing and of the WER), so that a

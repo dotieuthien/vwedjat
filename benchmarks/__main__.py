@@ -6,8 +6,8 @@ the realtime WebSocket.
 
     vwedjat serve --model models/zipformer-en --enable-metrics
 
-    # streaming: how many continuous live streams the server keeps up with (300 s a level,
-    # 15 s warm-up)
+    # streaming: how many continuous live streams the server keeps up with (300 s measured a
+    # level, after 15 s of warm-up)
     python -m benchmarks --mode realtime --concurrency 64,128,256,512
     # offline, burst: N files at once, round after round; each length, then the set as it is
     python -m benchmarks --mode burst --lengths 5,10,15,30,mixed --concurrency 8,16,32,64
@@ -45,14 +45,21 @@ does not fail: on --wer-sample streams or samples of the level, the WER at most
 output); it reports the share of the level's words it covers, and is partial or unverified
 without baselines. Continuous realtime also needs every stream open before the
 level starts, --min-fulfillment of the audio asked for sent, and at most --max-late-share
-of the packets held by the server's socket over --late-ms (backpressure). It is INVALID when
+of the packets held by the server's socket over --late-ms (backpressure), and no stream left
+behind, whatever the P95: a final text so late that the stream was done slower than
+--min-fulfillment of its pace, speech that came back empty, or all of a stream's text
+coming with its final one while others got theirs as they spoke. It is INVALID when
 the client was the bottleneck: more than --max-late-share of its packets over --late-ms late
 through its own event loop, the loop's P99 lag past --late-ms, its own open-file limit, or
 too little audio sent with no sign of why; such a level says nothing about the server. The
-processing is verified by the server's events or metrics (--progress) only as far as they
-cover the streams and the time (--min-progress-coverage, --progress-max-gap) and, for
-metrics, are the benchmarked model's (--metrics-model); short of it partial or unverified,
-and without either only each stream's final text verifies it (final-only). Of the metrics
+processing is verified by the server's own reports (--progress): events that say how far
+each stream is through the model (vwedjat sends them to a stream opened with
+?progress=true), from which the processing lag is read at every packet sent, and the
+processed counter of its metrics, when they are the benchmarked model's (--metrics-model).
+A stream done slower than --min-fulfillment of its pace fails the level (behind), and the
+worst stream's P95 lag has an SLA (--sla-lag); with too few streams reporting
+(--min-progress-coverage) it is partial or unverified, and without any report only each
+stream's final text verifies it (final-only). Of the metrics
 only the processed counter verifies: the audio received does not, nor a backlog of 0; a
 backlog that grows fails the level. Two sources that disagree verify nothing (conflict).
 Observed, estimated and verified processed audio are kept apart.
@@ -66,7 +73,10 @@ level that passes with every level below it that is not INVALID, in streams, use
 requests in flight or requests a second, with what was measured there; with no level
 failed it is a lower bound. For continuous streams that is the client-side SLA capacity;
 the verified processing capacity is the largest of its levels the server's reports
-verified, null without them. See benchmarks/load.py for the modes.
+verified, null without them; and the processing capacity is the largest level the server
+kept up with whatever the latency SLAs say (its reports verified it and nothing else
+failed), refined the same way, with the peak verified throughput and the lowest level's
+latencies. See benchmarks/load.py for the modes.
 
 Writes <out>/results.json and <out>/requests.jsonl; exits 1 when a request failed.
 """
@@ -153,7 +163,7 @@ def measured_at(lv: dict) -> dict:
                     server_counter_audio_per_s=lv.get("server_processed_audio_per_s"),
                     verified_processed_audio_per_s=lv.get("rtfx") if v.get("status") == "verified" else None,
                     processing_verification=v.get("status"), processing_stream_coverage=p.get("stream_coverage"),
-                    processing_time_coverage=p.get("time_coverage"))
+                    worst_stream_lag_p95_s=p.get("stream_lag_p95_max_s"))
     if lv.get("mode") == "sustain":
         return dict(in_flight_mean=(lv.get("in_flight") or {}).get("mean"), offered_rps=lv.get("offered_rps"),
                     achieved_rps=lv.get("requests_per_s"), offered_audio_per_s=lv.get("offered_audio_per_s"),
@@ -211,14 +221,27 @@ def capacity_lines(b: dict, unit: str, mode: str, continuous: bool) -> list[str]
         v, vc = b.get("processing_verification") or "-", b.get("verified_processing_capacity")
         out.append(f"  processing: {v}" + (
             f" ({report.FINAL_ONLY})" if v == "final-only" else
-            f" (the server's reports cover {f(m.get('processing_stream_coverage'), '.0%')} of the streams, "
-            f"{f(m.get('processing_time_coverage'), '.0%')} of the time)"
+            f" (the server's reports cover {f(m.get('processing_stream_coverage'), '.0%')} of the streams)"
             if m.get("processing_stream_coverage") is not None and v in ("partial", "unverified") else
             " (one source verifies it, another contradicts it)" if v == "conflict" else "")
             + f"; verified processing capacity: {'none' if vc is None else f'{vc:g} {one(vc)}'}")
         if v != "verified" and cap is not None:
             out.append(f"  so: the client sent {cap:g} streams' audio and got their final texts in time; that the "
                        "server processed them as they ran is not verified")
+        pc, pf = b.get("processing_capacity"), b.get("processing_first_fail")
+        out.append("  keeps up, whatever the latency SLAs: "
+                   + (f"{pc:g} {one(pc)} verified by the server's own reports" if pc is not None else
+                      "no level verified" + ("" if pf is not None else ": the server reports no processed audio, or too little"))
+                   + (f"; not from {pf:g} {one(pf)}" if pf is not None else
+                      "; no level fell behind, so it may take more" if pc is not None else "")
+                   + (f"; peak {b['peak_verified_audio_per_s']:.1f} s of audio a second verified"
+                      if b.get("peak_verified_audio_per_s") is not None else ""))
+    base = b.get("baseline") or {}
+    if base:
+        out.append(f"  alone ({base['level']:g} {one(base['level'])}): " + ", ".join(
+            f"{name} P50 {f(base.get(k + 'p50_s'), '.3f')} / P95 {f(base.get(k + 'p95_s'), '.3f')} s"
+            for name, k in (("first text", "first_text_"), ("final text" if mode == "realtime" else "latency", ""),
+                            ("processing lag", "processing_lag_")) if base.get(k + "p50_s") is not None))
     w = b.get("wer_verification") or {}
     if w:
         cov = w.get("word_coverage")
@@ -227,6 +250,21 @@ def capacity_lines(b: dict, unit: str, mode: str, continuous: bool) -> list[str]
             f"({'-' if cov is None else format(cov, '.1%')} of the words; {w.get('scope')})"
             if w.get("matched_streams") else ""))
     return out
+
+
+def processing_capacity_of(measured: dict) -> tuple:
+    """(the largest level the server kept up with, the first it did not), by report.sustained():
+    the latency SLAs left out, so a model whose first text is late at any load still has a
+    breaking point to find. Levels nobody can judge (INVALID, unverified) are passed over."""
+    lo = hi = None
+    for n in sorted(measured):
+        ok = report.sustained(measured[n])
+        if ok:
+            lo = n
+        elif ok is False:
+            hi = n
+            break
+    return lo, hi
 
 
 def next_refine(lo, hi, resolution: float):
@@ -282,8 +320,10 @@ def parse(argv: list[str] | None = None):
                       help="suite: the tables to measure, e.g. mixed for a server whose other two are known")
     load.add_argument("--warmup-requests", type=int, help="closed: untimed requests before each level (default N)")
     load.add_argument("--duration", "--realtime-duration", dest="duration", type=float, default=300.0,
-                      help="sustain, realtime: seconds per level, the warm-up included (--realtime-duration: its old name)")
-    load.add_argument("--warmup", type=float, default=15.0, help="sustain, realtime: seconds not counted at the start")
+                      help="sustain, realtime: seconds measured per level, after the warm-up: a level lasts --warmup + "
+                           "--duration (--realtime-duration: its old name)")
+    load.add_argument("--warmup", type=float, default=15.0,
+                      help="sustain, realtime: seconds before the measured time, not counted")
     load.add_argument("--seed", type=int, default=0,
                       help="users' start offsets, Poisson arrivals and the samples --lengths joins")
     load.add_argument("--timeout", type=float, default=900.0, help="per request, seconds")
@@ -319,6 +359,9 @@ def parse(argv: list[str] | None = None):
     gate.add_argument("--sla-final", type=float, help="realtime: end of the audio (commit) -> final text")
     gate.add_argument("--sla-latency", type=float, help="burst, closed: send -> reply")
     gate.add_argument("--sla-delay", type=float, help="sustain: end of the utterance (or arrival) -> reply")
+    gate.add_argument("--sla-lag", type=float,
+                      help="continuous realtime, when the server reports its progress: seconds of audio sent and not "
+                           "through the model yet, the P95 over the measured time of the worst stream")
     gate.add_argument("--max-reject", type=float, default=0.01)
     gate.add_argument("--min-fulfillment", type=float, default=report.MIN_FULFILLMENT,
                       help="continuous realtime: the share of the audio asked for (streams x pace x measured time) "
@@ -344,11 +387,8 @@ def parse(argv: list[str] | None = None):
                       help="names the served checkpoint (a revision, a file hash) in the baselines' identity, for a "
                            "server that does not: baselines are then reused for that checkpoint only")
     gate.add_argument("--min-progress-coverage", type=float, default=report.MIN_PROGRESS_COVERAGE,
-                      help="continuous realtime: the share of the streams, and of the measured time, the server's "
-                           "progress reports must cover for its processing to count as verified")
-    gate.add_argument("--progress-max-gap", type=float, default=report.PROGRESS_MAX_GAP_S,
-                      help="continuous realtime: seconds between a stream's progress reports past which it is not "
-                           "covered")
+                      help="continuous realtime: the share of the streams whose progress the server must report for "
+                           "its processing to count as verified")
     gate.add_argument("--stop", type=float, default=5.0, help=f"stop a sweep once a P{report.GATE_PCT} > stop x its SLA")
     gate.add_argument("--refine", type=int, default=3,
                       help="levels added between the last passing and the first failing one, halving the gap (0: none)")
@@ -382,8 +422,8 @@ def parse(argv: list[str] | None = None):
         ap.error("--max-concurrency goes with --request-rate")
     if a.lengths and a.mode == "suite":
         ap.error("--lengths does not go with --mode suite")
-    if not 0 <= a.warmup < a.duration:
-        ap.error("--warmup must be shorter than --duration")
+    if a.warmup < 0:
+        ap.error("--warmup takes 0 or more")
     if a.trend_windows < 3:
         ap.error("--trend-windows takes 3 or more")
     if a.max_concurrency is not None and a.max_concurrency <= 0:
@@ -398,8 +438,8 @@ def parse(argv: list[str] | None = None):
     for k in ("max_reject", "max_late_share"):
         if not 0 <= getattr(a, k) <= 1:
             ap.error(f"--{k.replace('_', '-')} is a share in [0, 1], got {getattr(a, k):g}")
-    if a.wer_sample <= 0 or a.wer_baseline_pace < 0 or a.progress_max_gap <= 0:
-        ap.error("--wer-sample and --progress-max-gap take a number above 0, --wer-baseline-pace 0 or more")
+    if a.wer_sample <= 0 or a.wer_baseline_pace < 0:
+        ap.error("--wer-sample takes a number above 0, --wer-baseline-pace 0 or more")
     for k in ("speech_ratio", "min_fulfillment", "min_progress_coverage"):
         if not 0 < getattr(a, k) <= 1:
             ap.error(f"--{k.replace('_', '-')} is a share in (0, 1], got {getattr(a, k):g}")
@@ -473,12 +513,14 @@ def main(argv: list[str] | None = None) -> int:
                   f"utterance, the others joined (seed {a.seed})", flush=True)
             profiles.append((f"{target:g}s", made))
 
-    client = Client(a.base_url, a.model, language, a.timeout, a.stream, a.realtime_protocol, a.late_ms / 1e3)
+    client = Client(a.base_url, a.model, language, a.timeout, a.stream, a.realtime_protocol, a.late_ms / 1e3,
+                    progress=continuous and a.progress in ("auto", "events"))
+    total = a.warmup + a.duration  # a level: the warm-up, then the measured time
     gated = [n for n in report.SLAS if a.mode == "suite" or n in {g for g, _ in report.gates(a.mode)}]
-    per_level = {"realtime": (f"{a.duration:g} s, the first {a.warmup:g} s not counted"
-                              + (f"; streams open first, then start over the first {a.warmup:g} s; commit at the end, "
+    per_level = {"realtime": (f"{a.duration:g} s measured after {a.warmup:g} s of warm-up"
+                              + (f"; streams open first, then start over the warm-up; commit at the end, "
                                  f"{a.final_timeout:g} s for the final text" if continuous else "")),
-                 "sustain": f"{a.duration:g} s, the first {a.warmup:g} s not counted",
+                 "sustain": f"{a.duration:g} s measured after {a.warmup:g} s of warm-up",
                  "burst": f"{repeats} rounds after 2 warm-up rounds",
                  "closed": f"{repeats} passes over the samples"}.get(a.mode, "one pass over the samples")
     print(report.config_block(dict(
@@ -501,8 +543,8 @@ def main(argv: list[str] | None = None) -> int:
         invalid=(f"more than {a.max_late_share:.1%} of the packets sent over {a.late_ms:g} ms late by the client"
                  + (f", or its event loop's P99 lag over {a.late_ms:g} ms" if continuous else "")
                  if a.mode in ("realtime", "suite") else "-"),
-        progress=(f"{a.progress}; verified when it covers {a.min_progress_coverage:.0%} of the streams and of the time, "
-                  f"reports at most {a.progress_max_gap:g} s apart" if continuous else "-"),
+        progress=(f"{a.progress}; verified when the server reports it for {a.min_progress_coverage:.0%} of the streams "
+                  f"and every one of them keeps {a.min_fulfillment:.0%} of its pace" if continuous else "-"),
         sweep=f"stop past {a.stop:g} x an SLA; refine {a.refine} levels" if a.mode != "suite" else f"stop past {a.stop:g} x an SLA",
         out=str(out))), flush=True)
 
@@ -603,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
             for i in todo:
                 x = by_id[i]
                 if made is not None:
-                    r = asyncio.run(alone.realtime_continuous([x], a.duration, 0.0, a.chunk_ms, a.wer_baseline_pace,
+                    r = asyncio.run(alone.realtime_continuous([x], total, 0.0, a.chunk_ms, a.wer_baseline_pace,
                                                               a.seed, a.handshake_timeout, a.final_timeout,
                                                               a.send_timeout))[0]
                 elif mode == "realtime":
@@ -632,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
             live = s.samples[:max(4, n) if a.quick else 8 if n == 1 else 32 + 2 * n] if s.table in ("live", "mixed") else s.samples
             warm = a.warmup_requests if a.warmup_requests is not None else 0 if a.mode == "suite" else n
             client.window = None
+            mon.reset()  # a level reads its own samples only: none is kept from the levels before
+            gpu.reset()
             c0, t0, started_at = cpu_s(), time.perf_counter(), time.time()
             up = None
             if uploads is not None:
@@ -645,21 +689,21 @@ def main(argv: list[str] | None = None) -> int:
             elif mode == "realtime" and s.table:  # the suite: a pass over the samples
                 rows = asyncio.run(client.realtime(live, n, repeats, warm, a.chunk_ms, a.pace))
             elif mode == "realtime" and continuous:
-                made = datasets.streams(s.samples, n, a.duration * a.pace, a.warmup * a.pace, a.seed)
+                made = datasets.streams(s.samples, n, total * a.pace, a.warmup * a.pace, a.seed)
                 refs.update({x.id: x.text for x in made})
                 longest = max(x.seconds for x in s.samples) / a.pace
                 rows = asyncio.run(client.realtime_continuous(
-                    made, a.duration, a.warmup, a.chunk_ms, a.pace, a.seed, a.handshake_timeout, a.final_timeout,
-                    a.send_timeout, session_s=a.handshake_timeout + a.warmup + a.duration + longest + a.final_timeout + 15))
+                    made, total, a.warmup, a.chunk_ms, a.pace, a.seed, a.handshake_timeout, a.final_timeout,
+                    a.send_timeout, session_s=a.handshake_timeout + total + longest + a.final_timeout + 15))
                 if a.progress in ("none", "metrics"):
                     for r in rows:
                         r["_progress"] = []
             elif mode == "realtime":
-                rows = asyncio.run(client.realtime_for(s.samples, n, a.duration, a.warmup, a.chunk_ms, a.pace, a.seed))
+                rows = asyncio.run(client.realtime_for(s.samples, n, total, a.warmup, a.chunk_ms, a.pace, a.seed))
             elif rate_mode:
-                rows = asyncio.run(client.poisson(s.samples, n, a.duration, a.warmup, a.seed, a.max_concurrency))
+                rows = asyncio.run(client.poisson(s.samples, n, total, a.warmup, a.seed, a.max_concurrency))
             else:
-                rows = asyncio.run(client.sustain(s.samples, n, a.duration, a.warmup, a.seed, a.speech_ratio))
+                rows = asyncio.run(client.sustain(s.samples, n, total, a.warmup, a.seed, a.speech_ratio))
             t1, c1 = time.perf_counter(), cpu_s()
             lo, hi = client.window or (t0, t1)
 
@@ -668,8 +712,7 @@ def main(argv: list[str] | None = None) -> int:
                                      rate=n if rate_mode else None, max_late_share=a.max_late_share,
                                      windows=a.trend_windows, min_fulfillment=a.min_fulfillment,
                                      late_s=a.late_ms / 1e3, loop_lag=client.loop_lag if continuous else None,
-                                     min_progress_coverage=a.min_progress_coverage,
-                                     progress_max_gap_s=a.progress_max_gap)
+                                     min_progress_coverage=a.min_progress_coverage)
             client.loop_lag = None
             if rate_mode:
                 level["request_rate"] = n
@@ -757,7 +800,18 @@ def main(argv: list[str] | None = None) -> int:
                 lv = run(s, m, None)
                 lv["refined"] = True
                 measured[m] = lv
+            # and, apart from the latency SLAs: the largest level the server kept up with
+            for _ in range(a.refine if s.refine and continuous else 0):
+                m = next_refine(*processing_capacity_of(measured), a.refine_resolution)
+                if m is None or m in measured:
+                    break
+                print(f"refine (processing): {m:g}", flush=True)
+                lv = run(s, m, None)
+                lv["refined"] = True
+                measured[m] = lv
             lo, hi, limit = capacity_of(measured)
+            pc, pf = processing_capacity_of(measured) if continuous else (None, None)
+            first = measured[min(measured)]
             capacity[s.profile or "all"] = lo
             at = measured.get(lo) or {}
             wg = at.get("wer_gate") or {}
@@ -768,6 +822,13 @@ def main(argv: list[str] | None = None) -> int:
                 # continuous: passing the client's checks is not the server's processing verified
                 client_sla_capacity=lo if continuous else None,
                 verified_processing_capacity=verified_capacity(measured) if continuous else None,
+                # whatever the latency SLAs: the largest level the server's reports show it kept up with
+                processing_capacity=pc, processing_first_fail=pf,
+                peak_verified_audio_per_s=max((lv["rtfx"] for lv in measured.values() if continuous and lv.get("rtfx")),
+                                              default=None),
+                # the lowest level: the latencies of the model itself, before any load
+                baseline=dict(level=min(measured), **{f"{name}p{p}_s": first.get(f"{name}p{p}_s") for p in (50, 95)
+                                                      for name in ("", "first_text_", "processing_lag_")}),
                 processing_verification=(at.get("verification") or {}).get("status") if continuous else None,
                 wer_verification={k: wg.get(k) for k in ("status", "scope", "matched_streams", "ids", "word_coverage",
                                                          "delta")} if wg else None,
