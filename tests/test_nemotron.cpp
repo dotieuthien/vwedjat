@@ -294,7 +294,10 @@ static std::string transcribe(const char * model_path, const char * wav, const c
     Client client(runner);
 
     // two streams at once, in 160 ms pieces: separate slots must not share state
-    std::string ids[2] = {client.open_session(), client.open_session()};
+    // the first also asks how far its audio is decoded
+    OmniRequest progress;
+    progress.report_progress = true;
+    std::string ids[2] = {client.open_session(progress), client.open_session()};
     const size_t piece = size_t(audio.sample_rate) * 160 / 1000;
     for (size_t i = 0; i < audio.samples.size(); i += piece) {
         StagePayload chunk;
@@ -303,15 +306,33 @@ static std::string transcribe(const char * model_path, const char * wav, const c
         for (const auto & id : ids) client.append_session(id, chunk);
     }
     std::string text[2];
+    const int64_t total = int64_t(audio.samples.size());
+    int64_t done = 0, steps = 0;
     for (int k = 0; k < 2; ++k) {
         client.close_session(ids[k]);
         for (;;) {
             const StreamItem item = client.recv(ids[k]);
             CHECK(item.error.empty());
             text[k] += item.data.text;
+            if (k == 0) {
+                // Decoded audio only moves on, by whole encoder chunks: chunk k is complete
+                // 0.256 s + k * 0.32 s into the stream (25 + 32 k mel frames of 10 ms, half an
+                // FFT of 512 samples past the last one's start), and all of it at the end. The
+                // zero frames the encoder adds at the end are no audio.
+                CHECK(item.audio_done >= done && item.audio_done <= total);
+                if (item.audio_done > done && item.audio_done < total) {
+                    CHECK((item.audio_done - 4096) % 5120 == 0);
+                    ++steps;
+                }
+                done = item.audio_done;
+            } else {
+                CHECK(item.audio_done == -1);
+            }
             if (item.done) break;
         }
     }
+    CHECK(done == total);
+    CHECK(steps >= 1); // seen on its way, not only at the end
     std::printf("nemotron (%s): %s\n", model_path, text[0].c_str());
     CHECK(!text[0].empty());
     CHECK(text[0] == text[1]);

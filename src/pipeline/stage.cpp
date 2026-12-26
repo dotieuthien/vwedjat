@@ -179,8 +179,8 @@ void Stage::run_batch(const ScheduleBatch & batch) {
             if (out.finished) {
                 scheduler_->finish(out.id); // applied at commit
             }
-            if (!out.data.empty()) {
-                route(request_of_.at(out.id), out.data, false);
+            if (!out.data.empty() || out.audio_done > 0) {
+                route(request_of_.at(out.id), out.data, false, out.audio_done);
             }
         }
     } catch (const std::exception & e) {
@@ -209,7 +209,7 @@ bool Stage::retire_done() {
     return any;
 }
 
-void Stage::route(const std::string & request_id, const StagePayload & data, bool done) {
+void Stage::route(const std::string & request_id, const StagePayload & data, bool done, int64_t audio_done) {
     if (next_) {
         if (!data.empty()) {
             next_->submit({request_id, IncomingMessage::Type::StreamChunk, data});
@@ -219,8 +219,8 @@ void Stage::route(const std::string & request_id, const StagePayload & data, boo
         }
         return;
     }
-    if (!data.empty()) {
-        coordinator_.handle_stream({request_id, name(), data});
+    if (!data.empty() || audio_done > 0) { // progress counts without output too: silence gives no text
+        coordinator_.handle_stream({request_id, name(), data, audio_done});
     }
     if (done) {
         coordinator_.handle_completion({request_id, name(), true, ""});

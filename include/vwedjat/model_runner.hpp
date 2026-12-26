@@ -22,6 +22,11 @@ struct ModelRunnerOutput {
     RequestId    id;
     StagePayload data;             // sent to the next stage (or to the client)
     bool         finished = false; // e.g. end-of-speech token: the request ends at this stage
+    // Terminal stage of an ASR model: how many PCM samples of the request's audio are through
+    // the whole pipeline once this output is out, counted from its start (0: not said). The
+    // Coordinator keeps the largest, never more than it received; a request that completes
+    // has all of its audio done whatever its runner said.
+    int64_t      audio_done = 0;
 };
 
 // Which request each slot holds, for a runner that keeps state per slot. The scheduler

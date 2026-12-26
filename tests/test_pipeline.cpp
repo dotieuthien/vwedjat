@@ -3,6 +3,7 @@
 
 #include <vwedjat/schedulers.hpp>
 #include <vwedjat/client.hpp>
+#include <vwedjat/metrics.hpp>
 #include <vwedjat/pipeline.hpp>
 
 #include "scheduling/chunked_session.hpp"
@@ -177,6 +178,52 @@ struct FakeAsr : Model {
         return std::make_unique<FakeAsrRunner>();
     }
 };
+
+// An ASR model that says how much of a request's audio is done (ModelRunnerOutput::audio_done):
+// nothing, what it consumed, or far more than it was given; text or none; a sample above
+// 0.9 makes it fail.
+std::atomic<int>  g_claim{0}; // 0 nothing, 1 the samples consumed, 2 too much
+std::atomic<bool> g_text{true};
+
+struct ProgressAsrRunner : ModelRunner {
+    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        std::vector<ModelRunnerOutput> out;
+        for (size_t i = 0; i < batch.items.size(); ++i) {
+            const BatchItem & item = batch.items[i];
+            if (item.phase == Phase::Decode) {
+                out.push_back({item.id, {}, true});
+                continue;
+            }
+            for (float x : inputs[i].pcm) {
+                if (x > 0.9f) throw std::runtime_error("progress-asr: a sample out of range");
+            }
+            StagePayload text;
+            if (g_text) text.text = "a";
+            const int64_t done = g_claim == 1 ? item.pos + int64_t(inputs[i].pcm.size()) : g_claim == 2 ? int64_t(1) << 40 : 0;
+            out.push_back({item.id, text, false, done});
+        }
+        return out;
+    }
+};
+
+struct ProgressAsr : FakeAsr {
+    const char * arch() const override { return "progress-asr"; }
+    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
+        return std::make_unique<ProgressAsrRunner>();
+    }
+};
+
+// seconds in a vwedjat_audio_* series of progress-asr (16 kHz), as samples
+static double audio_samples(const char * name) {
+    for (const auto & s : metrics::snapshot()) {
+        if (s.name != name) continue;
+        for (const auto & [k, v] : s.labels) if (k == "model" && v == "progress-asr") return s.value * 16000.0;
+    }
+    std::fprintf(stderr, "no series %s\n", name);
+    std::exit(1);
+}
+
+static bool near(double a, double b) { return a > b - 1e-6 && a < b + 1e-6; }
 
 // A model whose scheduler changes more hooks: streams run in pairs, and a stream alone
 // waits up to 200 ms for a partner.
@@ -509,6 +556,90 @@ int main() {
         CHECK(collect(client, a).text == "ab");
         CHECK(collect(client, b).text == "ab");
         CHECK(g_max_asr_batch == 1);
+    }
+
+    // Audio accounting. Every sample received is processed, dropped or backlog, and what a
+    // runner says of its progress reaches the counters, and the client that asked for it.
+    {
+        ProgressAsr model;
+        PipelineRunner runner(model);
+        runner.start();
+        Client client(runner);
+        auto received  = [] { return audio_samples("vwedjat_audio_input_seconds_total"); };
+        auto processed = [] { return audio_samples("vwedjat_audio_processed_seconds_total"); };
+        auto dropped   = [] { return audio_samples("vwedjat_audio_dropped_seconds_total"); };
+        auto backlog   = [] { return audio_samples("vwedjat_audio_backlog_seconds"); };
+        OmniRequest progress;
+        progress.report_progress = true;
+
+        // a silent stream: no text, and still an item each time more audio is done
+        g_claim = 1;
+        g_text  = false;
+        std::string id = client.open_session(progress);
+        client.append_session(id, pcm(4));
+        StreamItem item = client.recv(id);
+        CHECK(item.data.empty() && !item.done && item.audio_done == 4);
+        CHECK(near(processed(), 4) && near(backlog(), 0));
+        client.append_session(id, pcm(6)); // a chunk of 4, and 2 that wait for the end
+        item = client.recv(id);
+        CHECK(item.audio_done == 8 && near(processed(), 8) && near(backlog(), 2));
+        client.close_session(id);
+        int64_t last = 8;
+        for (item = client.recv(id); ; item = client.recv(id)) {
+            CHECK(item.error.empty() && item.audio_done >= last);
+            last = item.audio_done;
+            if (item.done) break;
+        }
+        CHECK(last == 10 && near(received(), 10) && near(processed(), 10) && near(backlog(), 0) && near(dropped(), 0));
+
+        // the same without asking: the counters move, the client gets only the end
+        id = client.open_session();
+        client.append_session(id, pcm(8));
+        client.close_session(id);
+        item = client.recv(id);
+        CHECK(item.done && item.audio_done == -1 && near(processed(), 18) && near(backlog(), 0));
+
+        // a runner that says nothing: its audio is backlog until the request completes
+        g_claim = 0;
+        g_text  = true;
+        id = client.open_session();
+        client.append_session(id, pcm(8));
+        CHECK(client.recv(id).data.text == "a" && client.recv(id).data.text == "a"); // both chunks ran
+        CHECK(near(processed(), 18) && near(backlog(), 8));
+        client.close_session(id);
+        CHECK(client.recv(id).done && near(processed(), 26) && near(backlog(), 0));
+
+        // one that says too much: never more than was received
+        g_claim = 2;
+        id = client.open_session(progress);
+        client.append_session(id, pcm(4));
+        item = client.recv(id);
+        CHECK(item.audio_done == 4 && near(processed(), 30) && near(backlog(), 0));
+        client.close_session(id);
+        while (!item.done) item = client.recv(id);
+
+        // aborted with audio not done: dropped, not processed
+        g_claim = 0;
+        id = client.open_session();
+        client.append_session(id, pcm(4));
+        CHECK(client.recv(id).data.text == "a");
+        CHECK(client.abort(id));
+        while (!item.done || item.error.empty()) item = client.recv(id);
+        CHECK(near(processed(), 30) && near(dropped(), 4) && near(backlog(), 0));
+
+        // failed halfway: what was done stays processed, the rest is dropped
+        g_claim = 1;
+        id = client.open_session();
+        client.append_session(id, pcm(4));
+        CHECK(client.recv(id).data.text == "a");
+        StagePayload bad;
+        bad.pcm.assign(4, 0.95f);
+        client.append_session(id, bad);
+        item = client.recv(id);
+        CHECK(item.done && item.error_kind == ErrorKind::Internal);
+        CHECK(near(processed(), 34) && near(dropped(), 8) && near(backlog(), 0));
+        CHECK(near(received(), processed() + dropped() + backlog()));
+        g_claim = 0;
     }
     return 0;
 }
