@@ -26,6 +26,7 @@ protected:
     std::optional<float>       find_f32 (const std::string & key) const override;
     std::optional<bool>        find_bool(const std::string & key) const override;
     std::optional<std::vector<std::string>> find_str_array(const std::string & key) const override;
+    std::optional<std::vector<int64_t>>     find_int_array(const std::string & key) const override;
     std::optional<std::vector<std::pair<std::string, int64_t>>> find_str_int_map(const std::string & key) const override;
 
 private:

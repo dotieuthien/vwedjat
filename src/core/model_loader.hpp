@@ -23,7 +23,8 @@
 // Shapes are in ggml order (innermost first, see TensorInfo). -1 accepts any size,
 // for a dimension no hparam gives. Dimensions of size 1 are not compared ({1, 1024,
 // 2048} in the file is {1024, 2048} declared: the same bytes), and the tensor takes
-// the declared shape. The tensor's type is the file's: nothing is converted.
+// the declared shape. The tensor's type is the file's: nothing is converted, unless the
+// model asks for float32 (require_f32()).
 // Everything is checked before any data is read: each required tensor
 // exists, its shape and byte size match, and every tensor of the file is used,
 // read_host'ed or under an ignore_prefix. A tensor left over means the converter and
@@ -110,6 +111,7 @@ public:
     float       get_f32 (Key key) const;
     bool        get_bool(Key key) const;
     std::vector<std::string> get_str_array(Key key) const;
+    std::vector<int64_t>     get_int_array(Key key) const;
     // A string -> integer map: a JSON object of integers; in GGUF, which has no map
     // type, an array of "key:value" strings. GGUF keeps the file order, JSON sorts by key.
     std::vector<std::pair<std::string, int64_t>> get_str_int_map(Key key) const;
@@ -136,6 +138,19 @@ public:
     // that load() returns. Throws std::runtime_error when missing or mismatched.
     ggml_tensor * require (const std::string & name, const std::vector<int64_t> & shape);
     ggml_tensor * optional(const std::string & name, const std::vector<int64_t> & shape);
+    // require(), with the data converted to float32 at load: for a checkpoint stored in a
+    // type the model does not compute in (bfloat16, which rounds what it is multiplied with).
+    // Throws std::runtime_error for a type ggml cannot convert.
+    ggml_tensor * require_f32(const std::string & name, const std::vector<int64_t> & shape);
+    // One tensor `name` made of several of the file's, one after the other along the
+    // outermost dimension, in their type: the weights of projections that read the same
+    // input, which are then one matrix product. Each part is declared as with require();
+    // the parts have their type and every dimension but the outermost in common.
+    struct Part {
+        std::string          name;
+        std::vector<int64_t> shape;
+    };
+    ggml_tensor * require_stacked(const std::string & name, const std::vector<Part> & parts);
 
     // A small tensor needed on the CPU (e.g. a mel filterbank), read now and
     // converted to float. Counts as used.
@@ -148,6 +163,9 @@ public:
 
     // File tensors starting with `prefix` (as renamed) are not needed by the model.
     void ignore_prefix(const std::string & prefix);
+    // Nor is any tensor of the file `name` of a model folder (e.g. the quantization scales
+    // a repo ships for another runtime).
+    void ignore_file(const std::string & name);
 
     // Check that every file tensor is accounted for, allocate one buffer on `device`,
     // read the declared tensors into it. Call once.
@@ -160,6 +178,7 @@ protected:
     virtual std::optional<float>       find_f32 (const std::string & key) const = 0;
     virtual std::optional<bool>        find_bool(const std::string & key) const = 0;
     virtual std::optional<std::vector<std::string>> find_str_array(const std::string & key) const = 0;
+    virtual std::optional<std::vector<int64_t>>     find_int_array(const std::string & key) const = 0;
     virtual std::optional<std::vector<std::pair<std::string, int64_t>>> find_str_int_map(const std::string & key) const = 0;
 
 private:
@@ -177,7 +196,13 @@ private:
     std::unordered_map<std::string, size_t>        index_;         // renamed name -> tensors() index
     std::vector<bool>                              used_;
     std::vector<std::string>                       ignored_;
-    std::vector<std::pair<ggml_tensor *, size_t>>  declared_;      // tensor, tensors() index
+    std::vector<std::string>                       ignored_files_;
+    struct Declared {
+        ggml_tensor * tensor;
+        size_t        index;  // in tensors()
+        size_t        offset; // of the file tensor's bytes in `tensor`: not 0 for a later part of a stacked one
+    };
+    std::vector<Declared>                          declared_;
     std::vector<std::pair<ggml_tensor *, std::vector<float>>> computed_;
     bool                                           loaded_ = false;
 };

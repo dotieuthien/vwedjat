@@ -89,6 +89,28 @@ std::optional<std::vector<std::string>> GgufLoader::find_str_array(const std::st
     return out;
 }
 
+std::optional<std::vector<int64_t>> GgufLoader::find_int_array(const std::string & key) const {
+    const int64_t id = find_typed(gguf_, key, GGUF_TYPE_ARRAY);
+    if (id < 0) return std::nullopt;
+    const gguf_type type = gguf_get_arr_type(gguf_, id);
+    const void *    data = type == GGUF_TYPE_STRING ? nullptr : gguf_get_arr_data(gguf_, id);
+    std::vector<int64_t> out(gguf_get_arr_n(gguf_, id));
+    for (size_t i = 0; i < out.size(); ++i) {
+        switch (type) {
+            case GGUF_TYPE_INT8:   out[i] = static_cast<const int8_t *>(data)[i]; break;
+            case GGUF_TYPE_UINT8:  out[i] = static_cast<const uint8_t *>(data)[i]; break;
+            case GGUF_TYPE_INT16:  out[i] = static_cast<const int16_t *>(data)[i]; break;
+            case GGUF_TYPE_UINT16: out[i] = static_cast<const uint16_t *>(data)[i]; break;
+            case GGUF_TYPE_INT32:  out[i] = static_cast<const int32_t *>(data)[i]; break;
+            case GGUF_TYPE_UINT32: out[i] = static_cast<const uint32_t *>(data)[i]; break;
+            case GGUF_TYPE_INT64:  out[i] = static_cast<const int64_t *>(data)[i]; break;
+            default:
+                throw std::runtime_error("GGUF key " + key + " is an array of " + gguf_type_name(type) + ", expected integers");
+        }
+    }
+    return out;
+}
+
 // GGUF has no map type: an array of "key:value" strings, split at the last ':'
 std::optional<std::vector<std::pair<std::string, int64_t>>> GgufLoader::find_str_int_map(const std::string & key) const {
     const auto entries = find_str_array(key);

@@ -38,22 +38,6 @@ int64_t Params::sub_bins() const {
     return f;
 }
 
-std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len) {
-    // float32 throughout, as transformers' NemotronAsrStreamingEncoderRelPositionalEncoding
-    std::vector<float> inv_freq(size_t(d / 2));
-    for (int64_t i = 0; i < d / 2; ++i) inv_freq[size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(d));
-    std::vector<float> pe(size_t(d * (2 * max_len - 1)));
-    for (int64_t r = 0; r < 2 * max_len - 1; ++r) {
-        const float pos = float(max_len - 1 - r);
-        for (int64_t i = 0; i < d / 2; ++i) {
-            const float x = pos * inv_freq[size_t(i)];
-            pe[size_t(r * d + 2 * i)]     = std::sin(x);
-            pe[size_t(r * d + 2 * i + 1)] = std::cos(x);
-        }
-    }
-    return pe;
-}
-
 // Tensor names are the NeMo module paths, as the GGUF converter writes them; other
 // checkpoints are renamed to them (kHfNames).
 EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
@@ -112,13 +96,7 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
 
 namespace {
 
-// Zero padding before (lp) and after (rp) along each dim. Right-pads, then rolls the
-// zeros to the front: Metal's PAD kernel rejects left padding.
-ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1, int rp1) {
-    ggml_tensor * r = ggml_pad_ext(ctx, t, 0, lp0 + rp0, 0, lp1 + rp1, 0, 0, 0, 0);
-    if (lp0 == 0 && lp1 == 0) return r;
-    return ggml_roll(ctx, r, lp0, lp1, 0, 0);
-}
+using layers::pad;
 
 ggml_tensor * layer_norm(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b) {
     return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-5f), w), b);
@@ -140,18 +118,6 @@ ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_
 }
 
 } // namespace
-
-// Columns one row longer than the result, read as columns of the result's length, move
-// column i down by i + 1.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys) {
-    const int64_t P = scores->ne[0], n = scores->ne[1];
-    if (n_keys < P) {
-        throw std::logic_error("nemotron-3.5-asr-streaming: rel_shift of " + std::to_string(P) + " positions to " +
-                                 std::to_string(n_keys) + " keys");
-    }
-    ggml_tensor * t = pad(ctx, scores, 1, int(n_keys - P), 0, 0); // [n_keys + 1, n, r]
-    return ggml_cont(ctx, ggml_view_3d(ctx, t, n_keys, n, t->ne[2], size_t(n_keys) * ggml_element_size(t), t->nb[2], 0));
-}
 
 // GraphRunner key of the one-time graph; the chunk graphs take the keys after it
 constexpr uint64_t kPrecomputeKey = 0;

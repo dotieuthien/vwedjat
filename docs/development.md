@@ -95,13 +95,17 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 | `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `fits`, `hold` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Whole closed requests, in arrival order, until one does not fit | `is_ready`, `choose`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
 | `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
 | `Omni` | `OmniScheduler` | Autoregressive LLMs | One decode token per request first, then chunked prefill with the remaining budget | `prefill_units` |
 
 None of the core schedulers waits: a batch runs as soon as something is ready.
+`choose()` picks and orders the ready requests of a `SimpleScheduler`'s step, for a
+scheduler that batches whole requests by shape; the batch still ends at the first of them
+that does not fit. Parakeet's and Cohere's encoders take the requests next to the oldest in
+length, with `choose_by_length()` of `scheduling/padded_batch.hpp`.
 `plan()` sees a step's ready requests before any is sized, for a scheduler that shares a
 step between them (Nemotron's encoder gives each uploaded file the same power of two of
 chunks).
@@ -134,7 +138,9 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `encoder.cpp`, `decoder.cpp` |
+| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `encoder.cpp`, `decoder.cpp` |
+| Cohere Transcribe 2 nano (`cohere-transcribe-2-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [omni] | `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -143,6 +149,24 @@ the CPU work of the first and the last does not hold back the encoder's thread. 
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
 file and a live stream take the same path: a stream that has several chunks waiting gives up to
 32 of them to one encoder call, and the caches carry it into the next.
+
+Parakeet TDT takes whole utterances: its encoder attends over all the frames of one, so a
+request runs once its audio is complete, and the server splits long uploads into chunks
+(`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
+the padding out of the convolutions and the attention, so that an utterance gives what it gives
+alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
+always among them (`choose()`), so that little of a call is padding. The TDT head predicts with
+each token how many frames it spans, and the greedy search moves on by that many; predictor and
+joint network run as one graph a round.
+
+Cohere Transcribe 2 also takes whole utterances, batched by length in the same way, but its
+decoder is an autoregressive Transformer that attends to the encoder's frames. A request joins
+the decoder with its frames and the prompt in one pass, then takes a step of the greedy search
+with every other request being transcribed, a token each, and leaves when its transcript ends.
+The keys and values of its tokens and frames stay on the device in its slot. A step's graph
+depends only on the slots in use and on how many tokens and frames the attention reads, both
+rounded up, so few graphs come up and they are kept. The prompt is fixed: the model detects the
+language and transcribes verbatim, with punctuation.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -154,6 +178,22 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
+- **Parakeet TDT, GGUF:** NVIDIA's `parakeet-tdt-0.6b-v3.q8_0.gguf` in
+  [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), the same
+  schema as Nemotron's with `asr.head_type = tdt`.
+- **Parakeet TDT, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
+  configs (`ParakeetForTDT`). Every weight matches the GGUF's within Q8_0 rounding
+  (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
+- **Cohere Transcribe 2, safetensors:** the `model.safetensors` (bfloat16) of
+  [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+  with its configs and `tokenizer.json`. The weights of the matrix products stay in bfloat16.
+  The heads that time words (`aux_ctc.*`) and `fp8_scales.safetensors` are not read.
+- **Cohere Transcribe 2, GGUF:** made from that folder by
+  `uv run tools/convert/cohere_transcribe_to_gguf.py --type q8_0 --out models` (or `bf16`, the
+  published weights unchanged). Cohere publishes none, and the GGUFs made for llama.cpp
+  (architecture `cohere_asr_v2`, the encoder in a file of its own) have another schema and do
+  not load. The keys in `cohere_transcribe_2_asr_offline.cpp` define ours; the tensors keep the
+  checkpoint's names. `tests/test_cohere.cpp` compares every weight of the two formats.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout
@@ -173,8 +213,10 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota)
-  layers/                     blocks shared by models: mel filterbank
-  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
+  layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
+                              positions of a conformer's attention, LSTM cell
+  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, and
+                              the rules models share: chunked_session.hpp, padded_batch.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
@@ -285,6 +327,11 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
    - What the reference computes rather than stores (positional encodings, mel filterbanks)
      is computed here too, with `ml.computed(name, shape, data)` for device tensors. If a
      checkpoint also stores it, `ignore_prefix` it and test that the two agree.
+   - A tensor keeps the file's type. `ml.require_f32()` converts one at load, for what a
+     backend only adds, scales or convolves in float32 (biases, norm weights, conv kernels of
+     a bfloat16 checkpoint). `ml.require_stacked()` makes one tensor of projections that read
+     the same input (query, key and value; gate and up), which are then one matrix product.
+     `ml.ignore_file()` leaves out a weights file of the folder the model does not read.
 2. In `src/models/registry.cpp`, declare `load_<name>` and add it to `kModels`.
 3. List the new `.cpp` files in `src/CMakeLists.txt`.
 4. In `tests/test_models.cpp`, add a fake checkpoint and check that it is detected.

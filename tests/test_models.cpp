@@ -244,6 +244,143 @@ int main(int argc, char ** argv) {
     })";
     check_nemotron(*load_model(nemotron_st, header_only));
 
+    // Parakeet TDT: the head type tells it from Nemotron in a GGUF, model_type in transformers' config.json
+    auto check_parakeet = [](const Model & m) {
+        CHECK(std::string(m.arch()) == "parakeet-tdt-asr-offline");
+        CHECK(m.task() == Task::ASR);
+        CHECK(m.sample_rate() == 16000);
+        const PipelineConfig config = m.pipeline_config();
+        CHECK(config.stages.size() == 3);
+        CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
+        CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
+        CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
+        for (const StageConfig & stage : config.stages) CHECK(stage.scheduler == SchedulerKind::Simple);
+        CHECK(scheduler_names(m) == (std::vector<std::string>{"parakeet_tdt_features_simple_scheduler",
+                                                              "parakeet_tdt_encoder_simple_scheduler",
+                                                              "parakeet_tdt_decoder_simple_scheduler"}));
+        CHECK(m.capabilities().transcription && !m.capabilities().realtime && !m.capabilities().speech); // waits for whole utterances
+        CHECK(config.audio_chunking.enabled); // the server splits long uploads into utterances
+        // the front end and the search take a full batch of 30 s requests
+        CHECK(config.stages[0].params.max_batch_units == 16 * 30 * 16000);
+        CHECK(config.stages[2].params.max_batch_size == 64);
+        CHECK(config.stages[2].params.max_batch_units == int64_t(64) * 30 * 100 * 640 / 8);
+        // The encoder batches whole requests of similar length, the oldest always among them:
+        // a batch is padded to its longest. Units are floats of mel frames, 100 frames a
+        // second of 128 bins; a batch holds up to 240 s of padded audio.
+        const int64_t s = 100 * 128;
+        CHECK(config.stages[1].params.max_batch_units == 240 * s);
+        // the ids of each batch in turn, sorted, until `steps` batches or nothing is ready
+        const auto pick = [&](const std::vector<double> & secs, int open = -1, int steps = 1) {
+            const auto sched = stage_scheduler(m, config.stages[1]);
+            for (size_t i = 0; i < secs.size(); ++i) {
+                const RequestId id = sched->submit();
+                CHECK(id == RequestId(i));
+                sched->push_input(id, int64_t(secs[i] * double(s)), /*close =*/ int(i) != open);
+            }
+            std::vector<std::vector<int>> batches;
+            ScheduleBatch batch;
+            while (int(batches.size()) < steps && sched->next_batch(batch)) {
+                std::vector<int> ids;
+                for (const BatchItem & item : batch.items) {
+                    CHECK(item.phase == Phase::Prefill && item.pos == 0);
+                    CHECK(item.n_units == int64_t(secs[size_t(item.id)] * double(s))); // a whole request
+                    ids.push_back(int(item.id));
+                }
+                std::sort(ids.begin(), ids.end());
+                batches.push_back(ids);
+            }
+            return batches;
+        };
+        using Batches = std::vector<std::vector<int>>;
+        // the requests near the oldest in length; the long and the short one, passed over, run next
+        CHECK((pick({10, 30, 11, 9.5, 2, 10.5}, -1, 4) == Batches{{0, 2, 3, 5}, {1}, {4}}));
+        // the oldest is never passed over, and nothing of a third of its length is padded up to it
+        CHECK((pick({30, 10, 10.5, 11}) == Batches{{0}}));
+        // a request still receiving audio is not ready
+        CHECK((pick({10, 10, 10}, 1, 2) == Batches{{0, 2}}));
+        // 240 s of padded audio: 12 requests of 20 s, of 16 waiting
+        CHECK(pick(std::vector<double>(16, 20.0)).at(0).size() == 12);
+        // a request longer than that runs alone
+        CHECK((pick({300, 300}) == Batches{{0}}));
+        PipelineRunner runner(m);       // every stage gets a model runner
+    };
+    {
+        gguf_context * g = gguf_init_empty();
+        gguf_set_val_str (g, "general.architecture", "asr");
+        gguf_set_val_str (g, "asr.head_type", "tdt");
+        gguf_set_val_u32 (g, "asr.preprocessor.sample_rate", 16000);
+        gguf_set_val_u32 (g, "asr.preprocessor.features", 128);
+        gguf_set_val_u32 (g, "asr.encoder.n_layers", 24);
+        gguf_set_val_u32 (g, "asr.encoder.d_model", 1024);
+        gguf_set_val_u32 (g, "asr.encoder.subsampling_factor", 8);
+        gguf_set_val_u32 (g, "asr.rnnt.vocab_size", 8193);
+        gguf_set_val_u32 (g, "asr.rnnt.joint_dim", 640);
+        const int32_t durations[] = {0, 1, 2, 3, 4};
+        gguf_set_arr_data(g, "asr.tdt.durations", GGUF_TYPE_INT32, durations, 5);
+        const std::string path = (dir / "parakeet.gguf").string();
+        CHECK(gguf_write_to_file(g, path.c_str(), true));
+        gguf_free(g);
+        check_parakeet(*load_model(path, header_only));
+    }
+    const std::string parakeet_st = write_safetensors_dir(dir / "parakeet_st", R"({
+        "model_type": "parakeet_tdt", "vocab_size": 8193, "decoder_hidden_size": 640, "durations": [0, 1, 2, 3, 4],
+        "encoder_config": {"model_type": "parakeet_encoder", "num_hidden_layers": 24, "hidden_size": 1024,
+                           "subsampling_factor": 8}
+    })");
+    std::ofstream(fs::path(parakeet_st) / "processor_config.json") << R"({
+        "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
+    })";
+    check_parakeet(*load_model(parakeet_st, header_only));
+
+    // Cohere Transcribe 2: a folder with transformers' configs
+    {
+        const std::string cohere_st = write_safetensors_dir(dir / "cohere_st", R"({
+            "model_type": "cohere_asr_v2", "eos_token_id": 3, "decoder_start_token_id": 13764,
+            "encoder_config": {"model_type": "cohere_asr_v2_encoder", "num_hidden_layers": 24, "hidden_size": 768,
+                               "subsampling_factor": 8},
+            "decoder_config": {"model_type": "cohere_asr_v2_decoder", "num_hidden_layers": 4, "hidden_size": 1024,
+                               "vocab_size": 16384}
+        })");
+        std::ofstream(fs::path(cohere_st) / "processor_config.json") << R"({
+            "feature_extractor": {"sampling_rate": 16000, "feature_size": 128, "hop_length": 160, "win_length": 400}
+        })";
+        const auto m = load_model(cohere_st, header_only);
+        CHECK(std::string(m->arch()) == "cohere-transcribe-2-asr-offline");
+        CHECK(m->task() == Task::ASR);
+        CHECK(m->sample_rate() == 16000);
+        const PipelineConfig config = m->pipeline_config();
+        CHECK(config.stages.size() == 3);
+        CHECK(config.stages[0].name == "features" && config.stages[0].next == "encoder");
+        CHECK(config.stages[1].name == "encoder"  && config.stages[1].next == "decoder");
+        CHECK(config.stages[2].name == "decoder"  && config.stages[2].next.empty());
+        CHECK(scheduler_names(*m) == (std::vector<std::string>{"cohere_transcribe_2_features_simple_scheduler",
+                                                               "cohere_transcribe_2_encoder_simple_scheduler",
+                                                               "cohere_transcribe_2_decoder_omni_scheduler"}));
+        CHECK(m->capabilities().transcription && !m->capabilities().realtime && !m->capabilities().speech); // waits for whole utterances
+        CHECK(config.audio_chunking.enabled); // the server splits long uploads into utterances
+        CHECK(config.stages[0].params.max_batch_units == 16 * 30 * 16000);
+        CHECK(config.stages[1].params.max_batch_units == 240 * 100 * 128); // 240 s of padded mel frames
+        // The decoder's step takes a token of every request it holds and, whole, the encoder
+        // frames of each new one: 30 s are 375 frames of 1024 floats.
+        {
+            CHECK(config.stages[2].params.max_batch_size == config.stages[2].params.max_slots);
+            const auto d = stage_scheduler(*m, config.stages[2]);
+            const int64_t frames = 375 * 1024;
+            const RequestId a = d->submit();
+            d->push_input(a, frames, /*close =*/ true);
+            ScheduleBatch batch;
+            CHECK(d->next_batch(batch));
+            CHECK(batch.items.size() == 1 && batch.items[0].phase == Phase::Prefill && batch.items[0].n_units == frames);
+            d->commit(batch);
+            for (int i = 0; i < 20; ++i) d->push_input(d->submit(), frames, /*close =*/ true);
+            CHECK(d->next_batch(batch));
+            CHECK(batch.items.size() == 21);
+            CHECK(batch.items[0].id == a && batch.items[0].phase == Phase::Decode);
+            for (size_t i = 1; i < batch.items.size(); ++i) CHECK(batch.items[i].n_units == frames);
+        }
+        PipelineRunner runner(*m);      // every stage gets a model runner
+    }
+
     // Zipformer2, safetensors with the config.json of tools/convert/zipformer_to_safetensors.py:
     // encoder.causal picks the streaming or the offline model
     auto zipformer_config = [](bool causal) {
