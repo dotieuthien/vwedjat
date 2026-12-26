@@ -5,6 +5,12 @@ is the source of truth for the layout, the runtime ("How it works") and the reci
 ("Add a model", "Customize a scheduler"); read the parts you touch rather than relying on this
 summary. `README.md` is for users: keep it to what they need to build and run.
 
+## Repository skills
+
+- [vwedjat-codebase](.agents/skills/vwedjat-codebase/SKILL.md) covers how to implement, debug, test and document changes. Use it for coding tasks.
+- [principal-architect](.agents/skills/principal-architect/SKILL.md) covers engineering principles, design decisions and read-only architecture reviews. Use it for proposals and reviews of scheduler policy, pipeline boundaries, shared runtime or resource trade-offs.
+- For work spanning both, evaluate the design first, then follow the codebase guide for implementation. A review request alone stays read-only.
+
 ## Commands
 
 ```sh
@@ -116,7 +122,7 @@ Before saying a change is done:
 - Comments explain why, not what; no references to the conversation, the task or a
   previous version of the code.
 - Keep scratch scripts, dumps and notes out of the diff.
-- Before a PR, run the self-review skill (`.claude/skills/self-review`).
+- Before a PR, review the diff against the codebase skill and the verification checklist above.
 
 ## Pitfalls
 
