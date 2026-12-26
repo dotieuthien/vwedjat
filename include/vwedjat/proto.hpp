@@ -30,6 +30,9 @@ struct StagePayload {
 struct OmniRequest {
     StagePayload                       inputs;
     std::map<std::string, std::string> params;
+    // also hand the client an item each time more of the input audio is through the
+    // pipeline, text or not (StreamItem::audio_done)
+    bool                               report_progress = false;
 };
 
 enum class RequestState { Pending, Running, Completed, Failed, Aborted };
@@ -50,6 +53,9 @@ struct StreamItem {
     bool         done = false;  // last item of the request
     std::string  error;         // set when the request failed or was aborted; done is then true
     ErrorKind    error_kind = ErrorKind::None;
+    // PCM samples of the request's input audio through the whole pipeline so far; -1 unless
+    // the request asked for it (OmniRequest::report_progress)
+    int64_t      audio_done = -1;
 };
 
 } // namespace vwedjat

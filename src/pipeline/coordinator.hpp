@@ -60,6 +60,9 @@ private:
         Clock::time_point       input_closed;  // valid once input_done
         bool                    input_done = false;
         bool                    has_output = false;
+        bool                    report_progress = false; // OmniRequest::report_progress
+        int64_t                 audio_received = 0;      // PCM samples of input so far
+        int64_t                 audio_done = 0;          // of them, through the whole pipeline
     };
 
     // vwedjat_* request series of this model
@@ -69,10 +72,16 @@ private:
         metrics::Gauge &     active;
         metrics::Histogram & e2e, & first_output, & final_output;
         metrics::Counter &   audio_in, & audio_out, & text_in, & text_out;
+        metrics::Counter &   audio_processed, & audio_dropped;
+        metrics::Gauge &     audio_backlog;
     };
 
     void count_input(RequestInfo & info, const StagePayload & data, bool input_done);
-    void count_end(const RequestInfo & info, RequestState state); // with the final state set
+    void count_end(RequestInfo & info, RequestState state); // with the final state set
+    // Every sample of input audio is in one place: received = processed + dropped + backlog.
+    // `done` more samples of the request are through the pipeline (never past what it
+    // received); true when that moved it on.
+    bool count_audio_done(RequestInfo & info, int64_t done);
 
     // with mu_ held: end the request, abort it in every stage
     void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,

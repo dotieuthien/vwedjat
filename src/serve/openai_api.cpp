@@ -403,6 +403,9 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 // request error (a bad event) leaves the session open; a server error (busy, the model
 // failed) ends it. PCM16 is mono at the model's sample rate (session.created says which),
 // not OpenAI's 24 kHz, as the server does not resample yet. One utterance per connection.
+// With ?progress=true the server also says how far it is, text or not (not OpenAI's):
+//   server  vwedjat.input_audio.processed {audio_end_ms}: that much of the session's audio,
+//           from its start, is through the model (for a load test to see a server fall behind)
 // TODO: several utterances per connection (server VAD), and language / prompt in session.update
 void realtime(std::vector<ServedModel> & models, const httplib::Request & req, httplib::ws::WebSocket & ws) {
     std::atomic<uint64_t> next_event{0};
@@ -429,7 +432,10 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         return;
     }
     Client &          client  = *m->client;
-    const std::string id      = client.open_session();
+    OmniRequest request;
+    request.report_progress   = req.get_param_value("progress") == "true";
+    const std::string id      = client.open_session(request);
+    const double      rate    = double(m->model->sample_rate());
     const std::string item    = "item_" + id;
     const json        session = {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}};
     send({{"type", "transcription_session.created"}, {"session", session}});
@@ -449,6 +455,10 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
                 text += it.data.text;
                 send({{"type", "conversation.item.input_audio_transcription.delta"}, {"item_id", item},
                       {"content_index", 0}, {"delta", it.data.text}});
+            }
+            if (it.audio_done >= 0) {
+                send({{"type", "vwedjat.input_audio.processed"}, {"item_id", item},
+                      {"audio_end_ms", double(it.audio_done) * 1e3 / rate}});
             }
             if (it.done) {
                 send({{"type", "conversation.item.input_audio_transcription.completed"}, {"item_id", item},

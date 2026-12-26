@@ -34,6 +34,7 @@ struct StreamMessage {
     std::string  request_id;
     std::string  from_stage;
     StagePayload data;
+    int64_t      audio_done = 0; // ModelRunnerOutput::audio_done
 };
 
 // From the terminal stage (or a failing stage) to the Coordinator: the request ended.

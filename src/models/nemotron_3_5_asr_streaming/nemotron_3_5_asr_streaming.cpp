@@ -641,7 +641,11 @@ public:
         size_t rounds = 0;
         for (size_t i = 0; i < n; ++i) {
             const BatchItem & item = batch.items[i];
-            if (slots_.is_new(item.slot, item.id)) decoder_->reset_slot(item.slot);
+            if (size_t(item.slot) >= chunks_.size()) chunks_.resize(size_t(item.slot) + 1, 0);
+            if (slots_.is_new(item.slot, item.id)) {
+                decoder_->reset_slot(item.slot);
+                chunks_[size_t(item.slot)] = 0;
+            }
             if (inputs[i].features.size() % step != 0) {
                 throw std::logic_error("nemotron-3.5-asr-streaming: the decoder got " + std::to_string(inputs[i].features.size()) +
                                        " floats, not whole chunks of " + std::to_string(step));
@@ -667,14 +671,27 @@ public:
             const BatchItem & item = batch.items[i];
             StagePayload text;
             text.text = decoder_->detokenize(item.slot, tokens[i]);
-            out.push_back({item.id, std::move(text), item.phase == Phase::Decode});
+            int64_t & chunks = chunks_[size_t(item.slot)];
+            chunks += int64_t(inputs[i].features.size() / step);
+            out.push_back({item.id, std::move(text), item.phase == Phase::Decode, audio_done(chunks)});
         }
         return out;
     }
 
 private:
+    // Samples of a stream that are decoded once `chunks` encoder chunks of it are: those the
+    // front end needed for the last mel frame of chunk `chunks - 1`. The frames a chunk
+    // re-reads from the one before (pre_encode_cache) count once, and the zero frames at
+    // either end of a stream are no audio: the Coordinator never counts past what it received.
+    int64_t audio_done(int64_t chunks) const {
+        const Params & p = s_.p;
+        if (chunks <= 0) return 0;
+        return (p.first_chunk_mel() - 1 + (chunks - 1) * p.chunk_frames()) * int64_t(p.hop_length) + p.n_fft / 2;
+    }
+
     const Shared &               s_;
     SlotRequests                 slots_;
+    std::vector<int64_t>         chunks_; // per slot: encoder chunks of its stream decoded so far
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<Decoder>     decoder_;
     std::vector<DecoderInput>    frames_; // the decoding pass being built

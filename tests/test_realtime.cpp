@@ -132,7 +132,7 @@ struct LiveRunner : ModelRunner {
             }
             StagePayload text;
             text.text = "a";
-            out.push_back({batch.items[i].id, text, false});
+            out.push_back({batch.items[i].id, text, false, batch.items[i].pos + int64_t(inputs[i].pcm.size())});
         }
         return out;
     }
@@ -207,6 +207,32 @@ static void test_events() {
                 CHECK(event["type"] == "conversation.item.input_audio_transcription.delta");
             }
             CHECK(event["transcript"] == "a");
+        }
+        {
+            // asked for with ?progress=true only (the session above got none): how far the
+            // audio is through the model, after the text it gave, and all of it at the end
+            httplib::ws::WebSocketClient ws(url + "?progress=true");
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "transcription_session.created");
+            CHECK(ws.send(append_event(0.1f)));
+            double done_ms = 0;
+            std::string kinds;
+            for (bool committed = false;;) {
+                const json event = next_event(ws);
+                if (event["type"] == "conversation.item.input_audio_transcription.completed") break;
+                if (event["type"] == "vwedjat.input_audio.processed") {
+                    CHECK(event["audio_end_ms"].get<double>() >= done_ms && event.contains("item_id"));
+                    done_ms = event["audio_end_ms"];
+                    kinds += "p";
+                    if (!committed) CHECK(ws.send(json{{"type", "input_audio_buffer.commit"}}.dump()));
+                    committed = true;
+                } else {
+                    CHECK(event["type"] == "conversation.item.input_audio_transcription.delta");
+                    kinds += "d";
+                }
+            }
+            CHECK(done_ms == 100.0);                    // 1600 samples at 16 kHz
+            CHECK(kinds.rfind("dp", 0) == 0 && kinds.back() == 'p');
         }
         {
             httplib::ws::WebSocketClient ws(url);
