@@ -1,0 +1,4 @@
+interface:
+  display_name: "vwedjat codebase"
+  short_description: "Implement and test changes in the vwedjat codebase"
+  default_prompt: "Use $vwedjat-codebase to implement and test a change following repository conventions."

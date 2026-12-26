@@ -1,0 +1,4 @@
+interface:
+  display_name: "vwedjat principal architect"
+  short_description: "Review architecture, scheduler design and resource trade-offs"
+  default_prompt: "Use $principal-architect for a read-only review of this design against vwedjat engineering principles."

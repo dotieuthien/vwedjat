@@ -18,4 +18,4 @@
 
 - [ ] I can explain every changed line.
 - [ ] Ported files keep their original license header.
-- [ ] The self-review skill (or the AGENTS.md checklist) found nothing left to fix.
+- [ ] I checked architecture and verification against AGENTS.md and the vwedjat-codebase skill.
