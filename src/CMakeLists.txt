@@ -36,6 +36,12 @@ add_library(vwedjat STATIC
     models/zipformer_asr_offline/encoder.cpp
     models/zipformer_asr_offline/decoder.cpp
 
+    models/cohere_transcribe_2/cohere_transcribe_2.cpp
+    models/cohere_transcribe_2/fbank.cpp
+    models/cohere_transcribe_2/encoder.cpp
+    models/cohere_transcribe_2/decoder.cpp
+    models/cohere_transcribe_2/tokenizer.cpp
+
     models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.cpp
     models/cosyvoice_3_tts_streaming/frontend.cpp
     models/cosyvoice_3_tts_streaming/llm.cpp

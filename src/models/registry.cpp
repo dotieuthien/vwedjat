@@ -21,6 +21,7 @@ namespace vwedjat {
 // its weights onto it; with nullptr, hparams only.
 std::unique_ptr<Model> load_nemotron_3_5_asr_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_zipformer_asr_offline(ModelLoader & ml, ggml_backend_dev_t device);
+std::unique_ptr<Model> load_cohere_transcribe_2(ModelLoader & ml, ggml_backend_dev_t device);
 std::unique_ptr<Model> load_cosyvoice_3_tts_streaming(ModelLoader & ml, ggml_backend_dev_t device);
 
 namespace {
@@ -30,6 +31,7 @@ using Loader = std::unique_ptr<Model> (*)(ModelLoader &, ggml_backend_dev_t);
 const Loader kModels[] = {
     load_nemotron_3_5_asr_streaming,
     load_zipformer_asr_offline,
+    load_cohere_transcribe_2,
     load_cosyvoice_3_tts_streaming,
 };
 

@@ -1,0 +1,680 @@
+// Cohere Transcribe 2.
+//
+// Always: the features, the text of tokens, and the whole pipeline on a tiny checkpoint of
+// random weights, on the CPU: a request's transcript must not depend on what runs with it.
+//
+// With the real checkpoint (https://huggingface.co/CohereLabs/cohere-transcribe-2.0):
+//   VWEDJAT_TEST_COHERE=<its folder, with tests/samples.json and tests/audio/>
+//   VWEDJAT_TEST_DEVICE=<device>   (default: the first GPU; skipped without one)
+// Its samples.json has the greedy transcripts of Transformers in float32, two clips per
+// language: each must come out the same, alone and in batches.
+
+#include <vwedjat/vwedjat.hpp>
+
+#include "core/backend.hpp"
+#include "core/graph.hpp"
+#include "core/model_loader.hpp"
+#include "models/cohere_transcribe_2/cohere_transcribe_2.hpp"
+
+#ifdef VWEDJAT_TEST_HAS_WAV
+#include "serve/audio.hpp"
+
+#include <nlohmann/json.hpp>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <random>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace vwedjat;
+namespace ct = cohere_transcribe_2;
+namespace fs = std::filesystem;
+
+#define CHECK(cond)                                                                \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #cond); \
+            std::_Exit(1);                                                         \
+        }                                                                          \
+    } while (0)
+
+static bool throws(const std::function<void()> & f, const std::string & what) {
+    try {
+        f();
+    } catch (const std::exception & e) {
+        if (std::string(e.what()).find(what) != std::string::npos) return true;
+        std::fprintf(stderr, "unexpected message: %s\n", e.what());
+    }
+    return false;
+}
+
+//
+// a tiny checkpoint
+//
+
+constexpr int kVocab = 64, kEos = 3, kStart = 40, kMaxLength = 24, kPrompt = 6;
+
+static void write_tiny(const fs::path & dir, const std::string & hidden_act = "silu") {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << R"({"model_type": "cohere_asr_v2", "tie_word_embeddings": true, "eos_token_id": 3, "decoder_start_token_id": 40,
+        "encoder_config": {"hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 2, "intermediate_size": 48,
+            "hidden_act": ")" << hidden_act << R"(", "attention_bias": false, "mlp_bias": true, "rms_norm_eps": 1e-9,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}, "convolution_bias": true, "conv_kernel_size": 5,
+            "subsampling_factor": 8, "subsampling_conv_channels": 8, "subsampling_conv_kernel_size": 3, "subsampling_conv_stride": 2,
+            "num_mel_bins": 16, "attention_output_bias": true, "feed_forward_residual_scale": 0.5, "qk_norm": true, "subsampling_act": "silu"},
+        "decoder_config": {"vocab_size": 64, "hidden_size": 32, "num_hidden_layers": 2, "num_attention_heads": 4,
+            "num_key_value_heads": 2, "head_dim": 8, "intermediate_size": 48, "hidden_act": "silu", "rms_norm_eps": 1e-9,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}, "attention_bias": false, "mlp_bias": false}})";
+    std::ofstream(dir / "processor_config.json") << R"({"feature_extractor": {"feature_size": 16, "sampling_rate": 16000, "n_fft": 512,
+        "win_length": 400, "hop_length": 160, "preemphasis": 0.97, "dither": 1e-05, "max_audio_clip_s": 4},
+        "prompt_slots": {"language": {"values": ["en", "vi"]}}})";
+    std::ofstream(dir / "generation_config.json") << R"({"max_length": 24})";
+
+    // ids 0-15 special, then one word per token
+    const char * const special[16] = {"<unk>", "<s>", "<pad>", "<|endoftext|>", "<|startoftranscript|>", "<|pnc|>", "<|verbatim|>",
+                                      "<|startofcontext|>", "<|unklang|>", "<|en|>", "<|vi|>", "<|a|>", "<|b|>", "<|c|>", "<|d|>", "<|e|>"};
+    std::ofstream tok(dir / "tokenizer.json");
+    tok << R"({"added_tokens": [)";
+    for (int i = 0; i < 16; ++i) tok << (i ? "," : "") << R"({"id": )" << i << R"(, "content": ")" << special[i] << R"(", "special": true})";
+    tok << R"(], "model": {"vocab": {)";
+    for (int i = 0; i < kVocab; ++i) {
+        const std::string piece = i < 16 ? special[i] : i == kStart ? "\xE2\x96\x81" : "\xE2\x96\x81w" + std::to_string(i);
+        tok << (i ? "," : "") << '"' << piece << R"(": )" << i;
+    }
+    tok << "}}}";
+
+    std::vector<std::pair<std::string, std::vector<int64_t>>> tensors; // shapes as safetensors has them, outermost first
+    const auto add = [&](const std::string & name, std::vector<int64_t> shape) { tensors.emplace_back(name, std::move(shape)); };
+    const auto with_bias = [&](const std::string & name, std::vector<int64_t> shape) {
+        const int64_t out = shape[0];
+        add(name + ".weight", std::move(shape));
+        add(name + ".bias", {out});
+    };
+    with_bias("encoder.pre_encode.conv.0", {8, 1, 3, 3});
+    for (const char * dw : {"2", "5"}) with_bias(std::string("encoder.pre_encode.conv.") + dw, {8, 1, 3, 3});
+    for (const char * pw : {"3", "6"}) with_bias(std::string("encoder.pre_encode.conv.") + pw, {8, 8, 1, 1});
+    with_bias("encoder.pre_encode.out", {32, 16});
+    for (int l = 0; l < 2; ++l) {
+        const std::string n = "encoder.layers." + std::to_string(l) + ".";
+        for (const char * norm : {"norm_feed_forward1", "norm_self_att", "norm_conv", "norm_feed_forward2"}) add(n + norm + ".weight", {32});
+        for (const char * ff : {"feed_forward1.", "feed_forward2."}) {
+            with_bias(n + ff + "gate_proj", {48, 32});
+            with_bias(n + ff + "up_proj", {48, 32});
+            with_bias(n + ff + "down_proj", {32, 48});
+        }
+        for (const char * p : {"q", "k", "v"}) add(n + "self_attn.linear_" + p + ".weight", {32, 32});
+        with_bias(n + "self_attn.linear_out", {32, 32});
+        for (const char * p : {"q", "k"}) add(n + "self_attn." + p + "_norm.weight", {16});
+        with_bias(n + "conv.pointwise_conv1", {64, 32, 1});
+        with_bias(n + "conv.depthwise_conv", {32, 1, 5});
+        with_bias(n + "conv.pointwise_conv2", {32, 32, 1});
+        for (const char * p : {"weight", "bias", "running_mean", "running_var"}) add(n + "conv.batch_norm." + p, {32});
+    }
+    add("encoder.final_norm.weight", {32});
+    const std::string dec = "transf_decoder._decoder.";
+    add(dec + "embedding.token_embedding.weight", {kVocab, 32});
+    add(dec + "encoder_bridge.weight", {32, 32});
+    add(dec + "final_norm.weight", {32});
+    for (int l = 0; l < 2; ++l) {
+        const std::string n = dec + "layers." + std::to_string(l) + ".";
+        for (const char * norm : {"self_norm", "cross_norm", "ffn_norm"}) add(n + norm + ".weight", {32});
+        for (const char * att : {"self_attention.", "cross_attention."}) {
+            const int64_t kv = std::strcmp(att, "self_attention.") == 0 ? 16 : 32;
+            add(n + att + "q_proj.weight", {32, 32});
+            add(n + att + "k_proj.weight", {kv, 32});
+            add(n + att + "v_proj.weight", {kv, 32});
+            add(n + att + "o_proj.weight", {32, 32});
+            for (const char * p : {"q", "k"}) add(n + att + p + "_norm.weight", {8});
+        }
+        add(n + "ffn.gate_proj.weight", {48, 32});
+        add(n + "ffn.up_proj.weight", {48, 32});
+        add(n + "ffn.down_proj.weight", {32, 48});
+    }
+    add("aux_ctc.unused.weight", {4});
+
+    // Sharp and strong cross-attention: the transcripts then follow the audio, and with this
+    // seed some end with EOS and others at max_length.
+    std::mt19937 gen(11);
+    std::string header = "{";
+    std::vector<float> data;
+    for (const auto & [name, shape] : tensors) {
+        const size_t begin = data.size() * 4;
+        int64_t n = 1;
+        std::string dims;
+        for (int64_t s : shape) {
+            n *= s;
+            dims += (dims.empty() ? "" : ",") + std::to_string(s);
+        }
+        const bool norm     = name.find("norm") != std::string::npos && name.find("bias") == std::string::npos && name.find("mean") == std::string::npos;
+        const bool from_enc = name.find("cross_attention.o_proj") != std::string::npos;
+        for (int64_t i = 0; i < n; ++i) {
+            const float u = float(gen() >> 8) / float(1 << 24); // [0, 1)
+            const bool sharp = name.find("cross_attention.q_norm") != std::string::npos || name.find("cross_attention.k_norm") != std::string::npos;
+            data.push_back(norm ? (0.5f + u) * (sharp ? 4.0f : 1.0f) : (u - 0.5f) * (from_enc ? 10.0f : 0.8f));
+        }
+        header += (header.size() > 1 ? ",\"" : "\"") + name + "\":{\"dtype\":\"F32\",\"shape\":[" + dims + "],\"data_offsets\":[" +
+                  std::to_string(begin) + "," + std::to_string(data.size() * 4) + "]}";
+    }
+    header += "}";
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    const uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    out << header;
+    out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size() * 4));
+}
+
+// noise and tones, another for each seed
+static std::vector<float> sound(size_t n, unsigned seed) {
+    std::mt19937 gen(seed);
+    std::vector<float> x(n);
+    for (size_t i = 0; i < n; ++i) {
+        const float noise = float(gen() >> 8) / float(1 << 24) - 0.5f;
+        x[i] = 0.2f * std::sin(float(i) * 0.02f * float(1 + seed % 7)) * std::sin(float(i) * 0.0007f * float(1 + seed % 3)) + 0.1f * noise;
+    }
+    return x;
+}
+
+//
+// features and text
+//
+
+// Against the feature extractor of Transformers 5.27.1 on the same samples: half digital
+// silence, where the features are those of the dither.
+static void test_fbank() {
+    ct::Params p;
+    p.n_mels     = 128;
+    p.n_fft      = 512;
+    p.win_length = 400;
+    p.hop_length = 160;
+    p.preemph    = 0.97f;
+    p.dither     = 1e-5f;
+    const ct::Fbank fbank(p);
+    std::vector<float> x(1610, 0.0f); // not a multiple of 16: the noise of the end is drawn twice
+    for (int i = 800; i < 1610; ++i) x[size_t(i)] = float((i * 37) % 64 - 32) / 128.0f;
+    const std::vector<float> f = fbank.compute(x);
+    CHECK(f.size() == 10 * 128); // whole hops only
+    const struct { int t; float v[4]; } want[] = {{0, {-0.98618f, -1.03309f, -1.07742f, -1.13211f}},
+                                                  {4, {-0.786804f, -0.5508f, -0.306029f, 0.120634f}},
+                                                  {9, {0.855647f, 0.979688f, 0.940984f, 0.861518f}}};
+    const int bins[4] = {0, 31, 64, 127};
+    for (const auto & w : want) {
+        for (int k = 0; k < 4; ++k) {
+            const float got = f[size_t(w.t * 128 + bins[k])];
+            if (std::fabs(got - w.v[k]) > 1e-4f) std::fprintf(stderr, "frame %d bin %d: %f, expected %f\n", w.t, bins[k], double(got), double(w.v[k]));
+            CHECK(std::fabs(got - w.v[k]) <= 1e-4f);
+        }
+    }
+    CHECK(fbank.compute({}).empty());
+    CHECK(fbank.compute(std::vector<float>(319)).empty()); // one frame has no variance
+    CHECK(fbank.compute(std::vector<float>(320)).size() == 2 * 128);
+}
+
+static void test_text() {
+    ct::Shared s;
+    s.vocab   = {"<|x|>", "\xE2\x96\x81Xin", "\xE2\x96\x81", "ch\xC3\xA0o", "<0xE1>", "<0xBB>", "<0x87>", "<0x41>", ","};
+    s.special = {true, false, false, false, false, false, false, false, false};
+    const auto text = [&](const std::vector<int32_t> & tokens) {
+        ct::Detokenizer d;
+        std::string out;
+        for (int32_t t : tokens) out += d.add(s, t);
+        return out + d.finish();
+    };
+    CHECK(text({2, 1, 2, 3, 0, 8, 2}) == "Xin ch\xC3\xA0o,"); // no space around, no special token
+    CHECK(text({1, 4, 5, 6, 3}) == "Xin\xE1\xBB\x87" "ch\xC3\xA0o");
+    CHECK(text({4, 5, 6}) == "\xE1\xBB\x87");
+    CHECK(text({7, 4, 5, 8}) == "\xEF\xBF\xBD\xEF\xBF\xBD\xEF\xBF\xBD,"); // a run that is not UTF-8: every byte of it
+    CHECK(text({}).empty() && text({2, 2}).empty());
+    ct::Detokenizer d;
+    CHECK(d.add(s, 1) == "Xin" && d.add(s, 4).empty() && d.add(s, 5).empty()); // held until the character is whole
+    CHECK(d.add(s, 6).empty() && d.add(s, 8) == "\xE1\xBB\x87,");
+    CHECK(throws([&] { d.add(s, 9); }, "outside the vocabulary"));
+}
+
+//
+// the tiny model
+//
+
+// What a request gives when it is alone: the words, one per token
+using Texts = std::vector<std::string>;
+
+static int words(const std::string & text) {
+    std::istringstream in(text);
+    std::string w;
+    int n = 0;
+    while (in >> w) ++n;
+    return n;
+}
+
+static std::string transcript(Client & client, const std::string & id, std::string * error = nullptr) {
+    std::string text;
+    for (;;) {
+        const StreamItem item = client.recv(id);
+        text += item.data.text;
+        if (!item.error.empty()) {
+            if (error) *error = item.error;
+            return text;
+        }
+        if (item.done) return text;
+    }
+}
+
+static std::string submit(Client & client, const std::vector<float> & pcm) {
+    const std::string id = client.open_session();
+    StagePayload in;
+    in.pcm = pcm;
+    client.append_session(id, std::move(in));
+    client.close_session(id);
+    return id;
+}
+
+// The decoder stage by hand, as Stage runs it: which requests a step takes is then known.
+class DecoderStage {
+public:
+    DecoderStage(const Model & model, int max_slots, int max_batch) {
+        StageConfig stage = model.pipeline_config().stages[1];
+        stage.params.max_slots      = max_slots;
+        stage.params.max_batch_size = max_batch;
+        scheduler_ = stage_scheduler(model, stage);
+        runner_    = model.create_model_runner(stage);
+        max_batch_ = max_batch;
+    }
+    // -> the request, or -1 when every slot is taken
+    RequestId add(const std::vector<float> & enc, bool close = true) {
+        const RequestId id = scheduler_->submit();
+        if (id < 0) return id;
+        input_[id].features = enc;
+        slot_of[id]         = scheduler_->find(id)->slot;
+        CHECK(scheduler_->push_input(id, int64_t(enc.size()), close));
+        return id;
+    }
+    void close(RequestId id) { CHECK(scheduler_->push_input(id, 0, true)); }
+    void cancel(RequestId id) { CHECK(scheduler_->cancel(id)); }
+    // one batch; false when nothing is ready
+    bool step() {
+        prefills = decodes = 0;
+        ScheduleBatch batch;
+        if (!scheduler_->next_batch(batch)) return false;
+        CHECK(int(batch.items.size()) <= max_batch_);
+        std::vector<StagePayload> inputs;
+        for (const BatchItem & item : batch.items) {
+            const bool prefill = item.phase == Phase::Prefill;
+            (prefill ? prefills : decodes)++;
+            inputs.push_back(prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
+            if (prefill) CHECK(input_[item.id].empty()); // all the frames at once
+        }
+        const std::vector<ModelRunnerOutput> out = runner_->run_batch(batch, inputs);
+        CHECK(out.size() == batch.items.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+            CHECK(out[i].id == batch.items[i].id);
+            CHECK(!(out[i].finished && batch.items[i].phase == Phase::Prefill));
+            text[out[i].id] += out[i].data.text;
+            if (out[i].finished) CHECK(scheduler_->finish(out[i].id));
+        }
+        scheduler_->commit(batch);
+        for (const Request & r : scheduler_->pop_done()) done.insert(r.id);
+        return true;
+    }
+    int n_active() const { return int(scheduler_->n_active()); }
+
+    int                              prefills = 0, decodes = 0; // of the last step
+    std::map<RequestId, std::string> text;
+    std::map<RequestId, int>         slot_of;
+    std::set<RequestId>              done;
+
+private:
+    std::unique_ptr<Scheduler>        scheduler_;
+    std::unique_ptr<ModelRunner>      runner_;
+    std::map<RequestId, StagePayload> input_;
+    int                               max_batch_ = 0;
+};
+
+// What the model declares, and how its encoder groups requests
+static void test_pipeline(const Model & model) {
+    CHECK(std::string(model.arch()) == "cohere-transcribe-2" && model.task() == Task::ASR && model.sample_rate() == 16000);
+    CHECK(model.capabilities().transcription && !model.capabilities().realtime && !model.capabilities().speech);
+    const PipelineConfig config = model.pipeline_config();
+    CHECK(config.audio_chunking.enabled && config.audio_chunking.max_audio_clip_s == 4.0);
+    CHECK(config.stages.size() == 2 && config.stages[0].next == "decoder" && config.stages[1].next.empty());
+    CHECK(std::string(stage_scheduler(model, config.stages[0])->name()) == "cohere_asr_encoder_simple_scheduler");
+    CHECK(std::string(stage_scheduler(model, config.stages[1])->name()) == "cohere_asr_decoder_omni_scheduler");
+
+    StageConfig stage = config.stages[0];
+    stage.params.max_batch_size  = 4;
+    stage.params.max_batch_units = 100000;
+    const auto sched = stage_scheduler(model, stage);
+    // 0: the oldest; 4 and 1: the closest in length; 2: longer than the model takes
+    for (int64_t n : {30000, 20000, 64001, 1000, 32000}) CHECK(sched->push_input(sched->submit(), n, true));
+    const auto next = [&] {
+        std::vector<RequestId> ids;
+        ScheduleBatch batch;
+        if (sched->next_batch(batch)) {
+            for (const BatchItem & item : batch.items) ids.push_back(item.id);
+            sched->commit(batch);
+        }
+        return ids;
+    };
+    using Ids = std::vector<RequestId>;
+    CHECK(next() == (Ids{0, 4, 1})); // 3 x 32000 fit the padded budget, 4 do not
+    CHECK(next() == (Ids{2}));       // alone: it will fail
+    CHECK(next() == (Ids{3}));
+    CHECK(next().empty());
+}
+
+static void test_tiny(const fs::path & dir) {
+    write_tiny(dir / "tiny");
+    LoadOptions cpu;
+    cpu.device = "CPU";
+    const auto model = load_model((dir / "tiny").string(), cpu);
+    test_pipeline(*model);
+
+    const int64_t lengths[] = {16000, 9000, 40000, 16000, 63999, 5000, 23000, 31000, 12345, 48000, 2000, 27000};
+    std::vector<std::vector<float>> pcm;
+    for (size_t i = 0; i < 12; ++i) pcm.push_back(sound(size_t(lengths[i]), unsigned(i + 1)));
+
+    // the networks: a batch against each request alone
+    auto ml = ModelLoader::open((dir / "tiny").string());
+    ct::Shared s;
+    std::unique_ptr<Weights> weights;
+    ct::load(*ml, find_device("CPU"), s, weights);
+    CHECK(ct::prompt(s, "") == (std::vector<int32_t>{kStart, 7, 4, 5, 6, 8}));
+    CHECK(ct::prompt(s, "en").back() == 9 && ct::prompt(s, "vi").back() == 10);
+    CHECK(throws([&] { ct::prompt(s, "fr"); }, "language 'fr' is not supported; the model takes en, vi"));
+    std::vector<std::vector<float>> enc(pcm.size());
+    {
+        const ct::Fbank fbank(s.p);
+        GraphRunner gr(s.device);
+        ct::Encoder encoder(s, gr);
+        std::vector<std::vector<float>> feats, out;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            feats.push_back(fbank.compute(pcm[i]));
+            encoder.forward({feats[i]}, out);
+            enc[i] = out[0];
+            CHECK(int64_t(enc[i].size()) == ct::Params::encoder_frames(lengths[i] / 160) * 32);
+        }
+        feats.push_back({}); // too short to have features: no frames, and no harm to the rest
+        encoder.forward(feats, out);
+        CHECK(out.size() == 13 && out[12].empty());
+        double worst = 0;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            CHECK(out[i].size() == enc[i].size());
+            for (size_t j = 0; j < enc[i].size(); ++j) worst = std::max(worst, double(std::fabs(out[i][j] - enc[i][j])));
+        }
+        std::printf("tiny encoder: 12 requests in a batch are within %.1e of alone\n", worst);
+        CHECK(worst < 1e-4);
+    }
+    {
+        // the K/V cache: a prompt at once gives the logits of its tokens one by one, also in
+        // a slot that held a longer request, and next to one at another position
+        GraphRunner gr(s.device);
+        ct::Decoder decoder(s, gr, 3);
+        const auto frames = [&](size_t i) { return int(enc[i].size() / 32); };
+        const auto near = [](const float * a, const float * b) {
+            for (int v = 0; v < kVocab; ++v) {
+                if (std::fabs(a[v] - b[v]) > 1e-4f) return false;
+            }
+            return true;
+        };
+        std::vector<float> whole, step, both;
+        decoder.begin({{2, enc[4].data(), frames(4)}});
+        decoder.forward({2}, {{40, 7, 20, 21, 22, 23, 24, 25, 26}}, step);
+        decoder.begin({{2, enc[1].data(), frames(1)}, {0, enc[2].data(), frames(2)}});
+        CHECK(decoder.n_past(2) == 0);
+        decoder.forward({2}, {{40, 30, 31, 32}}, whole);
+        decoder.begin({{1, enc[1].data(), frames(1)}});
+        for (int32_t t : {40, 30, 31}) decoder.forward({1}, {{t}}, step);
+        decoder.forward({0, 1}, {{40}, {32}}, both);
+        CHECK(decoder.n_past(1) == 4 && decoder.n_past(0) == 1);
+        CHECK(near(whole.data(), both.data() + kVocab));
+        decoder.begin({{2, enc[2].data(), frames(2)}});
+        decoder.forward({2}, {{40}}, step);
+        CHECK(near(step.data(), both.data()));
+        // only the request's own frames are attended to: one frame, or five times the same
+        std::vector<float> same;
+        for (int k = 0; k < 5; ++k) same.insert(same.end(), enc[0].begin(), enc[0].begin() + 32);
+        decoder.begin({{0, same.data(), 1}, {1, same.data(), 5}});
+        decoder.forward({0, 1}, {{40, 20}, {40, 20}}, both);
+        CHECK(near(both.data(), both.data() + kVocab));
+        CHECK(throws([&] { decoder.forward({1, 1}, {{1}, {1}}, step); }, "in the batch twice"));
+        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(kMaxLength, 1)}, step); }, "cannot take"));
+        const std::vector<float> too_long(size_t(s.p.max_encoder_frames() + 1) * 32);
+        CHECK(throws([&] { decoder.begin({{0, too_long.data(), int(too_long.size() / 32)}}); }, "encoder frames"));
+    }
+
+    // each request alone, through the whole pipeline
+    Texts alone;
+    {
+        PipelineRunner runner(*model);
+        runner.start();
+        Client client(runner);
+        int by_eos = 0, by_length = 0;
+        for (const std::vector<float> & p : pcm) {
+            alone.push_back(transcript(client, submit(client, p)));
+            const int n = words(alone.back());
+            CHECK(n <= kMaxLength - kPrompt);
+            (n == kMaxLength - kPrompt ? by_length : by_eos)++;
+        }
+        std::printf("tiny model: %d transcripts end with EOS, %d at max_length, %zu different\n", by_eos, by_length,
+                    std::set<std::string>(alone.begin(), alone.end()).size());
+        std::fflush(stdout);
+        CHECK(by_eos > 0 && by_length > 0);
+        CHECK(std::set<std::string>(alone.begin(), alone.end()).size() >= 4);
+
+        // nothing to transcribe: no text and no error. Too long: an error, for that request only
+        CHECK(transcript(client, submit(client, {})).empty());
+        CHECK(transcript(client, submit(client, std::vector<float>(100))).empty());
+        std::string error;
+        const std::string good = submit(client, pcm[0]), bad = submit(client, sound(4 * 16000 + 1, 1)), good2 = submit(client, pcm[1]);
+        CHECK(transcript(client, bad, &error).empty() && error.find("the model takes at most 4 s") != std::string::npos);
+        CHECK(transcript(client, good) == alone[0] && transcript(client, good2) == alone[1]);
+    }
+
+    // all at once, with fewer slots than requests, and more or fewer slots than a batch
+    const int limits[][2] = {{16, 16}, {5, 3}, {2, 8}};
+    for (const auto & limit : limits) {
+        TaskEngineArgs args;
+        args.asr.max_slots      = limit[0];
+        args.asr.max_batch_size = limit[1];
+        PipelineRunner runner(*model, args);
+        runner.start();
+        Client client(runner);
+        std::vector<std::string> ids;
+        for (const std::vector<float> & p : pcm) ids.push_back(submit(client, p));
+        const std::string gone = submit(client, pcm[4]);
+        client.abort(gone);
+        for (size_t i = 0; i < ids.size(); ++i) CHECK(transcript(client, ids[i]) == alone[i]);
+    }
+
+    // requests that join while others decode
+    {
+        DecoderStage stage(*model, /*max_slots=*/ 4, /*max_batch=*/ 3);
+        std::deque<size_t> waiting;
+        std::map<RequestId, size_t> which;
+        for (size_t i = 0; i < pcm.size(); ++i) waiting.push_back(i);
+        std::set<int> slots;
+        int mixed = 0, steps = 0;
+        size_t most = 0;
+        for (;; ++steps) {
+            if (steps % 2 == 0 && !waiting.empty()) { // one more every other step
+                const RequestId id = stage.add(enc[waiting.front()]);
+                if (id >= 0) {
+                    which[id] = waiting.front();
+                    slots.insert(stage.slot_of[id]);
+                    waiting.pop_front();
+                }
+            }
+            most = std::max(most, size_t(stage.n_active()));
+            const bool ran = stage.step();
+            mixed += stage.prefills > 0 && stage.decodes > 0;
+            if (!ran && waiting.empty()) break;
+            CHECK(steps < 2000);
+        }
+        CHECK(stage.done.size() == pcm.size() && stage.n_active() == 0); // every one ended and gave its slot back
+        CHECK(slots.size() == 4 && most == 4 && mixed > 0);
+        for (const auto & [id, i] : which) CHECK(stage.text[id] == alone[i]);
+    }
+
+    // a cancelled request frees its slot, and leaves nothing to the next one there
+    {
+        DecoderStage stage(*model, 1, 1);
+        const RequestId first = stage.add(enc[4]);
+        for (int k = 0; k < 4; ++k) CHECK(stage.step());
+        CHECK(stage.add(enc[1]) < 0);
+        stage.cancel(first);
+        const RequestId second = stage.add(enc[1]);
+        CHECK(second >= 0 && stage.slot_of[second] == stage.slot_of[first]);
+        while (stage.step()) {}
+        CHECK(stage.text[second] == alone[1] && stage.n_active() == 0);
+    }
+
+    // The frames come before the message that closes the input: the request waits for it, and
+    // ends once. One without frames ends without text.
+    {
+        DecoderStage stage(*model, 2, 2);
+        const RequestId id = stage.add(enc[0], /*close=*/ false);
+        CHECK(stage.step() && stage.prefills == 1);
+        CHECK(!stage.step() && stage.n_active() == 1);
+        stage.close(id);
+        const RequestId none = stage.add({});
+        while (stage.step()) {}
+        CHECK(stage.text[id] == alone[0] && stage.text[none].empty() && stage.done.size() == 2);
+    }
+
+    // a variant the code does not implement
+    write_tiny(dir / "gelu", "gelu");
+    CHECK(throws([&] { load_model((dir / "gelu").string(), cpu); }, "hidden_act = gelu, only silu is supported"));
+}
+
+//
+// the real checkpoint
+//
+
+#ifdef VWEDJAT_TEST_HAS_WAV
+static void test_real(const std::string & path, const std::string & device) {
+    nlohmann::json samples;
+    std::ifstream(path + "/tests/samples.json") >> samples;
+    auto ml = ModelLoader::open(path);
+    ggml_backend_dev_t dev = find_device(device);
+    std::vector<std::vector<float>> pcm;
+    Texts want, langs, names;
+    for (const auto & s : samples.at("samples")) {
+        std::ifstream file(path + "/tests/" + s.at("audio").get<std::string>(), std::ios::binary);
+        CHECK(file);
+        std::stringstream bytes;
+        bytes << file.rdbuf();
+        const Audio audio = decode_wav(bytes.str());
+        CHECK(audio.sample_rate == 16000);
+        pcm.push_back(audio.samples);
+        want.push_back(s.at("outputs").at("verbatim").at("transcript"));
+        langs.push_back(s.at("language"));
+        names.push_back(s.at("sample_id"));
+    }
+    CHECK(!pcm.empty());
+
+    int wrong = 0;
+    const auto compare = [&](const char * how, size_t i, const std::string & got, const std::string & expected) {
+        if (got == expected) return;
+        ++wrong;
+        std::printf("%s, %s:\n  got      %s\n  expected %s\n", how, names[i].c_str(), got.c_str(), expected.c_str());
+    };
+    { // with the language of each clip, as the reference ran them: alone, then in batches
+        ct::Shared s;
+        std::unique_ptr<Weights> weights;
+        ct::load(*ml, dev, s, weights);
+        const ct::Fbank fbank(s.p);
+        GraphRunner enc_graphs(dev), dec_graphs(dev);
+        ct::Encoder encoder(s, enc_graphs);
+        ct::Decoder decoder(s, dec_graphs, 8);
+        for (const size_t batch : {size_t(1), size_t(8)}) {
+            for (size_t first = 0; first < pcm.size(); first += batch) {
+                const size_t n = std::min(batch, pcm.size() - first);
+                std::vector<std::vector<float>> feats, enc;
+                for (size_t k = 0; k < n; ++k) feats.push_back(fbank.compute(pcm[first + k]));
+                encoder.forward(feats, enc);
+                std::vector<ct::Decoder::Source> sources;
+                std::vector<int> slots;
+                std::vector<std::vector<int32_t>> tokens;
+                for (size_t k = 0; k < n; ++k) {
+                    sources.push_back({int(k), enc[k].data(), int(enc[k].size() / s.p.dec_embd)});
+                    slots.push_back(int(k));
+                    tokens.push_back(ct::prompt(s, langs[first + k]));
+                }
+                decoder.begin(sources);
+                Texts text(n);
+                std::vector<ct::Detokenizer> detok(n);
+                std::vector<float> logits;
+                while (!slots.empty()) {
+                    decoder.forward(slots, tokens, logits);
+                    std::vector<int> going;
+                    std::vector<std::vector<int32_t>> next;
+                    for (size_t j = 0; j < slots.size(); ++j) {
+                        const auto row = logits.begin() + std::ptrdiff_t(j * s.p.vocab_size);
+                        const auto t   = int32_t(std::max_element(row, row + std::ptrdiff_t(s.p.vocab_size)) - row);
+                        const int slot = slots[j];
+                        if (t == int32_t(s.p.eos_id) || decoder.n_past(slot) + 1 >= int(s.p.max_length)) continue;
+                        text[size_t(slot)] += detok[size_t(slot)].add(s, t);
+                        going.push_back(slot);
+                        next.push_back({t});
+                    }
+                    slots  = std::move(going);
+                    tokens = std::move(next);
+                }
+                for (size_t k = 0; k < n; ++k) compare(batch == 1 ? "alone" : "batch of 8", first + k, text[k] + detok[k].finish(), want[first + k]);
+            }
+        }
+        std::printf("cohere: %zu clips against Transformers, alone and in batches of 8: %d differ\n", pcm.size(), wrong);
+    }
+    { // the pipeline, where the model detects the language: all at once against one at a time
+        LoadOptions opts;
+        opts.device = device;
+        const auto model = load_model(path, opts);
+        TaskEngineArgs args;
+        args.asr.max_slots      = 6;
+        args.asr.max_batch_size = 4;
+        PipelineRunner runner(*model, args);
+        runner.start();
+        Client client(runner);
+        Texts alone;
+        for (const std::vector<float> & p : pcm) alone.push_back(transcript(client, submit(client, p)));
+        std::vector<std::string> ids;
+        for (const std::vector<float> & p : pcm) ids.push_back(submit(client, p));
+        const int before = wrong;
+        for (size_t i = 0; i < ids.size(); ++i) compare("pipeline, all at once", i, transcript(client, ids[i]), alone[i]);
+        std::printf("cohere: %zu clips through 6 slots at once against one at a time: %d differ\n", ids.size(), wrong - before);
+    }
+    CHECK(wrong == 0);
+}
+#endif
+
+int main(int argc, char ** argv) {
+    test_fbank();
+    test_text();
+    test_tiny(fs::path(argc > 1 ? argv[1] : ".") / "cohere");
+    const char * path = std::getenv("VWEDJAT_TEST_COHERE");
+    const char * name = std::getenv("VWEDJAT_TEST_DEVICE");
+    const std::string device = name ? name : "";
+    if (!path) {
+        std::printf("real checkpoint skipped (set VWEDJAT_TEST_COHERE)\n");
+    } else if (device.empty() && ggml_backend_dev_type(find_device("")) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        std::printf("real checkpoint skipped (no GPU; set VWEDJAT_TEST_DEVICE=CPU to run it there)\n");
+    } else {
+#ifdef VWEDJAT_TEST_HAS_WAV
+        test_real(path, device);
+#else
+        std::printf("real checkpoint skipped (built without the server's WAV reader)\n");
+#endif
+    }
+    std::printf("test_cohere: ok\n");
+    return 0;
+}
