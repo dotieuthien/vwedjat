@@ -428,26 +428,27 @@ static void test_tiny(const fs::path & dir) {
         };
         std::vector<float> whole, step, both;
         decoder.begin({{2, enc[4].data(), frames(4)}});
-        decoder.forward({2}, {{40, 7, 20, 21, 22, 23, 24, 25, 26}}, step);
+        decoder.forward({2}, {{40, 7, 20, 21, 22, 23, 24, 25, 26}}, &step);
         decoder.begin({{2, enc[1].data(), frames(1)}, {0, enc[2].data(), frames(2)}});
         CHECK(decoder.n_past(2) == 0);
-        decoder.forward({2}, {{40, 30, 31, 32}}, whole);
+        decoder.forward({2}, {{40, 30, 31, 32}}, &whole);
         decoder.begin({{1, enc[1].data(), frames(1)}});
-        for (int32_t t : {40, 30, 31}) decoder.forward({1}, {{t}}, step);
-        decoder.forward({0, 1}, {{40}, {32}}, both);
+        for (int32_t t : {40, 30, 31}) decoder.forward({1}, {{t}}, &step);
+        const std::vector<int32_t> best = decoder.forward({0, 1}, {{40}, {32}}, &both);
+        for (size_t b = 0; b < 2; ++b) CHECK(best[b] == int32_t(std::max_element(&both[b * kVocab], &both[b * kVocab] + kVocab) - &both[b * kVocab]));
         CHECK(decoder.n_past(1) == 4 && decoder.n_past(0) == 1);
         CHECK(near(whole.data(), both.data() + kVocab));
         decoder.begin({{2, enc[2].data(), frames(2)}});
-        decoder.forward({2}, {{40}}, step);
+        decoder.forward({2}, {{40}}, &step);
         CHECK(near(step.data(), both.data()));
         // only the request's own frames are attended to: one frame, or five times the same
         std::vector<float> same;
         for (int k = 0; k < 5; ++k) same.insert(same.end(), enc[0].begin(), enc[0].begin() + 32);
         decoder.begin({{0, same.data(), 1}, {1, same.data(), 5}});
-        decoder.forward({0, 1}, {{40, 20}, {40, 20}}, both);
+        decoder.forward({0, 1}, {{40, 20}, {40, 20}}, &both);
         CHECK(near(both.data(), both.data() + kVocab));
-        CHECK(throws([&] { decoder.forward({1, 1}, {{1}, {1}}, step); }, "in the batch twice"));
-        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(kMaxLength, 1)}, step); }, "cannot take"));
+        CHECK(throws([&] { decoder.forward({1, 1}, {{1}, {1}}, &step); }, "in the batch twice"));
+        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(kMaxLength, 1)}, &step); }, "cannot take"));
         const std::vector<float> too_long(size_t(s.p.max_encoder_frames() + 1) * 32);
         CHECK(throws([&] { decoder.begin({{0, too_long.data(), int(too_long.size() / 32)}}); }, "encoder frames"));
     }
@@ -613,14 +614,12 @@ static void test_real(const std::string & path, const std::string & device) {
                 decoder.begin(sources);
                 Texts text(n);
                 std::vector<ct::Detokenizer> detok(n);
-                std::vector<float> logits;
                 while (!slots.empty()) {
-                    decoder.forward(slots, tokens, logits);
+                    const std::vector<int32_t> best = decoder.forward(slots, tokens);
                     std::vector<int> going;
                     std::vector<std::vector<int32_t>> next;
                     for (size_t j = 0; j < slots.size(); ++j) {
-                        const auto row = logits.begin() + std::ptrdiff_t(j * s.p.vocab_size);
-                        const auto t   = int32_t(std::max_element(row, row + std::ptrdiff_t(s.p.vocab_size)) - row);
+                        const int32_t t = best[j];
                         const int slot = slots[j];
                         if (t == int32_t(s.p.eos_id) || decoder.n_past(slot) + 1 >= int(s.p.max_length)) continue;
                         text[size_t(slot)] += detok[size_t(slot)].add(s, t);

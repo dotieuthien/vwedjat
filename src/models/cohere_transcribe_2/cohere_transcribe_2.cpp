@@ -310,14 +310,10 @@ private:
         out.data.text += st.text.finish();
         out.finished = true;
     }
-    // greedy: the most likely next token of each slot, the first of equals
+    // greedy: the most likely next token of each slot
     void step(const std::vector<int> & slots, const std::vector<std::vector<int32_t>> & tokens) {
-        decoder_->forward(slots, tokens, logits_);
-        const auto V = std::ptrdiff_t(s_.p.vocab_size);
-        for (size_t k = 0; k < slots.size(); ++k) {
-            const auto first = logits_.begin() + std::ptrdiff_t(k) * V;
-            slots_[size_t(slots[k])].next = int32_t(std::max_element(first, first + V) - first);
-        }
+        const std::vector<int32_t> next = decoder_->forward(slots, tokens);
+        for (size_t k = 0; k < slots.size(); ++k) slots_[size_t(slots[k])].next = next[k];
     }
 
     const Shared &               s_;
@@ -326,7 +322,6 @@ private:
     std::vector<int32_t>         prompt_;
     SlotRequests                 holds_;
     std::vector<Slot>            slots_;
-    std::vector<float>           logits_;
 };
 
 //

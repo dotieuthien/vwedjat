@@ -220,13 +220,15 @@ void Decoder::build(int64_t n, int64_t B) {
     }
     if (n > 1) x = ggml_cont(ctx, ggml_view_2d(ctx, x, d, B, size_t(n) * x->nb[1], size_t(n - 1) * x->nb[1])); // the last tokens
     g.logits = ggml_mul_mat(ctx, w.embed, rms_norm(ctx, x, w.out_norm, p.dec_eps));
-    ggml_set_output(g.logits);
-    g.gf = gr_.graph(g.logits);
+    g.best   = ggml_argmax(ctx, g.logits); // on the device: the logits are 64 KiB a slot, a token 4 bytes
+    for (ggml_tensor * t : {g.logits, g.best}) ggml_set_output(t);
+    g.gf = gr_.graph(g.best);
     gr_.alloc(g.gf);
     graph_ = g;
 }
 
-void Decoder::forward(const std::vector<int> & slots, const std::vector<std::vector<int32_t>> & tokens, std::vector<float> & logits) {
+std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std::vector<std::vector<int32_t>> & tokens,
+                                      std::vector<float> * logits) {
     metrics::Span span("decoder");
     const Params & p = s_.p;
     const int64_t B = int64_t(slots.size()), KV = p.dec_kv_heads, rep = p.dec_heads / KV, Tm = p.max_length, Te = p.max_encoder_frames();
@@ -266,9 +268,14 @@ void Decoder::forward(const std::vector<int> & slots, const std::vector<std::vec
     set(graph_.self_mask, self);
     set(graph_.cross_mask, cross);
     gr_.compute(graph_.gf);
-    logits.resize(size_t(p.vocab_size) * size_t(B));
-    ggml_backend_tensor_get(graph_.logits, logits.data(), 0, ggml_nbytes(graph_.logits));
     for (const int slot : slots) kv_.commit(kv_.kSelf, slot, n);
+    std::vector<int32_t> best(static_cast<size_t>(B));
+    ggml_backend_tensor_get(graph_.best, best.data(), 0, ggml_nbytes(graph_.best));
+    if (logits) {
+        logits->resize(size_t(p.vocab_size) * size_t(B));
+        ggml_backend_tensor_get(graph_.logits, logits->data(), 0, ggml_nbytes(graph_.logits));
+    }
+    return best;
 }
 
 } // namespace vwedjat::cohere_transcribe_2

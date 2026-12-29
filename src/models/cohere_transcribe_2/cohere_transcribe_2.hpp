@@ -180,8 +180,10 @@ public:
     void begin(const std::vector<Source> & sources);
 
     // The next tokens of several slots, the same number of each (a prompt, or the token the
-    // last call gave). logits: vocab_size per slot, those after its last token.
-    void forward(const std::vector<int> & slots, const std::vector<std::vector<int32_t>> & tokens, std::vector<float> & logits);
+    // last call gave). Returns the most likely token after them, per slot. logits, when
+    // asked for: vocab_size per slot, those the token was chosen from.
+    std::vector<int32_t> forward(const std::vector<int> & slots, const std::vector<std::vector<int32_t>> & tokens,
+                                 std::vector<float> * logits = nullptr);
 
     // tokens read, the prompt included
     int n_past(int slot) const { return int(kv_.length(kv_.kSelf, slot)); }
@@ -198,7 +200,7 @@ private:
         ggml_tensor * tokens = nullptr, * pos = nullptr;
         KVReadRows    self, cross;
         KVWriteRows   next;
-        ggml_tensor * self_mask = nullptr, * cross_mask = nullptr, * logits = nullptr;
+        ggml_tensor * self_mask = nullptr, * cross_mask = nullptr, * logits = nullptr, * best = nullptr;
     };
 
     const Shared &           s_;
