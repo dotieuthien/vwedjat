@@ -198,7 +198,8 @@ void check_supported(const ModelLoader & ml, const Params & p) {
     if (ml.get_u32(kKvHeads, p.n_head) != p.n_head) refuse("grouped K/V heads are not supported");
     if (ml.get_u32(kSubKernel, 3) != 3 || ml.get_u32(kSubStride, 2) != 2) refuse("subsampling convs must be 3x3, stride 2");
     if (ml.get_u32(kPrompts, 0) != 0) refuse("language prompts are not supported");
-    if (p.subsampling == 0 || (p.subsampling & (p.subsampling - 1)) != 0) refuse("subsampling must be a power of 2");
+    // three stride-2 stages: the five convs declared in EncoderWeights and built in Encoder::forward()
+    if (p.subsampling != 8) refuse(name(ml, kSubsampling) + " = " + std::to_string(p.subsampling) + ": only 8 is supported");
     if (p.durations.empty()) refuse(name(ml, kDurations) + " is empty");
 
     const std::pair<const Key *, uint32_t> needed[] = {
@@ -465,25 +466,27 @@ public:
 
     PipelineConfig pipeline_config() const override {
         const Params & p = s_.p;
-        // a request is at most 30 s of audio when the server splits uploads (audio_chunking)
-        const int64_t mel_s = int64_t(p.sample_rate / p.hop_length) * p.n_mels; // floats of mel frames a second
-        const int64_t enc_s = int64_t(p.sample_rate / p.hop_length) * p.joint_dim / p.subsampling; // of encoder frames
+        // Long uploads in chunks (of 30 s, the default), cut at quiet points: a chunk is one
+        // more utterance, and a request is at most that long when the server splits uploads.
+        AudioChunking chunking;
+        chunking.enabled = true;
+        const int64_t clip_s = int64_t(std::ceil(chunking.max_audio_clip_s));
+        const int64_t mel_s  = int64_t(p.sample_rate / p.hop_length) * p.n_mels; // floats of mel frames a second
+        const int64_t enc_s  = int64_t(p.sample_rate / p.hop_length) * p.joint_dim / p.subsampling; // of encoder frames
         SchedulerParams features; // units: PCM samples
-        features.max_batch_units = int64_t(features.max_batch_size) * 30 * p.sample_rate;
+        features.max_batch_units = int64_t(features.max_batch_size) * clip_s * p.sample_rate;
         SchedulerParams encoder;  // units: floats of mel frames
         encoder.max_batch_units = 240 * mel_s; // padded audio per batch (the encoder's scheduler); a longer request runs alone
         SchedulerParams decoder;  // units: floats of encoder frames
         // the search costs little per utterance: every request that waits shares its graphs
         decoder.max_batch_size  = 64;
-        decoder.max_batch_units = int64_t(decoder.max_batch_size) * 30 * enc_s;
+        decoder.max_batch_units = int64_t(decoder.max_batch_size) * clip_s * enc_s;
         PipelineConfig config{{
             {"features", SchedulerKind::Simple, features, "encoder"},
             {"encoder",  SchedulerKind::Simple, encoder,  "decoder"},
             {"decoder",  SchedulerKind::Simple, decoder,  ""},
         }};
-        // Long uploads in chunks of up to 30 s (the default), cut at quiet points: a chunk is
-        // one more utterance.
-        config.audio_chunking.enabled = true;
+        config.audio_chunking = chunking;
         return config;
     }
 

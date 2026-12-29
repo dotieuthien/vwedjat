@@ -150,8 +150,8 @@ private:
 class Encoder {
 public:
     // The longest utterance, in encoder frames, whose positions are projected once and kept
-    // on the device: 41 s, more than a chunk of the server's. All 24 layers of them take
-    // 100 MB; a longer utterance projects its own in its call.
+    // on the device: 41 s, more than a chunk of the server's. For parakeet-tdt-0.6b-v3 (24
+    // layers of 1024) they take 100 MB; a longer utterance projects its own in its call.
     static constexpr int64_t kPositionFrames = 512;
 
     // `gr` runs this encoder's graphs only: it keys them. Projects the positions of
