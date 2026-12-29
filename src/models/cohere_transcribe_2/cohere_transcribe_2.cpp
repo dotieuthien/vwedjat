@@ -21,11 +21,15 @@
 #include <vwedjat/model.hpp>
 #include <vwedjat/schedulers.hpp>
 
+#include "core/cpu.hpp"
 #include "core/graph.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
+#include <exception>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace vwedjat {
@@ -177,17 +181,13 @@ public:
         if (!encoder_) throw std::runtime_error("cohere-transcribe-2: the model was loaded without weights");
         // The server splits long uploads (pipeline_config().audio_chunking); a client of the
         // library must do so too. Such a request is alone in its batch (the scheduler's fits()).
-        std::vector<std::vector<float>> features;
-        {
-            metrics::Span span("features");
-            for (const StagePayload & in : inputs) {
-                if (int64_t(in.pcm.size()) > s_.p.max_samples()) {
-                    throw std::runtime_error("cohere-transcribe-2: " + std::to_string(in.pcm.size() / s_.p.sample_rate) +
-                                             " s of audio, the model takes at most " + std::to_string(s_.p.max_clip_s) + " s at once");
-                }
-                features.push_back(fbank_->compute(in.pcm));
+        for (const StagePayload & in : inputs) {
+            if (int64_t(in.pcm.size()) > s_.p.max_samples()) {
+                throw std::runtime_error("cohere-transcribe-2: " + std::to_string(in.pcm.size() / s_.p.sample_rate) +
+                                         " s of audio, the model takes at most " + std::to_string(s_.p.max_clip_s) + " s at once");
             }
         }
+        const std::vector<std::vector<float>> features = compute_features(inputs);
         std::vector<std::vector<float>> frames;
         encoder_->forward(features, frames);
         std::vector<ModelRunnerOutput> out;
@@ -200,6 +200,31 @@ public:
     }
 
 private:
+    // The device waits for these: a thread per clip, up to the CPUs there are.
+    std::vector<std::vector<float>> compute_features(const std::vector<StagePayload> & inputs) const {
+        metrics::Span span("features");
+        std::vector<std::vector<float>> out(inputs.size());
+        std::vector<std::exception_ptr> errors(inputs.size());
+        std::atomic<size_t>             next{0};
+        const auto work = [&] {
+            for (size_t i = next++; i < inputs.size(); i = next++) {
+                try {
+                    out[i] = fbank_->compute(inputs[i].pcm);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t i = 1; i < std::min(inputs.size(), size_t(effective_cpu_count())); ++i) threads.emplace_back(work);
+        work();
+        for (std::thread & t : threads) t.join();
+        for (const std::exception_ptr & e : errors) {
+            if (e) std::rethrow_exception(e);
+        }
+        return out;
+    }
+
     const Shared &               s_;
     std::unique_ptr<Fbank>       fbank_;
     std::unique_ptr<GraphRunner> gr_;
