@@ -197,7 +197,7 @@ src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
   layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
-                              positions of a conformer's attention, LSTM cell
+                              positions of a conformer's attention, LSTM cell, BatchNorm folded at load
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, and
                               the rules models share: chunked_session.hpp, padded_batch.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages

@@ -8,6 +8,7 @@ add_library(vwedjat STATIC
     core/gguf_loader.cpp
     core/safetensors_loader.cpp
 
+    layers/batch_norm.cpp
     layers/log_mel.cpp
     layers/lstm.cpp
     layers/mel.cpp

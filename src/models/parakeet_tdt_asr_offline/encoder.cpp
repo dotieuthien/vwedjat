@@ -18,12 +18,14 @@
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
+#include "layers/batch_norm.hpp"
 #include "layers/rel_pos.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat::parakeet_tdt_asr_offline {
@@ -91,19 +93,15 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
             }
             L.dw = ml.computed(pre + "conv.depthwise_conv.weight_by_channel", {d, 1, K, 1}, std::move(by_channel));
         }
-        // The BatchNorm of inference is a scale and a shift per channel:
-        // (x - mean) / sqrt(var + eps) * weight + bias, eps as torch.nn.BatchNorm1d's default
+        // The BatchNorm of inference, as a scale and a shift per channel; eps is
+        // torch.nn.BatchNorm1d's default
         {
             const std::string bn = pre + "conv.batch_norm.";
-            const std::vector<float> weight = ml.read_host(bn + "weight", {d}), bias = ml.read_host(bn + "bias", {d});
-            const std::vector<float> mean = ml.read_host(bn + "running_mean", {d}), var = ml.read_host(bn + "running_var", {d});
-            std::vector<float> scale(static_cast<size_t>(d)), shift(static_cast<size_t>(d));
-            for (size_t j = 0; j < size_t(d); ++j) {
-                scale[j] = weight[j] / std::sqrt(var[j] + 1e-5f);
-                shift[j] = bias[j] - mean[j] * scale[j];
-            }
-            L.bn_scale = ml.computed(bn + "scale", {d}, std::move(scale));
-            L.bn_shift = ml.computed(bn + "shift", {d}, std::move(shift));
+            layers::BatchNormFold f = layers::fold_batch_norm(ml.read_host(bn + "weight", {d}), ml.read_host(bn + "bias", {d}),
+                                                              ml.read_host(bn + "running_mean", {d}),
+                                                              ml.read_host(bn + "running_var", {d}), 1e-5f);
+            L.bn_scale = ml.computed(bn + "scale", {d}, std::move(f.scale));
+            L.bn_shift = ml.computed(bn + "shift", {d}, std::move(f.shift));
             ml.ignore_prefix(bn + "num_batches_tracked"); // a training counter, in PyTorch checkpoints
         }
         L.pw2         = req("conv.pointwise_conv2.weight", {d, d});

@@ -1,11 +1,13 @@
 // Blocks shared by models (src/layers/), against values from their reference.
 
+#include "layers/batch_norm.hpp"
 #include "layers/mel.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 using namespace vwedjat::layers;
@@ -57,8 +59,48 @@ static void test_mel_filter_bank() {
     CHECK(std::fabs(hertz_to_mel(600.0, MelScale::Slaney) - 9.0) < 1e-12);
 }
 
+// a BatchNorm with its running statistics, folded to a scale and a shift
+static void test_fold_batch_norm() {
+    const std::vector<float> weight = {2.0f, 1.0f, -0.5f}, bias = {1.0f, 0.0f, 0.25f};
+    const std::vector<float> mean = {3.0f, -1.0f, 0.5f}, var = {4.0f, 0.25f, 9.0f};
+
+    // without eps the numbers are exact: scale = weight / sqrt(var), shift = bias - mean * scale
+    const BatchNormFold exact = fold_batch_norm(weight, bias, mean, var, 0.0f);
+    CHECK((exact.scale == std::vector<float>{1.0f, 2.0f, -0.5f / 3.0f}));
+    CHECK(exact.shift[0] == -2.0f && exact.shift[1] == 2.0f);
+
+    // x * scale + shift is the norm's own formula
+    const float eps = 1e-5f;
+    const BatchNormFold f = fold_batch_norm(weight, bias, mean, var, eps);
+    for (float x : {-2.0f, 0.0f, 0.7f, 5.0f}) {
+        for (size_t j = 0; j < weight.size(); ++j) {
+            const float norm = (x - mean[j]) / std::sqrt(var[j] + eps) * weight[j] + bias[j];
+            CHECK(std::fabs(x * f.scale[j] + f.shift[j] - norm) < 1e-6f);
+        }
+    }
+
+    // the bias of the layer before the norm goes into the shift: the norm of (x + input_bias)
+    const std::vector<float> input_bias = {0.5f, 1.0f, -2.0f};
+    const BatchNormFold g = fold_batch_norm(weight, bias, mean, var, eps, input_bias);
+    CHECK(g.scale == f.scale);
+    for (size_t j = 0; j < weight.size(); ++j) {
+        const float norm = (0.7f + input_bias[j] - mean[j]) / std::sqrt(var[j] + eps) * weight[j] + bias[j];
+        CHECK(std::fabs(0.7f * g.scale[j] + g.shift[j] - norm) < 1e-6f);
+    }
+
+    // vectors of different lengths are a caller's mistake
+    bool threw = false;
+    try {
+        fold_batch_norm(weight, bias, {3.0f, -1.0f}, var, eps);
+    } catch (const std::logic_error &) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
 int main() {
     test_mel_filter_bank();
+    test_fold_batch_norm();
     std::printf("test_layers: ok\n");
     return 0;
 }
