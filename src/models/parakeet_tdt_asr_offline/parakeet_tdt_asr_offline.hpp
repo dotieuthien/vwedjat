@@ -149,14 +149,11 @@ private:
 // FastConformer over whole utterances, several in one graph.
 class Encoder {
 public:
-    // The longest utterance, in encoder frames, whose positions are projected once and kept
-    // on the device: 41 s, more than a chunk of the server's. For parakeet-tdt-0.6b-v3 (24
-    // layers of 1024) they take 100 MB; a longer utterance projects its own in its call.
-    static constexpr int64_t kPositionFrames = 512;
-
-    // `gr` runs this encoder's graphs only: it keys them. Projects the positions of
-    // utterances up to position_frames frames (or the model's longest, if shorter).
-    Encoder(const Shared & s, GraphRunner & gr, int64_t position_frames = kPositionFrames);
+    // `gr` runs this encoder's graphs only: it keys them. position_frames: the longest
+    // utterance, in encoder frames, whose positions are projected here, once, and kept on
+    // the device (at most the model's longest). The model gives the frames of the longest
+    // request the server sends; a longer utterance projects its own in its call.
+    Encoder(const Shared & s, GraphRunner & gr, int64_t position_frames);
     ~Encoder();
     Encoder(const Encoder &) = delete;
     Encoder & operator=(const Encoder &) = delete;

@@ -320,10 +320,11 @@ private:
 // frames (joint_dim floats each) as features.
 class ParakeetTdtEncoderModelRunner : public ModelRunner {
 public:
-    explicit ParakeetTdtEncoderModelRunner(const Shared & s) {
+    // position_frames: the encoder frames of the longest request (Encoder)
+    ParakeetTdtEncoderModelRunner(const Shared & s, int64_t position_frames) {
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device);
-        encoder_ = std::make_unique<Encoder>(s, *gr_);
+        encoder_ = std::make_unique<Encoder>(s, *gr_, position_frames);
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -502,7 +503,12 @@ public:
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
         if (stage.name == "features") return std::make_unique<ParakeetTdtFeaturesModelRunner>(s_);
-        if (stage.name == "encoder")  return std::make_unique<ParakeetTdtEncoderModelRunner>(s_);
+        if (stage.name == "encoder") {
+            // the server sends no request longer than a chunk of audio_chunking
+            const double  clip_s  = pipeline_config().audio_chunking.max_audio_clip_s;
+            const int64_t samples = int64_t(std::ceil(clip_s * double(s_.p.sample_rate)));
+            return std::make_unique<ParakeetTdtEncoderModelRunner>(s_, s_.p.enc_frames(samples / s_.p.hop_length));
+        }
         if (stage.name == "decoder")  return std::make_unique<ParakeetTdtDecoderModelRunner>(s_);
         throw std::invalid_argument("parakeet-tdt-asr-offline has no stage " + stage.name);
     }

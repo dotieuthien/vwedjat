@@ -159,7 +159,7 @@ the padding out of the convolutions and the attention, so that an utterance give
 alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
 always among them (`order_tail()`, `fits()`), so that little of a call is padding. What the
 attention scores against the relative positions does not depend on the audio: it is projected
-once at load for utterances up to 41 s and kept on the device. The TDT head predicts with each
+once at load for utterances up to the server's longest chunk and kept on the device. The TDT head predicts with each
 token how many frames it spans, and the greedy search moves on by that many; predictor and
 joint network run as one graph a round.
 

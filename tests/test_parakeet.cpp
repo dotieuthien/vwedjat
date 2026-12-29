@@ -268,7 +268,7 @@ struct Networks {
         gr       = std::make_unique<GraphRunner>(device);
         gr_dec   = std::make_unique<GraphRunner>(device, 1);
         features = std::make_unique<Features>(s);
-        encoder  = std::make_unique<Encoder>(s, *gr);
+        encoder  = std::make_unique<Encoder>(s, *gr, s.p.pos_emb_max); // the positions of every length it takes
         decoder  = std::make_unique<Decoder>(s, *gr_dec);
     }
 
@@ -387,7 +387,7 @@ static void test_tiny_model(const fs::path & dir) {
             all.insert(all.end(), one.begin(), one.end());
             return all;
         };
-        const auto none = outputs(0), kept = outputs(Encoder::kPositionFrames), some = outputs(6);
+        const auto none = outputs(0), kept = outputs(net.s.p.pos_emb_max), some = outputs(6);
         CHECK(none.size() == 6 && none[2].size() == size_t(13) * net.s.p.joint_dim && none[0].size() == size_t(5) * net.s.p.joint_dim);
         for (size_t i = 0; i < none.size(); ++i) {
             CHECK(rel_diff(kept[i], none[i]) < 1e-6);
