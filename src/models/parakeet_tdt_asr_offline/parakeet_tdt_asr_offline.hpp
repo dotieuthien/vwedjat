@@ -149,7 +149,17 @@ private:
 // FastConformer over whole utterances, several in one graph.
 class Encoder {
 public:
-    Encoder(const Shared & s, GraphRunner & gr);
+    // The longest utterance, in encoder frames, whose positions are projected once and kept
+    // on the device: 41 s, more than a chunk of the server's. All 24 layers of them take
+    // 100 MB; a longer utterance projects its own in its call.
+    static constexpr int64_t kPositionFrames = 512;
+
+    // `gr` runs this encoder's graphs only: it keys them. Projects the positions of
+    // utterances up to position_frames frames (or the model's longest, if shorter).
+    Encoder(const Shared & s, GraphRunner & gr, int64_t position_frames = kPositionFrames);
+    ~Encoder();
+    Encoder(const Encoder &) = delete;
+    Encoder & operator=(const Encoder &) = delete;
 
     // mel[i]: the normalized mel frames of utterance i, at least one. out[i]: its
     // enc_frames() joint-projected frames of joint_dim floats. An utterance gives what it
@@ -158,8 +168,19 @@ public:
     void forward(const std::vector<const std::vector<float> *> & mel, std::vector<std::vector<float>> & out);
 
 private:
+    void project_positions(); // linear_pos of the positions position_frames_ .. -position_frames_, per layer, into positions_
+    void free_positions();
+
     const Shared & s_;
     GraphRunner &  gr_;
+    // What the frames of an utterance score against the positions does not depend on the
+    // audio: per layer [head_dim, 2 * position_frames_ + 1, n_head], row r for position
+    // position_frames_ - r. One size for every call: with Q8 weights the last bits of a
+    // product follow its size, and an utterance must not give another text after a longer one.
+    const int64_t              position_frames_;
+    std::vector<ggml_tensor *> positions_;
+    ggml_context *             positions_ctx_ = nullptr;
+    ggml_backend_buffer_t      positions_buf_ = nullptr; // on the weights' device
 };
 
 // Where the TDT search of an utterance stands.

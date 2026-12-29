@@ -389,6 +389,37 @@ static void test_tiny_model(const fs::path & dir) {
     CHECK(diff < 1e-4);
     CHECK(n_tokens > 0); // the search emitted something to compare
 
+    // The positions projected once and kept on the device give what a call's own graph
+    // computes. The utterances are 13, 5 and 6 encoder frames: an encoder that keeps none,
+    // one that keeps them all, and one that keeps up to 6 frames, so that the longest
+    // utterance and the batch project their own.
+    {
+        std::vector<std::vector<float>> mel(pcm.size());
+        std::vector<const std::vector<float> *> batch;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            CHECK(net.features->compute(pcm[i], mel[i]) >= 2);
+            batch.push_back(&mel[i]);
+        }
+        const auto outputs = [&](int64_t position_frames) {
+            GraphRunner gr(cpu);
+            Encoder     encoder(net.s, gr, position_frames);
+            std::vector<std::vector<float>> all, one;
+            for (size_t i : {size_t(1), size_t(2), size_t(0)}) {
+                encoder.forward({&mel[i]}, one);
+                all.push_back(one[0]);
+            }
+            encoder.forward(batch, one);
+            all.insert(all.end(), one.begin(), one.end());
+            return all;
+        };
+        const auto none = outputs(0), kept = outputs(Encoder::kPositionFrames), some = outputs(6);
+        CHECK(none.size() == 6 && none[2].size() == size_t(13) * net.s.p.joint_dim && none[0].size() == size_t(5) * net.s.p.joint_dim);
+        for (size_t i = 0; i < none.size(); ++i) {
+            CHECK(rel_diff(kept[i], none[i]) < 1e-6);
+            CHECK(rel_diff(some[i], none[i]) < 1e-6);
+        }
+    }
+
     // the pipeline gives the text of the networks called directly; too short an utterance gives none
     LoadOptions opts;
     opts.device = "CPU";

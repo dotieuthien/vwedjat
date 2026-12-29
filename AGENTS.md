@@ -153,6 +153,10 @@ Causes of wrong results found so far. Add one whenever you find another.
   `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
   can move an encoder output, by a few percent or for one chunk by half, and change a
   borderline word. Float weights do not: compare tensors there.
+- **A cache must not change size with the requests when Q8 weights fill it.** The last bits of
+  a Q8 product follow its size, so values kept for "the longest utterance so far" differ after a
+  longer one, and a file then gives another text than it gave before. Parakeet's projected
+  positions have one size, computed at load.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.

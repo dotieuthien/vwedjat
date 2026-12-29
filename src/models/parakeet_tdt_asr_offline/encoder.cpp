@@ -138,9 +138,64 @@ ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_
     return ggml_add(ctx, y, ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1));
 }
 
+// linear_pos of `rows` positions, per head: [dk, rows, H]
+ggml_tensor * project(ggml_context * ctx, ggml_tensor * linear_pos, ggml_tensor * positions, int64_t dk, int64_t H) {
+    ggml_tensor * pos = ggml_mul_mat(ctx, linear_pos, positions); // [d, rows]
+    return ggml_permute(ctx, ggml_reshape_3d(ctx, pos, dk, H, positions->ne[1]), 0, 2, 1, 3);
+}
+
+// GraphRunner keys: the graph of a call, and the one that projects the positions
+constexpr uint64_t kCallKey = 0, kPositionsKey = 1;
+
 } // namespace
 
-Encoder::Encoder(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
+Encoder::Encoder(const Shared & s, GraphRunner & gr, int64_t position_frames)
+    : s_(s), gr_(gr), position_frames_(std::min<int64_t>(position_frames, s.p.pos_emb_max)) {
+    if (position_frames_ > 0) project_positions();
+}
+
+Encoder::~Encoder() {
+    free_positions();
+}
+
+void Encoder::free_positions() {
+    if (positions_buf_) ggml_backend_buffer_free(positions_buf_);
+    if (positions_ctx_) ggml_free(positions_ctx_);
+    positions_buf_ = nullptr;
+    positions_ctx_ = nullptr;
+    positions_.clear();
+}
+
+void Encoder::project_positions() {
+    const Params & p = s_.p;
+    const int64_t d = p.n_embd, H = p.n_head, dk = d / H, rows = 2 * position_frames_ + 1;
+    ggml_init_params params = {ggml_tensor_overhead() * p.n_layer, nullptr, /*no_alloc =*/ true};
+    positions_ctx_ = ggml_init(params);
+    for (uint32_t l = 0; l < p.n_layer; ++l) positions_.push_back(ggml_new_tensor_3d(positions_ctx_, GGML_TYPE_F32, dk, rows, H));
+    positions_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(positions_ctx_, ggml_backend_dev_buffer_type(gr_.device()));
+    if (!positions_buf_) {
+        free_positions();
+        throw std::runtime_error("parakeet-tdt-asr-offline: cannot allocate the positions of " + std::to_string(position_frames_) +
+                                 " frames on " + ggml_backend_dev_name(gr_.device()));
+    }
+    try {
+        ggml_context * ctx = gr_.begin(kPositionsKey, 64 + 16 * size_t(p.n_layer));
+        ggml_tensor *  pe  = s_.enc.pos_emb; // row r: relative position pos_emb_max - r
+        ggml_tensor *  win = ggml_view_2d(ctx, pe, d, rows, pe->nb[1], size_t(int64_t(p.pos_emb_max) - position_frames_) * pe->nb[1]);
+        ggml_cgraph *  gf  = nullptr;
+        for (uint32_t l = 0; l < p.n_layer; ++l) {
+            ggml_tensor * store = ggml_cpy(ctx, project(ctx, s_.enc.layers[l].pos, win, dk, H), positions_[l]);
+            if (!gf) gf = gr_.graph(store);
+            else     ggml_build_forward_expand(gf, store);
+        }
+        gr_.alloc(gf);
+        gr_.compute(gf);
+        gr_.release(kPositionsKey); // run once
+    } catch (...) {
+        free_positions();
+        throw;
+    }
+}
 
 void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::vector<std::vector<float>> & out) {
     metrics::Span span("encoder");
@@ -173,8 +228,10 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
     bool padded = false;
     for (int64_t b = 0; b < B; ++b) padded = padded || n_mel[size_t(b)] != Tm;
 
+    const bool projected = T <= position_frames_; // its positions are on the device
+
     // room for every tensor of the graph: ggml aborts past the limit
-    ggml_context * ctx = gr_.begin(0, 512 + 224 * size_t(p.n_layer));
+    ggml_context * ctx = gr_.begin(kCallKey, 512 + 224 * size_t(p.n_layer));
 
     ggml_tensor * mel_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, p.n_mels, Tm, 1, B);
     ggml_set_input(mel_in);
@@ -216,7 +273,7 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
     // the rows the relative shift needs, and it pads nothing. It reads neither.
     const int64_t P   = 2 * T + 1;
     ggml_tensor * pe  = w.pos_emb; // row r: relative position pos_emb_max - r
-    ggml_tensor * win = ggml_view_2d(ctx, pe, d, P, pe->nb[1], size_t(int64_t(p.pos_emb_max) - T) * pe->nb[1]);
+    ggml_tensor * win = projected ? nullptr : ggml_view_2d(ctx, pe, d, P, pe->nb[1], size_t(int64_t(p.pos_emb_max) - T) * pe->nb[1]);
 
     // B is the batch. Activations are [d, T * B]: the frames of utterance b are columns b * T .. b * T + T - 1.
     const float scale = 1.0f / std::sqrt(float(dk));
@@ -243,8 +300,11 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
             ggml_tensor * qu  = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_u, dk, 1, H));
             ggml_tensor * qv  = ggml_add(ctx, q_p, ggml_reshape_3d(ctx, Lw.pos_bias_v, dk, 1, H));
 
-            ggml_tensor * pos = ggml_mul_mat(ctx, Lw.pos, win);                                       // [d, P]
-            pos = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, pos, dk, H, P), 0, 2, 1, 3)); // [dk, P, H]
+            // [dk, P, H]: the rows of the projected positions around position 0, or this call's own
+            ggml_tensor * stored = projected ? positions_[l] : nullptr;
+            ggml_tensor * pos    = stored ? ggml_view_3d(ctx, stored, dk, P, H, stored->nb[1], stored->nb[2],
+                                                         size_t(position_frames_ - T) * stored->nb[1])
+                                          : ggml_cont(ctx, project(ctx, Lw.pos, win, dk, H));
 
             ggml_tensor * ac = ggml_mul_mat(ctx, k, qu);   // [T keys, T frames, H, B] content
             ggml_tensor * bd = ggml_mul_mat(ctx, pos, qv); // [P, T, H, B] position: row r is T - r frames back
