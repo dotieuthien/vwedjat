@@ -43,7 +43,7 @@ ggml_tensor * attn_local(GraphRunner & gr, ggml_context * c, ggml_cgraph *& gf, 
     ggml_tensor * qp = ggml_permute(c, q, 0, 2, 1, 3); // (dh, 1, H, width)
     ggml_tensor * kq = ggml_mul_mat(c, k_all, qp);     // (n_kv, 1, H, width)
     kq = ggml_soft_max_ext(c, kq, nullptr, 1.0f / std::sqrt(float(d_head)), 0.0f);
-    ggml_tensor * out = ggml_cont_2d(c, ggml_mul_mat(c, v_all, kq), d_model, width); // (dh, 1, H, width): the heads in order
+    ggml_tensor * out = ggml_reshape_2d(c, ggml_mul_mat(c, v_all, kq), d_model, width); // (dh, 1, H, width): the heads in order
     return ggml_mul_mat(c, w.o, out);
 }
 

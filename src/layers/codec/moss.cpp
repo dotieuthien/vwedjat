@@ -56,6 +56,20 @@ ggml_tensor * unpatch(ggml_context * c, ggml_tensor * x, int64_t patch) {
     return ggml_reshape_2d(c, x, d, patch * T);
 }
 
+// (D, T) tensors side by side, in their order: (D, the sum of their T). In pairs, and the
+// pairs in pairs: joined one after the other, the first would be copied once for each of
+// the others.
+ggml_tensor * side_by_side(ggml_context * c, std::vector<ggml_tensor *> parts) {
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> pairs;
+        for (size_t i = 0; i < parts.size(); i += 2) {
+            pairs.push_back(i + 1 < parts.size() ? ggml_concat(c, parts[i], parts[i + 1], 1) : parts[i]);
+        }
+        parts.swap(pairs);
+    }
+    return parts.front();
+}
+
 // rows [first, first + n) of a (rows, T) tensor, contiguous
 ggml_tensor * rows(ggml_context * c, ggml_tensor * x, int64_t first, int64_t n) {
     return ggml_cont(c, ggml_view_2d(c, x, n, x->ne[1], x->nb[1], size_t(first) * x->nb[0]));
@@ -380,10 +394,10 @@ std::vector<std::vector<float>> MossCodecDecoder::decode(const std::vector<Chunk
             // adjacent pairs rotated by the token's position in its stream
             q = ggml_rope_ext(c, q, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             k = ggml_rope_ext(c, k, pos, nullptr, int(dh), GGML_ROPE_TYPE_NORMAL, 0, stage.rope_base, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-            k = ggml_cont_2d(c, k, D, N);
+            k = ggml_reshape_2d(c, k, D, N);
 
             // The attention of a chunk is its own, over the ring of its slot.
-            ggml_tensor * a = nullptr; // (D, N), chunk after chunk
+            std::vector<ggml_tensor *> own_of; // of each chunk, (D, T)
             int64_t at = 0;            // the chunk's first token
             for (size_t b = 0; b < chunks.size(); ++b) {
                 const int64_t T = frames[b] * per_frame;
@@ -409,11 +423,10 @@ std::vector<std::vector<float>> MossCodecDecoder::decode(const std::vector<Chunk
                 ggml_tensor * kq    = ggml_mul_mat(c, k_all, ggml_permute(c, q_own, 0, 2, 1, 3)); // (R, T, H)
                 kq = ggml_soft_max_ext(c, kq, masks[b], 1.0f / std::sqrt(float(dh)), 0.0f);
                 ggml_tensor * own = ggml_mul_mat(c, v_all, kq); // (dh, T, H)
-                own = ggml_cont_2d(c, ggml_permute(c, own, 0, 2, 1, 3), D, T);
-                a   = a ? ggml_concat(c, a, own, 1) : own;
+                own_of.push_back(ggml_cont_2d(c, ggml_permute(c, own, 0, 2, 1, 3), D, T));
                 at += T;
             }
-            a = ggml_mul_mat(c, layer.attn_output, a);
+            ggml_tensor * a = ggml_mul_mat(c, layer.attn_output, side_by_side(c, own_of)); // (D, N), chunk after chunk
             x = ggml_add(c, x, ggml_mul(c, a, layer.attn_scale));
 
             h = layer_norm(c, x, layer.ffn_norm_w, layer.ffn_norm_b, stage.norm_eps);
