@@ -41,17 +41,17 @@
       <div class="table-scroll"><table>
         <thead><tr><th>Files in flight</th><th>Q8 median</th><th>Q8 P95</th><th>FP32 median</th><th>FP32 P95</th></tr></thead>
         <tbody>
-          <tr><th scope="row">1</th><td>23 ms</td><td>57 ms</td><td>37 ms</td><td>93 ms</td></tr>
-          <tr><th scope="row">8</th><td>118 ms</td><td>198 ms</td><td>193 ms</td><td>323 ms</td></tr>
-          <tr><th scope="row">16</th><td>212 ms</td><td>388 ms</td><td>361 ms</td><td>601 ms</td></tr>
-          <tr><th scope="row">32</th><td>392 ms</td><td>752 ms</td><td>605 ms</td><td>1,277 ms</td></tr>
-          <tr><th scope="row">64</th><td>629 ms</td><td>1,322 ms</td><td>954 ms</td><td>2,231 ms</td></tr>
+          <tr><th scope="row">1</th><td>21 ms</td><td>55 ms</td><td>35 ms</td><td>87 ms</td></tr>
+          <tr><th scope="row">8</th><td>109 ms</td><td>186 ms</td><td>182 ms</td><td>316 ms</td></tr>
+          <tr><th scope="row">16</th><td>205 ms</td><td>351 ms</td><td>334 ms</td><td>615 ms</td></tr>
+          <tr><th scope="row">32</th><td>342 ms</td><td>706 ms</td><td>570 ms</td><td>1,148 ms</td></tr>
+          <tr><th scope="row">64</th><td>592 ms</td><td>1,196 ms</td><td>1,060 ms</td><td>2,110 ms</td></tr>
         </tbody>
       </table></div>
-      <p>Peak VRAM over the whole run was 1.63 GiB with Q8 and 3.45 GiB with FP32. With 64 files in flight the server transcribed 633 to 638 seconds of audio per second with Q8 and 384 with FP32.</p>
+      <p>Peak VRAM over the whole run was 1.71 GiB with Q8 and 3.44 GiB with FP32. With 64 files in flight the server transcribed 674 to 679 seconds of audio per second with Q8 and 399 with FP32.</p>
       <h3>Q8 or FP32</h3>
       <ul>
-        <li><strong>Q8</strong> is faster and uses half the memory. On these files, 1 to 3% of the transcripts differed from the one made with a single file in flight, depending on the batch a file landed in. Word error rate was 1.37 to 1.44%.</li>
+        <li><strong>Q8</strong> is faster and uses half the memory. On these files, 1.5 to 2.5% of the transcripts differed from the one made with a single file in flight, depending on the batch a file landed in. Word error rate was 1.39 to 1.47%.</li>
         <li><strong>FP32</strong> gave the same transcript for every file at every load. Word error rate was 1.42%.</li>
       </ul>
       <h2 id="check">Check the server</h2>
