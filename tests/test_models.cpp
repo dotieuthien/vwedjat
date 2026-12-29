@@ -348,10 +348,25 @@ int main(int argc, char ** argv) {
     }
 
     // CosyVoice3, safetensors
-    auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", R"({
-        "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25,
-        "llm": {"n_layer": 24, "n_embd": 896, "speech_vocab_size": 6561}
-    })"), header_only);
+    // the config.json tools/convert/cosyvoice3_convert.py writes for Fun-CosyVoice3-0.5B-2512
+    const std::string cosyvoice3_config = R"({
+        "model_type": "cosyvoice3", "sample_rate": 24000, "token_rate": 25, "token_mel_ratio": 2, "chunk_tokens": 25,
+        "llm": {"n_layer": 24, "n_embd": 896, "n_head": 14, "n_head_kv": 2, "n_ff": 4864, "n_text_vocab": 151936,
+                "rope_theta": 1000000.0, "rms_norm_eps": 1e-06, "speech_vocab_size": 6561, "n_speech_embd": 6761,
+                "sos_id": 6561, "task_id": 6563, "end_of_prompt_id": 151646,
+                "min_token_text_ratio": 2.0, "max_token_text_ratio": 20.0},
+        "sampling": {"top_p": 0.8, "top_k": 25, "win_size": 10, "tau_r": 0.1},
+        "flow": {"n_mel": 80, "spk_embed_dim": 192, "pre_lookahead_len": 3, "pre_lookahead_channels": 1024,
+                 "dim": 1024, "depth": 22, "n_head": 16, "head_dim": 64, "ff_mult": 2, "n_timesteps": 10,
+                 "cfg_rate": 0.7, "sigma_min": 1e-06, "static_chunk_size": 50},
+        "hift": {"base_channels": 512, "nb_harmonics": 8, "upsample_rates": [8, 5, 3],
+                 "upsample_kernel_sizes": [16, 11, 7], "n_fft": 16, "hop_len": 4,
+                 "resblock_kernel_sizes": [3, 7, 11], "resblock_dilations": [1, 3, 5],
+                 "source_resblock_kernel_sizes": [7, 7, 11], "source_resblock_dilations": [1, 3, 5],
+                 "nsf_alpha": 0.1, "nsf_sigma": 0.003, "nsf_voiced_threshold": 10.0, "lrelu_slope": 0.1,
+                 "audio_limit": 0.99, "conv_pre_look_right": 4, "f0_cond_channels": 512}
+    })";
+    auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", cosyvoice3_config), header_only);
     CHECK(std::string(tts->arch()) == "cosyvoice-3-tts-streaming");
     CHECK(tts->task() == Task::TTS);
     CHECK(tts->sample_rate() == 24000);
@@ -367,6 +382,18 @@ int main(int argc, char ** argv) {
     CHECK(!tts->capabilities().supports(Capability::Transcription));
     CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
+
+    // variants the code does not implement are refused
+    auto refused = [&](const std::string & name, const std::string & from, const std::string & to) {
+        std::string cfg = cosyvoice3_config;
+        const size_t at = cfg.find(from);
+        CHECK(at != std::string::npos);
+        cfg.replace(at, from.size(), to);
+        try { load_model(write_safetensors_dir(dir / name, cfg), header_only); } catch (const std::runtime_error &) { return true; }
+        return false;
+    };
+    CHECK(refused("cosyvoice3_4ups", "\"upsample_rates\": [8, 5, 3]", "\"upsample_rates\": [8, 5, 3, 2]"));
+    CHECK(refused("cosyvoice3_rows", "\"n_speech_embd\": 6761", "\"n_speech_embd\": 6562"));
 
     // unknown format
     bool threw = false;

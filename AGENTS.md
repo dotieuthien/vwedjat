@@ -153,3 +153,12 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
   `httplib.h` must see the same value, so it is set on the `httplib` target
   (`cmake/httplib.cmake`), never on one library or test.
+- **CosyVoice3 stops on 200 token ids, masks one.** Every LLM output id from
+  `speech_vocab_size` up (sos, eos, task_id, fill and 196 unused rows) ends generation, but
+  before `min_len` the reference masks only `speech_vocab_size` itself: the other special ids
+  can still end a request early.
+- **CosyVoice3's special text tokens are not in its tokenizer files.** `<|endofprompt|>`,
+  `[breath]`, the phoneme tokens and the rest are added at run time by `CosyVoice3Tokenizer`;
+  `CosyVoice-BlankEN/` alone splits `<|endofprompt|>` into pieces, and every prompt needs it.
+- **GGUF tensor names are at most 63 bytes.** A longer name writes but does not load
+  (`gguf_init_from_reader: tensor name ... is too long`); converters must check it.

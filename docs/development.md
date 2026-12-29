@@ -167,7 +167,12 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
-- **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **CosyVoice3:** FunAudioLLM publishes PyTorch files only. `tools/convert/cosyvoice3_convert.py`
+  writes a model folder (`config.json` + `model.safetensors`) or a GGUF, with the same tensor names;
+  the keys in `cosyvoice_3_tts_streaming.cpp` and the names in `llm.cpp`, `flow.cpp` and `hift.cpp`
+  are what it must write. The speech-token LLM runs; the flow, the vocoder and the frontend
+  (tokenizer, speaker prompts) are not written yet. `tests/test_cosyvoice3.cpp` compares the LLM
+  with the reference on a converted checkpoint (`VWEDJAT_TEST_COSYVOICE3`).
 
 ## Layout
 
