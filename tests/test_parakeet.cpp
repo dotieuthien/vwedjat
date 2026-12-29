@@ -120,6 +120,33 @@ static void test_rel_shift_whole() {
             for (int64_t j = 0; j < n; ++j) CHECK(b[size_t((k * n + i) * n + j)] == score(i - j, i, k));
         }
     }
+
+    // With the scores of positions n .. -n the shift has its rows and pads nothing; it
+    // reads neither of the two it would have padded.
+    ctx = gr.begin();
+    ggml_tensor * wide = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_pos + 2, n, r);
+    ggml_set_input(wide);
+    out = layers::rel_shift_padded(ctx, wide, 2 * n, n);
+    ggml_set_output(out);
+    gf = gr.graph(out);
+    gr.alloc(gf);
+    std::vector<float> w(size_t((n_pos + 2) * n * r));
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < n; ++i) {
+            for (int64_t p = 0; p < n_pos + 2; ++p) {
+                w[size_t((k * n + i) * (n_pos + 2) + p)] = p == 0 || p == n_pos + 1 ? 1e30f : score(n - p, i, k);
+            }
+        }
+    }
+    ggml_backend_tensor_set(wide, w.data(), 0, ggml_nbytes(wide));
+    gr.compute(gf);
+    CHECK(out->ne[0] == n && out->ne[1] == n && out->ne[2] == r);
+    ggml_backend_tensor_get(out, b.data(), 0, ggml_nbytes(out));
+    for (int64_t k = 0; k < r; ++k) {
+        for (int64_t i = 0; i < n; ++i) {
+            for (int64_t j = 0; j < n; ++j) CHECK(b[size_t((k * n + i) * n + j)] == score(i - j, i, k));
+        }
+    }
 }
 
 //

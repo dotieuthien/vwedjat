@@ -57,7 +57,9 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     w.sub_out_w = ml.require("encoder.pre_encode.out.weight", {c * p.sub_bins(), d});
     w.sub_out_b = ml.require("encoder.pre_encode.out.bias", {d});
     // computed; NVIDIA's GGUF also stores it
-    w.pos_emb   = ml.computed("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) - 1}, layers::rel_pos_encoding(d, p.pos_emb_max));
+    // One position more at each end than an utterance of pos_emb_max frames is apart: the
+    // attention scores those two as well, where the relative shift wants a row (forward()).
+    w.pos_emb   = ml.computed("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) + 1}, layers::rel_pos_encoding(d, int64_t(p.pos_emb_max) + 1));
     ml.ignore_prefix("encoder.pos_enc.pe");
 
     const int64_t head_dim = d / p.n_head;
@@ -133,7 +135,7 @@ ggml_tensor * conv2d(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_
     // which CUDA only does for an F16 kernel; an F32 kernel would send that product to the CPU.
     ggml_tensor * y = depthwise ? ggml_conv_2d_dw_direct(ctx, w, x, stride, stride, p, p, 1, 1)
                                 : ggml_conv_2d(ctx, w, x, stride, stride, p, p, 1, 1);
-    return ggml_add(ctx, ggml_cont(ctx, y), ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1));
+    return ggml_add(ctx, y, ggml_reshape_4d(ctx, b, 1, 1, b->ne[0], 1));
 }
 
 } // namespace
@@ -209,10 +211,11 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
     x = ggml_add(ctx, ggml_mul_mat(ctx, w.sub_out_w, x), w.sub_out_b);
     if (p.xscaling) x = ggml_scale(ctx, x, std::sqrt(float(d)));
 
-    // The positions an utterance of T frames can be apart: T - 1 .. -(T - 1), rows of the
-    // table around position 0.
-    const int64_t P   = 2 * T - 1;
-    ggml_tensor * pe  = w.pos_emb; // row r: relative position pos_emb_max - 1 - r
+    // The positions an utterance of T frames can be apart are T - 1 .. -(T - 1). The rows of
+    // the table around position 0 for T .. -T: with those two more, the position scores have
+    // the rows the relative shift needs, and it pads nothing. It reads neither.
+    const int64_t P   = 2 * T + 1;
+    ggml_tensor * pe  = w.pos_emb; // row r: relative position pos_emb_max - r
     ggml_tensor * win = ggml_view_2d(ctx, pe, d, P, pe->nb[1], size_t(int64_t(p.pos_emb_max) - T) * pe->nb[1]);
 
     // B is the batch. Activations are [d, T * B]: the frames of utterance b are columns b * T .. b * T + T - 1.
@@ -244,10 +247,10 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
             pos = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, pos, dk, H, P), 0, 2, 1, 3)); // [dk, P, H]
 
             ggml_tensor * ac = ggml_mul_mat(ctx, k, qu);   // [T keys, T frames, H, B] content
-            ggml_tensor * bd = ggml_mul_mat(ctx, pos, qv); // [P, T, H, B] position: row r is T - 1 - r frames back
+            ggml_tensor * bd = ggml_mul_mat(ctx, pos, qv); // [P, T, H, B] position: row r is T - r frames back
             // heads and utterances shift alike: key j of frame i gets the score of position i - j.
             // The shifted scores stay a view, which the addition reads.
-            bd = layers::rel_shift(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B), 2 * T, T, /*copy =*/ false);
+            bd = layers::rel_shift_padded(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B), 2 * T, T, /*copy =*/ false);
 
             ggml_tensor * scores = ggml_add(ctx, ggml_reshape_3d(ctx, ac, T, T, H * B), bd);
             scores = ggml_scale(ctx, ggml_reshape_4d(ctx, scores, T, T, H, B), scale);

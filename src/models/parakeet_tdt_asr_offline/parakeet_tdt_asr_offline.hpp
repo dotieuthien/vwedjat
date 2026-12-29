@@ -96,7 +96,7 @@ struct ConformerLayer {
 struct EncoderWeights {
     ggml_tensor * sub_conv_w[5] = {}, * sub_conv_b[5] = {};           // pre_encode.conv.{0,2,3,5,6}
     ggml_tensor * sub_out_w = nullptr, * sub_out_b = nullptr;
-    ggml_tensor * pos_emb   = nullptr;                                // [n_embd, 2 * pos_emb_max - 1]
+    ggml_tensor * pos_emb   = nullptr;                                // [n_embd, 2 * pos_emb_max + 1]: positions pos_emb_max .. -pos_emb_max
     std::vector<ConformerLayer> layers;
 
     static EncoderWeights declare(ModelLoader & ml, const Params & p);

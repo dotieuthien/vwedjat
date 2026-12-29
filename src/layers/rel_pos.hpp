@@ -39,4 +39,11 @@ ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1
 // in memory: for an op that reads strides (an addition), which then saves the copy.
 ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key = 0, bool copy = true);
 
+// rel_shift() of scores that already have the rows it pads with: [n_keys + 1, n_frames, r],
+// a row before the first position and the rows up to n_keys after the last. Whole
+// utterances (n_keys = 2 n, first_key = n) read rows 1 .. 2 n - 1 only, so a caller that
+// scores one more position at each end (n .. -n) has the shape without a pad, whatever
+// those two rows hold.
+ggml_tensor * rel_shift_padded(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key = 0, bool copy = true);
+
 } // namespace vwedjat::layers

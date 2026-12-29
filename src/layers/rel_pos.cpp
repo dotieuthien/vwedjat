@@ -35,17 +35,24 @@ ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1
     return ggml_pad_ext(ctx, t, lp0, rp0, lp1, rp1, 0, 0, 0, 0);
 }
 
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key, bool copy) {
+    const int64_t P = scores->ne[0];
+    if (n_keys < P) {
+        throw std::logic_error("rel_shift of " + std::to_string(P) + " positions to " + std::to_string(n_keys) + " keys");
+    }
+    return rel_shift_padded(ctx, pad(ctx, scores, 1, int(n_keys - P), 0, 0), n_keys, first_key, copy);
+}
+
 // Columns one row longer than the keys, read as columns of the keys' length, move
 // column i down by i + 1.
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key, bool copy) {
-    const int64_t P = scores->ne[0], n = scores->ne[1];
-    if (n_keys < P || first_key < 0 || first_key >= n_keys) {
-        throw std::logic_error("rel_shift of " + std::to_string(P) + " positions to keys " + std::to_string(first_key) +
+ggml_tensor * rel_shift_padded(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key, bool copy) {
+    const int64_t n = scores->ne[1];
+    if (scores->ne[0] != n_keys + 1 || first_key < 0 || first_key >= n_keys) {
+        throw std::logic_error("rel_shift of " + std::to_string(scores->ne[0]) + " rows to keys " + std::to_string(first_key) +
                                " .. " + std::to_string(n_keys));
     }
-    ggml_tensor * t = pad(ctx, scores, 1, int(n_keys - P), 0, 0); // [n_keys + 1, n, r]
-    ggml_tensor * shifted = ggml_view_3d(ctx, t, n_keys - first_key, n, t->ne[2], size_t(n_keys) * ggml_element_size(t), t->nb[2],
-                                         size_t(first_key) * ggml_element_size(t));
+    ggml_tensor * shifted = ggml_view_3d(ctx, scores, n_keys - first_key, n, scores->ne[2], size_t(n_keys) * ggml_element_size(scores),
+                                         scores->nb[2], size_t(first_key) * ggml_element_size(scores));
     return copy ? ggml_cont(ctx, shifted) : shifted;
 }
 
