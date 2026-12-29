@@ -99,7 +99,7 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 | `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Oldest ready request first, then FIFO by default until one does not fit. Zipformer offline orders the rest by distance from the first clip’s length. | `is_ready`, `order_tail`, `fits`, `hold` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Oldest ready request first, then FIFO by default until one does not fit. Zipformer offline and Parakeet TDT order the rest by distance from the first clip’s length. | `is_ready`, `order_tail`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
 | `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
@@ -112,6 +112,10 @@ complete (`is_ready`, `step_units`), the stream that ran longest ago first.
 Streaming ASR that runs a stream in fixed chunks through a cache has those hooks in
 `scheduling/chunked_session.hpp` (a full chunk, one a step, only chunks of the same length
 in a batch).
+A stage that computes a batch padded to its longest request has its `order_tail()` and
+`fits()` in `scheduling/padded_batch.hpp`: the requests closest in length to the oldest first,
+and one joins while the padded batch stays within `max_batch_units` and the call gives no fewer
+real units for its time. Parakeet's encoder calls them.
 
 A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
@@ -152,8 +156,9 @@ Parakeet TDT takes whole utterances: its encoder attends over all the frames of 
 request runs once its audio is complete, and the server splits long uploads into chunks
 (`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
 the padding out of the convolutions and the attention, so that an utterance gives what it gives
-alone. The TDT head predicts with each token how many frames it spans, and the greedy search
-moves on by that many.
+alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
+always among them (`order_tail()`, `fits()`), so that little of a call is padding. The TDT head
+predicts with each token how many frames it spans, and the greedy search moves on by that many.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -192,7 +197,8 @@ src/
                               the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
   layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
                               positions of a conformer's attention, LSTM cell
-  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
+  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, and
+                              the rules models share: chunked_session.hpp, padded_batch.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
