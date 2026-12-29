@@ -133,8 +133,9 @@ struct StageMemory {
     size_t bytes() const { return size_t(slots) * slot_bytes + size_t(std::min(slots, batch)) * batch_bytes; }
 };
 // Throws std::runtime_error when the stages together take more than `free_bytes` of
-// `device`: a slot's caches are allocated when a request first runs in it, and a request
-// that finds none fails with the others of its round, at the load the limits were set for.
+// `device`: the caches are allocated when requests first run (tts_engine's with its first
+// request, the vocoder's a slot at a time), and a request that finds none fails with the
+// others of its round, at the load the limits were set for.
 // The message gives the largest max_slots, the same for every stage, that fits.
 void check_stages_fit(const std::vector<StageMemory> & stages, size_t free_bytes, const std::string & device);
 
@@ -208,8 +209,8 @@ public:
     // what the caches of one slot take on the device once a segment has begun in it
     static size_t slot_bytes(const Params & p);
 
-    // A segment starts in the slot: no position written. Its caches are allocated the
-    // first time.
+    // A segment starts in the slot: no position written. The caches of every slot are
+    // allocated the first time.
     void reset(int slot);
 
     // Adds to a graph the text of several segments, projected once into every layer's
@@ -238,13 +239,9 @@ public:
 
 private:
     struct Slot {
-        ggml_context *             ctx = nullptr;
-        ggml_backend_buffer_t      buf = nullptr;
-        std::vector<ggml_tensor *> kv_k, kv_v; // self-attention, per layer
-        std::vector<ggml_tensor *> cx_k, cx_v; // cross-attention to the text, per layer
-        int                        n_kv   = 0; // positions written
-        int                        n_text = 0;
-        std::vector<float>         h;
+        int                n_kv   = 0; // positions written
+        int                n_text = 0;
+        std::vector<float> h;
     };
     // The keys and values of a checkpoint voice's positions, per layer
     struct VoiceCache {
@@ -253,17 +250,23 @@ private:
         std::vector<ggml_tensor *> k, v;
     };
 
-    void   check_slot(int slot) const;
-    Slot & slot_state(int slot); // allocates its caches the first time
-    void   run_voice(Slot & st, const float * voice);
+    void          check_slot(int slot) const;
+    void          allocate(); // the caches of every slot, the first time
+    ggml_tensor * own(ggml_context * c, ggml_tensor * cache, int slot) const; // the slot's part of a layer's cache
+    void          run_voice(int slot, const float * voice);
     // the voice positions between slots' caches and the voices' own: `save` from the slot, else to it
-    void   copy_voices(const std::vector<Slot *> & slots, const std::vector<int> & presets, bool save);
-    void   run_steps(const std::vector<Slot *> & slots, const std::vector<const int32_t *> & codes); // null codes: <soa>
+    void          copy_voices(const std::vector<int> & slots, const std::vector<int> & presets, bool save);
+    void          run_steps(const std::vector<int> & slots, const std::vector<const int32_t *> & codes); // null codes: <soa>
+    void          run_range(int lo, const std::vector<char> & steps, const std::vector<const int32_t *> & codes, bool frames);
 
-    const Shared &          s_;
-    GraphRunner &           gr_;
-    std::vector<Slot>       slots_;
-    std::vector<VoiceCache> voices_; // of the checkpoint's voices, those that have been used
+    const Shared &             s_;
+    GraphRunner &              gr_;
+    std::vector<Slot>          slots_;
+    ggml_context *             ctx_ = nullptr;
+    ggml_backend_buffer_t      buf_ = nullptr;
+    std::vector<ggml_tensor *> kv_k_, kv_v_; // self-attention, per layer: every slot's, slot after slot
+    std::vector<ggml_tensor *> cx_k_, cx_v_; // cross-attention to the text
+    std::vector<VoiceCache>    voices_;      // of the checkpoint's voices, those that have been used
 };
 
 // The depth decoder: draws the channels of one frame, the control channel and then the

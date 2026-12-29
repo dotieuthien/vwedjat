@@ -265,6 +265,53 @@ static void test_backbone(const std::string & path) {
         backbone.begin(std::vector<Backbone::Segment>{});                                                     // none: nothing
     }
 
+    // A step takes a range of slots. A slot between two that step rides along, and its own
+    // segment goes on as if it had not; slots that are not as far as each other, with
+    // texts that are not as long, step together to what each gives alone.
+    {
+        GraphRunner gr3(cpu);
+        Backbone three(l->s, gr3, 3);
+        const std::vector<int32_t> text_c = {kBos, 9, kEot};
+        std::vector<float> draws(p.num_codebooks, 0.5f);
+        struct Alone {
+            std::vector<int32_t> frame0, frame1;
+            std::vector<float>   h0, h1, h2; // at <soa>, after a frame, after two
+        };
+        auto alone = [&](int slot, const std::vector<int32_t> & text, const std::vector<float> & voice) {
+            Alone a;
+            a.frame0.resize(p.num_codebooks);
+            a.frame1.resize(p.num_codebooks);
+            three.begin(slot, text, voice.data());
+            a.h0 = three.hidden(slot);
+            three.frame(slot, true, Sampling{}, 0.5f, draws.data(), a.frame0.data());
+            three.advance(slot, a.frame0.data());
+            a.h1 = three.hidden(slot);
+            three.frame(slot, true, Sampling{}, 0.5f, draws.data(), a.frame1.data());
+            three.advance(slot, a.frame1.data());
+            a.h2 = three.hidden(slot);
+            return a;
+        };
+        const Alone a0 = alone(0, text_a, voice_a), a1 = alone(1, text_b, voice_b), a2 = alone(2, text_c, voice_a);
+
+        for (int pass = 0; pass < 2; ++pass) {
+            three.begin(1, text_b, voice_b.data());
+            three.advance(1, a1.frame0.data());
+            CHECK(three.hidden(1) == a1.h1);
+            three.begin({{0, &text_a, voice_a.data()}, {2, &text_c, voice_a.data()}}); // slot 1 between them, in its segment
+            CHECK(max_abs_diff(three.hidden(0), a0.h0) < 1e-5 && max_abs_diff(three.hidden(2), a2.h0) < 1e-5);
+            if (pass == 0) {
+                three.advance({{2, a2.frame0.data()}, {0, a0.frame0.data()}});
+                CHECK(max_abs_diff(three.hidden(0), a0.h1) < 1e-5 && max_abs_diff(three.hidden(2), a2.h1) < 1e-5);
+                three.advance(1, a1.frame1.data());
+                CHECK(three.hidden(1) == a1.h2); // nothing of the steps it rode along with
+            } else {
+                three.advance({{0, a0.frame0.data()}, {1, a1.frame1.data()}, {2, a2.frame0.data()}}); // slot 1 a position further
+                CHECK(max_abs_diff(three.hidden(0), a0.h1) < 1e-5 && max_abs_diff(three.hidden(2), a2.h1) < 1e-5);
+                CHECK(max_abs_diff(three.hidden(1), a1.h2) < 1e-5);
+            }
+        }
+    }
+
     // A voice of the checkpoint by its index: what its latents give, the first time (run,
     // and kept) and after (copied), alone and beside other segments, at <soa> and at the
     // position after a frame, which attends to the voice's positions.

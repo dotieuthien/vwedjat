@@ -20,12 +20,14 @@
 // vectors of several requests takes the time of one. So the requests of a round go
 // through every weight together. The depth decoder decodes their frames in one pass: its
 // cache is only that frame's, a column per request. The global decoder steps them in one
-// graph too; a request attends to its own caches there, at its own position.
+// pass too: the caches of the slots follow each other, and its attention reads those of
+// the slots of a step in one product, each column its own slot's.
 //
-// No attention mask anywhere: a slot holds one segment, the text has no padding, and the
-// caches only hold positions already written, in causal order. The voice latents attend
-// to each other in both directions and not to the text, which is what running them as
-// one pass of their own, without cross-attention, computes.
+// A slot holds one segment, the text has no padding, and the caches only hold positions
+// already written, in causal order: no attention mask, but in a step of the global decoder
+// whose slots are not as far as each other, or whose texts are not as long. The voice
+// latents attend to each other in both directions and not to the text, which is what
+// running them as one pass of their own, without cross-attention, computes.
 
 #include "models/zerotts_tts_streaming/zerotts_tts_streaming.hpp"
 
