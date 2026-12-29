@@ -18,6 +18,7 @@ add_library(vwedjat STATIC
     scheduling/session_scheduler.cpp
     scheduling/streaming_vocoder_scheduler.cpp
     scheduling/omni_scheduler.cpp
+    scheduling/padded_batch.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp

@@ -9,8 +9,8 @@
 // Parakeet TDT 0.6B: offline FastConformer encoder + TDT (token-and-duration transducer) head.
 //
 // Pipeline:  features [simple] -> encoder [simple] -> decoder [simple]
-//            PCM -> normalized mel frames -> Encoder (whole utterances, a batch padded to
-//            its longest) -> Decoder (TDT greedy) -> text
+//            PCM -> normalized mel frames -> Encoder (whole utterances of similar length,
+//            a batch padded to its longest) -> Decoder (TDT greedy) -> text
 //            The three stages run on their own threads: the mel front end and the token
 //            search run on a CPU while the encoder's next batch is on the device.
 //
@@ -31,6 +31,7 @@
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
+#include "scheduling/padded_batch.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -400,20 +401,31 @@ public:
     const char * name() const override { return "parakeet_tdt_features_simple_scheduler"; }
 };
 
-// encoder: a request joins while the batch padded to its longest request stays within
-// max_batch_units: the encoder's memory and work follow the padded size, and a short
-// request would wait for a long one.
+// Before its first frame an encoder call takes about as long as this many more encoder
+// frames (7 ms, and 0.11 ms a frame in a batch: Q8 weights on an RTX 3060).
+constexpr int64_t kCallFrames = 60;
+
+// encoder: whole requests of similar length. A call computes the batch padded to its
+// longest request, so the requests closest in length to the oldest join it first, while the
+// padded batch stays within max_batch_units and none lowers the real units the call gives
+// for its time.
 class ParakeetTdtEncoderSimpleScheduler : public SimpleScheduler {
 public:
-    using SimpleScheduler::SimpleScheduler;
+    // call_units: what a call costs before its first frame, in units
+    ParakeetTdtEncoderSimpleScheduler(const SchedulerParams & params, int64_t call_units)
+        : SimpleScheduler(params), call_units_(call_units) {}
     const char * name() const override { return "parakeet_tdt_encoder_simple_scheduler"; }
 
 protected:
-    bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
-        int64_t longest = n;
-        for (const BatchItem & item : batch.items) longest = std::max(longest, item.n_units);
-        return longest * int64_t(batch.items.size() + 1) <= params().max_batch_units;
+    void order_tail(const Request & oldest, ReadyIterator first, ReadyIterator last) const override {
+        order_by_length(oldest, first, last);
     }
+    bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
+        return fits_padded(batch, n, params(), call_units_);
+    }
+
+private:
+    const int64_t call_units_;
 };
 
 // decoder: the search takes its frames unpadded, so SimpleScheduler's budget suits it
@@ -477,7 +489,10 @@ public:
 
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         if (stage.name == "features") return std::make_unique<ParakeetTdtFeaturesSimpleScheduler>(stage.params);
-        if (stage.name == "encoder")  return std::make_unique<ParakeetTdtEncoderSimpleScheduler>(stage.params);
+        if (stage.name == "encoder") {
+            // the encoder's units are floats of mel frames
+            return std::make_unique<ParakeetTdtEncoderSimpleScheduler>(stage.params, kCallFrames * s_.p.subsampling * s_.p.n_mels);
+        }
         if (stage.name == "decoder")  return std::make_unique<ParakeetTdtDecoderSimpleScheduler>(stage.params);
         throw std::invalid_argument("parakeet-tdt-asr-offline has no stage " + stage.name);
     }

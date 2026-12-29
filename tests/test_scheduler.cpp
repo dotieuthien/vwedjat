@@ -2,6 +2,7 @@
 #include <vwedjat/schedulers.hpp>
 
 #include "scheduling/chunked_session.hpp"
+#include "scheduling/padded_batch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 using namespace vwedjat;
 
@@ -169,6 +171,65 @@ static void test_chunked_session() {
     s->finish(d);
     s->commit(batch);
     CHECK(s->pop_done().size() == 1);
+}
+
+// a stage that pads a batch to its longest request, with the hooks of padded_batch.hpp
+struct TestPaddedSimpleScheduler : SimpleScheduler {
+    TestPaddedSimpleScheduler(const SchedulerParams & params, int64_t call_units)
+        : SimpleScheduler(params), call_units(call_units) {}
+    const char * name() const override { return "test_padded_simple_scheduler"; }
+    void order_tail(const Request & oldest, ReadyIterator first, ReadyIterator last) const override {
+        order_by_length(oldest, first, last);
+    }
+    bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
+        return fits_padded(batch, n, params(), call_units);
+    }
+    const int64_t call_units;
+};
+
+// whole requests padded to the longest: the closest in length to the oldest first, while
+// the padded batch fits and the call gives no fewer real units for its time
+static void test_padded_batch() {
+    using Ids = std::vector<RequestId>;
+    // the ids of the next batch, in the order they were taken, after `units` more requests
+    const auto next = [](TestPaddedSimpleScheduler & s, const std::vector<int64_t> & units) {
+        for (int64_t n : units) s.push_input(s.submit(), n, /*close=*/true);
+        Ids          ids;
+        ScheduleBatch batch;
+        if (s.next_batch(batch)) {
+            for (const BatchItem & item : batch.items) ids.push_back(item.id);
+            s.commit(batch);
+        }
+        return ids;
+    };
+    SchedulerParams p;
+    p.max_batch_units = 240; // padded
+
+    // 10 alone gives 10 units for 5 + 10. 11 and 9 are as close, so in arrival order: 21 for
+    // 5 + 22, then 30 for 5 + 33. 12 makes it 42 for 5 + 48. 2 would make it 44 for 5 + 60,
+    // which is less, and ends the batch: 30 is not asked.
+    TestPaddedSimpleScheduler a(p, /*call_units=*/5);
+    CHECK(next(a, {10, 30, 11, 9, 2, 12}) == (Ids{0, 2, 3, 5}));
+    // the oldest runs whatever its length, and 2 does not join it: 32 for 5 + 60
+    CHECK(next(a, {}) == Ids{1});
+    CHECK(next(a, {}) == Ids{4});
+    CHECK(next(a, {}).empty());
+
+    // two requests: the same rule without an order
+    TestPaddedSimpleScheduler b(p, 5);
+    CHECK(next(b, {10, 12}) == (Ids{0, 1})); // 22 for 5 + 24
+    CHECK(next(b, {10, 30}) == Ids{2});      // 40 for 5 + 60
+    CHECK(next(b, {}) == Ids{3});
+    // a call that costs more before its first unit is worth sharing with more padding
+    TestPaddedSimpleScheduler c(p, 100);
+    CHECK(next(c, {10, 30}) == (Ids{0, 1})); // 40 for 100 + 60, alone 10 for 100 + 10
+
+    // the padded budget: 12 requests of 20 units, of 13; one longer than it runs alone
+    TestPaddedSimpleScheduler d(p, 5);
+    CHECK(next(d, std::vector<int64_t>(13, 20)).size() == 12);
+    CHECK(next(d, {300, 300}) == Ids{12});
+    CHECK(next(d, {}) == Ids{13});
+    CHECK(next(d, {}) == Ids{14});
 }
 
 // TTS LLM: decode one token each first, then chunked prefill
@@ -422,6 +483,7 @@ int main() {
     test_streaming_simple();
     test_session();
     test_chunked_session();
+    test_padded_batch();
     test_omni();
     test_streaming_vocoder();
     test_slots();
