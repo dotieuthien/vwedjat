@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Parakeet TDT · vwedjat</title>
+  <meta name="description" content="Start Parakeet TDT for offline speech recognition in 25 European languages and size the load of files.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="parakeet">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <a href="../">All models</a>
+      <h1>Parakeet TDT 0.6B v3</h1>
+      <p class="lead">Count complete audio files being transcribed together. The model reads a whole recording before it writes text, in 25 European languages, and the server splits long uploads into chunks.</p>
+      <h2>Start the server</h2>
+      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
+      <h3 id="cuda">CUDA</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/parakeet-tdt-0.6b-v3 --load-format gguf \
+  --device CUDA0 --port 8080</code></pre>
+      <h3 id="cpu">CPU</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/parakeet-tdt-0.6b-v3 --load-format gguf \
+  --device CPU --port 8080</code></pre>
+      <h3 id="metal">Metal (Apple silicon)</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/parakeet-tdt-0.6b-v3 --load-format gguf \
+  --device MTL0 --port 8080</code></pre>
+      <p>These commands use NVIDIA’s <a href="https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3">Q8 GGUF</a> (714 MB). For FP32 (2.5 GB), replace <code>--load-format gguf</code> with <code>--load-format safetensors</code>.</p>
+      <h2 id="cuda-load">CUDA load</h2>
+      <p>Keep the default 64 slots per stage. The encoder batches up to 16 files of similar length and up to 240 seconds of audio with padding. The decoder batches up to 64.</p>
+      <h3>Memory and latency by files in flight</h3>
+      <p>One RTX 3060 served 200 LibriSpeech test-clean files of 2 to 35 seconds, with a fixed number of files in flight. Each load ran twice. Latency covers the full request and shows the slower run.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Files in flight</th><th>Q8 median</th><th>Q8 P95</th><th>FP32 median</th><th>FP32 P95</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">1</th><td>23 ms</td><td>57 ms</td><td>37 ms</td><td>93 ms</td></tr>
+          <tr><th scope="row">8</th><td>118 ms</td><td>198 ms</td><td>193 ms</td><td>323 ms</td></tr>
+          <tr><th scope="row">16</th><td>212 ms</td><td>388 ms</td><td>361 ms</td><td>601 ms</td></tr>
+          <tr><th scope="row">32</th><td>392 ms</td><td>752 ms</td><td>605 ms</td><td>1,277 ms</td></tr>
+          <tr><th scope="row">64</th><td>629 ms</td><td>1,322 ms</td><td>954 ms</td><td>2,231 ms</td></tr>
+        </tbody>
+      </table></div>
+      <p>Peak VRAM over the whole run was 1.63 GiB with Q8 and 3.45 GiB with FP32. With 64 files in flight the server transcribed 633 to 638 seconds of audio per second with Q8 and 384 with FP32.</p>
+      <h3>Q8 or FP32</h3>
+      <ul>
+        <li><strong>Q8</strong> is faster and uses half the memory. On these files, 1 to 3% of the transcripts differed from the one made with a single file in flight, depending on the batch a file landed in. Word error rate was 1.37 to 1.44%.</li>
+        <li><strong>FP32</strong> gave the same transcript for every file at every load. Word error rate was 1.42%.</li>
+      </ul>
+      <h2 id="check">Check the server</h2>
+      <p>Keep the server running. In another terminal, check that the model is loaded, then send a 16 kHz mono WAV file. Replace <code>speech.wav</code> with your recording.</p>
+      <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text</code></pre>
+      <p>To measure simultaneous uploads, run the <a href="../../benchmarking/#files">burst test</a>. Measure CPU and Metal on your own machine before choosing a load limit.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>
