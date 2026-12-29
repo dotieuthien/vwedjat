@@ -35,14 +35,6 @@ ggml_tensor * pad(ggml_context * ctx, ggml_tensor * t, int lp0, int rp0, int lp1
     return ggml_pad_ext(ctx, t, lp0, rp0, lp1, rp1, 0, 0, 0, 0);
 }
 
-ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys) {
-    const int64_t P = scores->ne[0];
-    if (n_keys < P) {
-        throw std::logic_error("rel_shift of " + std::to_string(P) + " positions to " + std::to_string(n_keys) + " keys");
-    }
-    return rel_shift_padded(ctx, pad(ctx, scores, 1, int(n_keys - P), 0, 0), n_keys);
-}
-
 // Columns one row longer than the keys, read as columns of the keys' length, move
 // column i down by i + 1.
 ggml_tensor * rel_shift_padded(ggml_context * ctx, ggml_tensor * scores, int64_t n_keys, int64_t first_key, bool copy) {
