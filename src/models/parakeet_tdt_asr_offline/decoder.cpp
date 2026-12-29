@@ -77,6 +77,26 @@ namespace {
 // token: the frames far ahead are rarely read.
 constexpr int kWindow = 4;
 
+// One step of an LSTM layer for a batch: x [in, B], h_prev and c_prev [H, B] (contiguous).
+// Returns h [H, B] and sets *c.
+ggml_tensor * lstm_cell(ggml_context * ctx, const LstmWeights & w, ggml_tensor * x, ggml_tensor * h_prev,
+                        ggml_tensor * c_prev, ggml_tensor ** c) {
+    const int64_t H = h_prev->ne[0], B = h_prev->ne[1];
+    ggml_tensor * ih    = ggml_add(ctx, ggml_mul_mat(ctx, w.w_ih, x), w.b_ih);
+    ggml_tensor * hh    = ggml_add(ctx, ggml_mul_mat(ctx, w.w_hh, h_prev), w.b_hh);
+    ggml_tensor * gates = ggml_add(ctx, ih, hh); // [4 H, B]
+    // H rows of each column, from row `first`
+    auto rows = [&](int64_t first) {
+        return ggml_cont(ctx, ggml_view_2d(ctx, gates, H, B, gates->nb[1], size_t(first) * ggml_element_size(gates)));
+    };
+    ggml_tensor * ig = ggml_sigmoid(ctx, rows(0));
+    ggml_tensor * fg = ggml_sigmoid(ctx, rows(H));
+    ggml_tensor * gg = ggml_tanh(ctx, rows(2 * H));
+    ggml_tensor * og = ggml_sigmoid(ctx, rows(3 * H));
+    *c = ggml_add(ctx, ggml_mul(ctx, fg, c_prev), ggml_mul(ctx, ig, gg));
+    return ggml_mul(ctx, og, ggml_tanh(ctx, *c));
+}
+
 } // namespace
 
 Decoder::Decoder(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
@@ -113,7 +133,7 @@ void Decoder::step(const std::vector<Item *> & items, const std::vector<float> &
         std::vector<ggml_tensor *> outs;
         for (uint32_t l = 0; l < p.pred_layers; ++l) {
             ggml_tensor * c = nullptr;
-            ggml_tensor * h = layers::lstm_cell(ctx, w.lstm[l], x, rows(int64_t(2 * l) * H), rows(int64_t(2 * l + 1) * H), &c);
+            ggml_tensor * h = lstm_cell(ctx, w.lstm[l], x, rows(int64_t(2 * l) * H), rows(int64_t(2 * l + 1) * H), &c);
             ggml_set_output(h);
             ggml_set_output(c);
             outs.push_back(h);

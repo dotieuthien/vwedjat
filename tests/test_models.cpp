@@ -237,7 +237,7 @@ int main(int argc, char ** argv) {
         // second of 128 bins; a batch holds up to 240 s of padded audio.
         const int64_t s = 100 * 128;
         CHECK(config.stages[1].params.max_batch_units == 240 * s);
-        // the ids of each batch in turn, sorted, until `steps` batches or nothing is ready
+        // the ids of each batch in selection order, until `steps` batches or nothing is ready
         const auto pick = [&](const std::vector<double> & secs, int open = -1, int steps = 1) {
             const auto sched = stage_scheduler(m, config.stages[1]);
             for (size_t i = 0; i < secs.size(); ++i) {
@@ -254,7 +254,7 @@ int main(int argc, char ** argv) {
                     CHECK(item.n_units == int64_t(secs[size_t(item.id)] * double(s))); // a whole request
                     ids.push_back(int(item.id));
                 }
-                std::sort(ids.begin(), ids.end());
+                sched->commit(batch);
                 batches.push_back(ids);
             }
             return batches;
@@ -262,7 +262,10 @@ int main(int argc, char ** argv) {
         using Batches = std::vector<std::vector<int>>;
         // the requests near the oldest in length; the long and the short one would lower the
         // frames the call gives for its time, and run next
-        CHECK((pick({10, 30, 11, 9.5, 2, 10.5}, -1, 4) == Batches{{0, 2, 3, 5}, {1}, {4}}));
+        CHECK((pick({10, 30, 11, 9.5, 2, 10.5}, -1, 4) == Batches{{0, 3, 5, 2}, {1}, {4}}));
+        // Requests equally far from the oldest keep arrival order in either direction.
+        CHECK((pick({10, 11, 9}) == Batches{{0, 1, 2}}));
+        CHECK((pick({10, 9, 11}) == Batches{{0, 1, 2}}));
         // the oldest always runs, and nothing of a third of its length is padded up to it
         CHECK((pick({30, 10, 10.5, 11}) == Batches{{0}}));
         // a long request passed over is the oldest of the next batch, whatever is behind it

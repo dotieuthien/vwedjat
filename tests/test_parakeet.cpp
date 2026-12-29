@@ -1,7 +1,8 @@
 // Parakeet TDT (offline FastConformer + TDT head): the TDT search rule, the feature
-// normalization and, on a tiny checkpoint with random weights written here, the model
-// itself on the CPU: an utterance in a padded batch against the utterance alone, and the
-// pipeline against the networks called directly.
+// normalization, the relative shift, the folded BatchNorm and, on a tiny checkpoint with
+// random weights written here, the model itself on the CPU: an utterance in a padded batch
+// against the utterance alone, the pipeline against the networks called directly, and the
+// batches of the encoder's scheduler.
 //
 // With a real checkpoint (nvidia/parakeet-tdt-0.6b-v3):
 //   VWEDJAT_TEST_PARAKEET=<the .gguf>
@@ -20,7 +21,6 @@
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
-#include "layers/rel_pos.hpp"
 #include "models/parakeet_tdt_asr_offline/parakeet_tdt_asr_offline.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
@@ -37,6 +37,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -100,7 +101,7 @@ static void test_rel_shift_whole() {
     ggml_context * ctx  = gr.begin();
     ggml_tensor *  wide = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, rows, n, r);
     ggml_set_input(wide);
-    ggml_tensor * out = layers::rel_shift_padded(ctx, wide, 2 * n, n);
+    ggml_tensor * out = ggml_cont(ctx, rel_shift(ctx, wide)); // a view with gaps, packed to read it back
     ggml_set_output(out);
     ggml_cgraph * gf = gr.graph(out);
     gr.alloc(gf);
@@ -122,6 +123,36 @@ static void test_rel_shift_whole() {
             for (int64_t j = 0; j < n; ++j) CHECK(b[size_t((k * n + i) * n + j)] == score(i - j, i, k));
         }
     }
+}
+
+// a BatchNorm with its running statistics, folded to a scale and a shift
+static void test_fold_batch_norm() {
+    const std::vector<float> weight = {2.0f, 1.0f, -0.5f}, bias = {1.0f, 0.0f, 0.25f};
+    const std::vector<float> mean = {3.0f, -1.0f, 0.5f}, var = {4.0f, 0.25f, 9.0f};
+
+    // without eps the numbers are exact: scale = weight / sqrt(var), shift = bias - mean * scale
+    const BatchNormFold exact = fold_batch_norm(weight, bias, mean, var, 0.0f);
+    CHECK((exact.scale == std::vector<float>{1.0f, 2.0f, -0.5f / 3.0f}));
+    CHECK(exact.shift[0] == -2.0f && exact.shift[1] == 2.0f);
+
+    // x * scale + shift is the norm's own formula
+    const float eps = 1e-5f;
+    const BatchNormFold f = fold_batch_norm(weight, bias, mean, var, eps);
+    for (float x : {-2.0f, 0.0f, 0.7f, 5.0f}) {
+        for (size_t j = 0; j < weight.size(); ++j) {
+            const float norm = (x - mean[j]) / std::sqrt(var[j] + eps) * weight[j] + bias[j];
+            CHECK(std::fabs(x * f.scale[j] + f.shift[j] - norm) < 1e-6f);
+        }
+    }
+
+    // vectors of different lengths are a caller's mistake
+    bool threw = false;
+    try {
+        fold_batch_norm(weight, bias, {3.0f, -1.0f}, var, eps);
+    } catch (const std::logic_error &) {
+        threw = true;
+    }
+    CHECK(threw);
 }
 
 //
@@ -341,6 +372,33 @@ static std::string transcribe(const Model & model, const std::vector<std::vector
     return texts->front();
 }
 
+// The encoder's batches, in the order the requests were taken. Lengths are mel frames; a
+// call costs as much as 480 of them (60 encoder frames) before its first.
+static void test_encoder_batches(const Model & model, int64_t n_mels) {
+    const PipelineConfig config = model.pipeline_config();
+    CHECK(config.stages.at(1).name == "encoder");
+    using Batches = std::vector<std::vector<RequestId>>;
+    const auto batches = [&](const std::vector<int64_t> & frames) {
+        const auto sched = stage_scheduler(model, config.stages[1]);
+        for (int64_t n : frames) CHECK(sched->push_input(sched->submit(), n * n_mels, /*close =*/ true));
+        Batches all;
+        ScheduleBatch batch;
+        while (sched->next_batch(batch)) {
+            all.emplace_back();
+            for (const BatchItem & item : batch.items) all.back().push_back(item.id);
+            sched->commit(batch);
+        }
+        return all;
+    };
+    // 1100 and 900 are as close to the oldest: in arrival order, then 1200. 200 would lower
+    // the real frames for the call's time, 4200 / (480 + 4 * 1200) to 4400 / (480 + 5 * 1200),
+    // and ends the batch. The requests passed over run next, the oldest first.
+    CHECK((batches({1000, 3000, 1100, 900, 200, 1200}) == Batches{{0, 2, 3, 5}, {1}, {4}}));
+    // the same ratio of lengths: worth the padding only where the call's own cost dominates
+    CHECK((batches({1000, 3000}) == Batches{{0}, {1}}));
+    CHECK((batches({10, 30}) == Batches{{0, 1}}));
+}
+
 static void test_tiny_model(const fs::path & dir) {
     const std::string path = write_tiny_gguf(dir);
     init_backends();
@@ -409,6 +467,8 @@ static void test_tiny_model(const fs::path & dir) {
         CHECK(texts[i] == net.decoder->detokenize(alone.tokens[0]));
     }
     CHECK(texts.back().empty());
+
+    test_encoder_batches(*model, net.s.p.n_mels);
 }
 
 //
@@ -434,7 +494,7 @@ static void test_formats_agree(const char * gguf_path, const char * st_path) {
     CHECK(pe_info);
     const int64_t d = pe_info->shape[0], max_len = (pe_info->shape[1] + 1) / 2;
     const std::vector<float> pe_file = gguf->read_host("encoder.pos_enc.pe", pe_info->shape);
-    const std::vector<float> pe      = layers::rel_pos_encoding(d, max_len);
+    const std::vector<float> pe      = rel_pos_encoding(d, max_len);
     // float32 sin of position * frequency: the far rows differ by the rounding of large arguments
     std::printf("parakeet: pe max diff %.2e\n", max_diff(pe, pe_file));
     CHECK(max_diff(pe, pe_file) < 2e-3);
@@ -570,6 +630,7 @@ int main(int argc, char ** argv) {
     test_tdt_step();
     test_normalize();
     test_rel_shift_whole();
+    test_fold_batch_norm();
     test_tiny_model(dir);
     test_checkpoints();
     std::printf("test_parakeet: ok\n");

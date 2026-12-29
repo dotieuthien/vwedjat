@@ -5,18 +5,16 @@
 //
 // Parakeet TDT (offline FastConformer + token-and-duration transducer) internals, shared
 // by the files of this folder:
-//   parakeet_tdt_asr_offline.cpp  hparams, weights, pipeline, stage runners
+//   parakeet_tdt_asr_offline.cpp  hparams, weights, pipeline, stage runners and schedulers
+//   features.cpp                  log-mel front end on the CPU, normalized per utterance
 //   encoder.cpp                   FastConformer over whole utterances, a batch padded to its longest
 //   decoder.cpp                   LSTM predictor + joint network, TDT greedy search, detokenize
-// The log-mel front end, the relative positions and the LSTM cell are in src/layers/.
 
 #pragma once
 
 #include <vwedjat/model_runner.hpp>
 
 #include "core/model_loader.hpp"
-#include "layers/log_mel.hpp"
-#include "layers/lstm.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -25,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
@@ -102,9 +101,13 @@ struct EncoderWeights {
     static EncoderWeights declare(ModelLoader & ml, const Params & p);
 };
 
+struct LstmWeights {
+    ggml_tensor * w_ih, * w_hh, * b_ih, * b_hh;                       // [in, 4 H], [H, 4 H], [4 H], [4 H]: gates i, f, g, o as torch.nn.LSTM
+};
+
 struct DecoderWeights {
     ggml_tensor * embed = nullptr;                                    // [pred_embd, vocab_size]
-    std::vector<layers::LstmWeights> lstm;
+    std::vector<LstmWeights> lstm;
     ggml_tensor * joint_enc_w = nullptr, * joint_enc_b = nullptr;     // encoder frame -> joint
     ggml_tensor * joint_pred_w = nullptr, * joint_pred_b = nullptr;   // predictor state -> joint
     ggml_tensor * joint_out_w = nullptr, * joint_out_b = nullptr;     // joint -> token logits, then duration logits
@@ -142,9 +145,32 @@ public:
     int64_t compute(const std::vector<float> & pcm, std::vector<float> & mel) const;
 
 private:
-    const Params & p_;
-    layers::LogMel log_mel_;
+    const Params &                   p_;
+    const std::vector<float> &       fb_;                // Shared::mel_fb
+    std::vector<float>               window_;            // [win_length]
+    std::vector<std::pair<int, int>> swaps_;             // FFT bit reversal
+    std::vector<float>               tw_re_, tw_im_;
+    std::vector<int>                 fb_begin_, fb_end_; // nonzero span of each filter
 };
+
+// Relative positional encoding, as transformers computes it (no checkpoint needs to store
+// it): row r is position max_len - 1 - r, interleaved sin / cos of position * 10000^(-2i/d).
+// ggml shape {d, 2 * max_len - 1}.
+std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len);
+
+// Transformer-XL relative shift over whole utterances: scores [2 n + 1, n, r], row p of a
+// frame for position n - p, to [n, n, r], key j of frame i with the score of position i - j.
+// Rows 0 and 2 n are not read, whatever they hold. The result is a view whose columns do
+// not follow each other in memory: for an op that reads strides (an addition).
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores);
+
+// With its running statistics a BatchNorm is a scale and a shift per channel:
+//     (x - mean) / sqrt(var + eps) * weight + bias  =  x * scale + shift
+struct BatchNormFold {
+    std::vector<float> scale, shift;
+};
+BatchNormFold fold_batch_norm(const std::vector<float> & weight, const std::vector<float> & bias,
+                              const std::vector<float> & mean, const std::vector<float> & var, float eps);
 
 // FastConformer over whole utterances, several in one graph.
 class Encoder {

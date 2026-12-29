@@ -1,8 +1,8 @@
 #pragma once
 
-// Nemotron 3.5 ASR internals, shared by the files of this folder (the log-mel front end,
-// the relative positions and the LSTM cell are in src/layers/):
+// Nemotron 3.5 ASR internals, shared by the files of this folder:
 //   nemotron_3_5_asr_streaming.cpp  hparams, weights, pipeline, stage runner (glue, streaming geometry)
+//   features.cpp      log-mel front end (CPU)
 //   encoder.cpp       cache-aware FastConformer
 //   decoder.cpp       RNNT predictor + joint, greedy decode, detokenize
 
@@ -10,9 +10,6 @@
 
 #include "core/kv_cache.hpp"
 #include "core/model_loader.hpp"
-#include "layers/log_mel.hpp"
-#include "layers/lstm.hpp"
-#include "layers/rel_pos.hpp"
 
 #include <ggml-backend.h>
 #include <ggml.h>
@@ -21,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
@@ -104,7 +102,10 @@ struct ConformerLayer {
     ggml_tensor * out_norm_w, * out_norm_b;
 };
 
-using layers::rel_pos_encoding;
+// Relative positional encoding, as transformers computes it (no checkpoint needs to store
+// it): row r is position max_len - 1 - r, interleaved sin / cos of position * 10000^(-2i/d).
+// ggml shape {d, 2 * max_len - 1}.
+std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len);
 
 struct EncoderWeights {
     ggml_tensor * sub_conv_w[5] = {}, * sub_conv_b[5] = {};           // pre_encode.conv.{0,2,3,5,6}
@@ -117,7 +118,8 @@ struct EncoderWeights {
 
 struct DecoderWeights {
     ggml_tensor * embed = nullptr;                                    // [pred_embd, vocab_size]
-    std::vector<layers::LstmWeights> lstm;
+    struct Lstm { ggml_tensor * w_ih, * w_hh, * b_ih, * b_hh; };      // gates i, f, g, o
+    std::vector<Lstm> lstm;
     ggml_tensor * joint_enc_w = nullptr, * joint_enc_b = nullptr;     // encoder frame -> joint
     ggml_tensor * joint_pred_w = nullptr, * joint_pred_b = nullptr;   // predictor state -> joint
     ggml_tensor * joint_out_w = nullptr, * joint_out_b = nullptr;     // joint -> vocab logits
@@ -142,12 +144,25 @@ struct Shared {
 // implement. `weights` owns the tensors.
 void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights);
 
-// The log-mel front end with the model's hparams and filterbank.
-class Features : public layers::LogMel {
+// Log-mel spectrogram on the CPU, as NeMo's FilterbankFeatures without normalization:
+// pre-emphasis, centered STFT (n_fft / 2 zeros each side), Hann window centered in
+// n_fft, power spectrum, mel filterbank, log(x + guard).
+class Features {
 public:
-    explicit Features(const Shared & s)
-        : layers::LogMel({s.p.n_fft, s.p.hop_length, s.p.win_length, s.p.n_mels, s.p.preemph, s.p.log_zero_guard,
-                          s.p.hann_periodic}, s.mel_fb) {}
+    explicit Features(const Shared & s);
+
+    // Frames of audio[0, n), n_mels floats each, appended to `out`. pad_left: the
+    // stream starts here (n_fft / 2 zeros in front); otherwise audio[0, n_fft / 2)
+    // is the left context of the first frame. Returns the number of frames.
+    int compute(const float * audio, size_t n, bool pad_left, std::vector<float> & out) const;
+
+private:
+    const Params &                    p_;
+    const std::vector<float> &        fb_;     // [n_mels][n_bins]
+    std::vector<float>                window_; // [win_length]
+    std::vector<std::pair<int, int>>  swaps_;  // FFT bit reversal
+    std::vector<float>                tw_re_, tw_im_;
+    std::vector<int>                  fb_begin_, fb_end_; // nonzero span of each filter
 };
 
 // The batches of live streams have any size. The graphs run at the next of a few, 1, 2, 3, 4, 6,

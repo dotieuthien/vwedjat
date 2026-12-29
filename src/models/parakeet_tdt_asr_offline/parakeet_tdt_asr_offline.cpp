@@ -31,10 +31,10 @@
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
 #include "layers/mel.hpp"
-#include "scheduling/padded_batch.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace vwedjat {
@@ -248,43 +248,6 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
     if (device) load_weights(ml, device, s, weights);
 }
 
-void normalize_per_feature(std::vector<float> & mel, int64_t n_mels) {
-    const int64_t n = int64_t(mel.size()) / n_mels;
-    if (n < 2 || int64_t(mel.size()) != n * n_mels) {
-        throw std::logic_error("normalize_per_feature: " + std::to_string(mel.size()) + " floats are not 2 or more frames of " +
-                               std::to_string(n_mels));
-    }
-    for (int64_t m = 0; m < n_mels; ++m) {
-        double sum = 0.0;
-        for (int64_t t = 0; t < n; ++t) sum += mel[size_t(t * n_mels + m)];
-        const double mean = sum / double(n);
-        double sq = 0.0;
-        for (int64_t t = 0; t < n; ++t) {
-            const double x = mel[size_t(t * n_mels + m)] - mean;
-            sq += x * x;
-        }
-        const double scale = 1.0 / (std::sqrt(sq / double(n - 1)) + 1e-5);
-        for (int64_t t = 0; t < n; ++t) mel[size_t(t * n_mels + m)] = float((mel[size_t(t * n_mels + m)] - mean) * scale);
-    }
-}
-
-Features::Features(const Shared & s)
-    : p_(s.p),
-      log_mel_({s.p.n_fft, s.p.hop_length, s.p.win_length, s.p.n_mels, s.p.preemph, s.p.log_zero_guard, s.p.hann_periodic},
-               s.mel_fb) {}
-
-int64_t Features::compute(const std::vector<float> & pcm, std::vector<float> & mel) const {
-    mel.clear();
-    // The centered STFT gives one more frame, which starts past the last whole hop: the
-    // reference leaves it out of an utterance's length.
-    const int64_t n = int64_t(pcm.size() / p_.hop_length);
-    if (n < 2) return 0;
-    log_mel_.compute(pcm.data(), pcm.size(), /*pad_left =*/ true, mel);
-    mel.resize(size_t(n) * p_.n_mels);
-    normalize_per_feature(mel, p_.n_mels);
-    return n;
-}
-
 namespace {
 
 //
@@ -420,10 +383,20 @@ public:
 
 protected:
     void order_tail(const Request & oldest, ReadyIterator first, ReadyIterator last) const override {
-        order_by_length(oldest, first, last);
+        const auto distance = [&](const Request * r) { return std::abs(r->n_pending - oldest.n_pending); };
+        std::stable_sort(first, last, [&](const Request * a, const Request * b) { return distance(a) < distance(b); });
     }
     bool fits(const ScheduleBatch & batch, const Request & /*r*/, int64_t n) const override {
-        return fits_padded(batch, n, params(), call_units_);
+        const int64_t size = int64_t(batch.items.size());
+        int64_t longest = 0, units = 0;
+        for (const BatchItem & item : batch.items) {
+            longest = std::max(longest, item.n_units);
+            units += item.n_units;
+        }
+        const int64_t padded = std::max(longest, n) * (size + 1);
+        if (padded > params().max_batch_units) return false;
+        // real units over the cost of the call, with the request and without it
+        return double(units + n) / double(call_units_ + padded) >= double(units) / double(call_units_ + longest * size);
     }
 
 private:

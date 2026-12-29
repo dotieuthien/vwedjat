@@ -6,14 +6,13 @@
 // Log-mel front end on the CPU: pre-emphasis, centered STFT, Hann window, radix-2 FFT,
 // mel filterbank, log.
 
-#include "layers/log_mel.hpp"
+#include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #include <cmath>
 #include <stdexcept>
 #include <string>
-#include <utility>
 
-namespace vwedjat::layers {
+namespace vwedjat::nemotron_3_5_asr_streaming {
 
 namespace {
 
@@ -74,17 +73,17 @@ void fft_inplace(const std::vector<std::pair<int, int>> & swaps, const std::vect
 
 } // namespace
 
-LogMel::LogMel(const LogMelParams & p, std::vector<float> fb) : p_(p), fb_(std::move(fb)) {
+Features::Features(const Shared & s) : p_(s.p), fb_(s.mel_fb) {
     const int n_fft = int(p_.n_fft), win = int(p_.win_length), n_bins = n_fft / 2 + 1;
     if (n_fft <= 1 || (n_fft & (n_fft - 1)) != 0) {
-        throw std::runtime_error("log-mel: n_fft = " + std::to_string(n_fft) + " is not a power of 2");
+        throw std::runtime_error("nemotron-3.5-asr-streaming: n_fft = " + std::to_string(n_fft) + " is not a power of 2");
     }
     if (win <= 1 || win > n_fft || p_.hop_length == 0) {
-        throw std::runtime_error("log-mel: window " + std::to_string(win) + " samples does not fit n_fft " +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: window " + std::to_string(win) + " samples does not fit n_fft " +
                                  std::to_string(n_fft));
     }
     if (fb_.size() != size_t(n_bins) * p_.n_mels) {
-        throw std::runtime_error("log-mel: mel filterbank has " + std::to_string(fb_.size()) +
+        throw std::runtime_error("nemotron-3.5-asr-streaming: mel filterbank has " + std::to_string(fb_.size()) +
                                  " values, expected " + std::to_string(size_t(n_bins) * p_.n_mels));
     }
 
@@ -108,7 +107,7 @@ LogMel::LogMel(const LogMelParams & p, std::vector<float> fb) : p_(p), fb_(std::
     }
 }
 
-int LogMel::compute(const float * audio, size_t n, bool pad_left, std::vector<float> & out) const {
+int Features::compute(const float * audio, size_t n, bool pad_left, std::vector<float> & out) const {
     const int n_fft = int(p_.n_fft), hop = int(p_.hop_length), win = int(p_.win_length);
     const int n_bins = n_fft / 2 + 1, n_mels = int(p_.n_mels);
 
@@ -151,4 +150,4 @@ int LogMel::compute(const float * audio, size_t n, bool pad_left, std::vector<fl
     return n_frames;
 }
 
-} // namespace vwedjat::layers
+} // namespace vwedjat::nemotron_3_5_asr_streaming

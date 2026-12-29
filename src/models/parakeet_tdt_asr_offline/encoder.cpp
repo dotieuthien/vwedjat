@@ -18,8 +18,6 @@
 
 #include "core/graph.hpp"
 #include "core/model_loader.hpp"
-#include "layers/batch_norm.hpp"
-#include "layers/rel_pos.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +36,50 @@ int64_t Params::enc_frames(int64_t n_mel_frames) const {
 
 int64_t Params::sub_bins() const {
     return enc_frames(n_mels);
+}
+
+std::vector<float> rel_pos_encoding(int64_t d, int64_t max_len) {
+    // float32 throughout, as transformers' relative positional encodings
+    std::vector<float> inv_freq(size_t(d / 2));
+    for (int64_t i = 0; i < d / 2; ++i) inv_freq[size_t(i)] = 1.0f / std::pow(10000.0f, float(2 * i) / float(d));
+    std::vector<float> pe(size_t(d * (2 * max_len - 1)));
+    for (int64_t r = 0; r < 2 * max_len - 1; ++r) {
+        const float pos = float(max_len - 1 - r);
+        for (int64_t i = 0; i < d / 2; ++i) {
+            const float x = pos * inv_freq[size_t(i)];
+            pe[size_t(r * d + 2 * i)]     = std::sin(x);
+            pe[size_t(r * d + 2 * i + 1)] = std::cos(x);
+        }
+    }
+    return pe;
+}
+
+// Columns of 2 n + 1 rows, read as columns of 2 n rows, move column i down by i + 1.
+ggml_tensor * rel_shift(ggml_context * ctx, ggml_tensor * scores) {
+    const int64_t n = scores->ne[1], stride = 2 * n;
+    if (scores->ne[0] != stride + 1) {
+        throw std::logic_error("parakeet-tdt-asr-offline: rel_shift of " + std::to_string(scores->ne[0]) + " positions, expected " +
+                               std::to_string(stride + 1) + " for " + std::to_string(n) + " frames");
+    }
+    const size_t es = ggml_element_size(scores);
+    return ggml_view_3d(ctx, scores, n, n, scores->ne[2], size_t(stride) * es, scores->nb[2], size_t(n) * es);
+}
+
+BatchNormFold fold_batch_norm(const std::vector<float> & weight, const std::vector<float> & bias,
+                              const std::vector<float> & mean, const std::vector<float> & var, float eps) {
+    const size_t n = weight.size();
+    if (bias.size() != n || mean.size() != n || var.size() != n) {
+        throw std::logic_error("fold_batch_norm: " + std::to_string(n) + " weights, " + std::to_string(bias.size()) +
+                               " biases, " + std::to_string(mean.size()) + " means, " + std::to_string(var.size()) + " variances");
+    }
+    BatchNormFold f;
+    f.scale.resize(n);
+    f.shift.resize(n);
+    for (size_t j = 0; j < n; ++j) {
+        f.scale[j] = weight[j] / std::sqrt(var[j] + eps);
+        f.shift[j] = bias[j] - mean[j] * f.scale[j];
+    }
+    return f;
 }
 
 // Tensor names are the NeMo module paths, as the GGUF converter writes them; other
@@ -59,7 +101,7 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
     // computed; NVIDIA's GGUF also stores it
     // One position more at each end than an utterance of pos_emb_max frames is apart: the
     // attention scores those two as well, where the relative shift wants a row (forward()).
-    w.pos_emb   = ml.computed("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) + 1}, layers::rel_pos_encoding(d, int64_t(p.pos_emb_max) + 1));
+    w.pos_emb   = ml.computed("encoder.pos_enc.pe", {d, 2 * int64_t(p.pos_emb_max) + 1}, rel_pos_encoding(d, int64_t(p.pos_emb_max) + 1));
     ml.ignore_prefix("encoder.pos_enc.pe");
 
     const int64_t head_dim = d / p.n_head;
@@ -99,9 +141,8 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
         // torch.nn.BatchNorm1d's default
         {
             const std::string bn = pre + "conv.batch_norm.";
-            layers::BatchNormFold f = layers::fold_batch_norm(ml.read_host(bn + "weight", {d}), ml.read_host(bn + "bias", {d}),
-                                                              ml.read_host(bn + "running_mean", {d}),
-                                                              ml.read_host(bn + "running_var", {d}), 1e-5f);
+            BatchNormFold f = fold_batch_norm(ml.read_host(bn + "weight", {d}), ml.read_host(bn + "bias", {d}),
+                                              ml.read_host(bn + "running_mean", {d}), ml.read_host(bn + "running_var", {d}), 1e-5f);
             L.bn_scale = ml.computed(bn + "scale", {d}, std::move(f.scale));
             L.bn_shift = ml.computed(bn + "shift", {d}, std::move(f.shift));
             ml.ignore_prefix(bn + "num_batches_tracked"); // a training counter, in PyTorch checkpoints
@@ -310,7 +351,7 @@ void Encoder::forward(const std::vector<const std::vector<float> *> & mel, std::
             ggml_tensor * bd = ggml_mul_mat(ctx, pos, qv); // [P, T, H, B] position: row r is T - r frames back
             // heads and utterances shift alike: key j of frame i gets the score of position i - j.
             // The shifted scores stay a view, which the addition reads.
-            bd = layers::rel_shift_padded(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B), 2 * T, T, /*copy =*/ false);
+            bd = rel_shift(ctx, ggml_reshape_3d(ctx, bd, P, T, H * B));
 
             ggml_tensor * scores = ggml_add(ctx, ggml_reshape_3d(ctx, ac, T, T, H * B), bd);
             scores = ggml_scale(ctx, ggml_reshape_4d(ctx, scores, T, T, H, B), scale);

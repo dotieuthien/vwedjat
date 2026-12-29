@@ -112,10 +112,6 @@ complete (`is_ready`, `step_units`), the stream that ran longest ago first.
 Streaming ASR that runs a stream in fixed chunks through a cache has those hooks in
 `scheduling/chunked_session.hpp` (a full chunk, one a step, only chunks of the same length
 in a batch).
-A stage that computes a batch padded to its longest request has its `order_tail()` and
-`fits()` in `scheduling/padded_batch.hpp`: the requests closest in length to the oldest first,
-and one joins while the padded batch stays within `max_batch_units` and the call gives no fewer
-real units for its time. Parakeet's encoder calls them.
 
 A scheduler sees a `Request`, not the runner's state. When the shape of an item depends
 on that state, the runner groups the batch itself in `run_batch()` and runs one graph
@@ -141,8 +137,8 @@ The server sends an endpoint only to a model that declares it in `Model::capabil
 
 | Model | Pipeline | Network files |
 |---|---|---|
-| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `encoder.cpp`, `decoder.cpp` |
-| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `encoder.cpp`, `decoder.cpp` |
+| Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -152,16 +148,13 @@ also has a second model path for uploaded files, which encodes a whole file in o
 file and a live stream take the same path: one chunk per encoder call, and the caches carry the
 stream into the next.
 
-Parakeet TDT takes whole utterances: its encoder attends over all the frames of one, so a
-request runs once its audio is complete, and the server splits long uploads into chunks
-(`audio_chunking`). Requests in flight share an encoder call, padded to the longest; masks keep
-the padding out of the convolutions and the attention, so that an utterance gives what it gives
-alone. The encoder's scheduler puts requests of similar length together, the oldest waiting one
-always among them (`order_tail()`, `fits()`), so that little of a call is padding. What the
-attention scores against the relative positions does not depend on the audio: it is projected
-once at load for utterances up to the server's longest chunk and kept on the device. The TDT head predicts with each
-token how many frames it spans, and the greedy search moves on by that many; predictor and
-joint network run as one graph a round.
+Parakeet TDT processes complete utterances. The server splits long uploads with
+`audio_chunking`. The encoder starts with the oldest ready clip and tries clips of similar
+length first. Its `fits()` hook limits padded audio to 240 seconds per batch and rejects
+additions that reduce estimated throughput. Masks exclude padding from convolution and
+attention. The encoder projects relative position embeddings once at load for clips up
+to the server's chunk limit. Each TDT search round runs the predictor and joint network
+in one graph and uses the predicted duration to advance through the audio.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -198,10 +191,8 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
-  layers/                     blocks shared by models: mel filterbank, log-mel front end, relative
-                              positions of a conformer's attention, LSTM cell, BatchNorm folded at load
-  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, and
-                              the rules models share: chunked_session.hpp, padded_batch.hpp
+  layers/                     blocks shared by models: mel filterbank
+  scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
