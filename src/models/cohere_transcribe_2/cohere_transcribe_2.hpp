@@ -147,7 +147,7 @@ public:
     // gives alone up to rounding; empty for an empty fbank[i]
     void forward(const std::vector<std::vector<float>> & fbank, std::vector<std::vector<float>> & out);
 
-    // when set: "subsampled", "layer.<l>" and "projected" of the next forwards, padded frames included
+    // when set: "subsampled", "layer.<l>" and "projected" of the next forwards, the utterances one after the other
     Trace * trace = nullptr;
 
 private:

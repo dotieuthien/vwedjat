@@ -25,6 +25,10 @@ namespace vwedjat::cohere_transcribe_2 {
 
 namespace {
 
+// Frames that go through a feed-forward together. Its activations are three times as wide as
+// the others: those of this many fit the last-level cache of a GPU (72 MB on an RTX 4090), those
+// of a whole batch do not, and every operation on them then waits for the memory.
+constexpr int64_t kFeedForwardFrames = 1024, kFeedForwardParts = 4; // at least so many frames, at most so many parts
 constexpr float kBatchNormEps = 1e-5f; // torch.nn.BatchNorm1d's default, not in config.json
 
 // row `layer` of a tensor that holds one of every layer
@@ -125,8 +129,8 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
 }
 
 // Each output equals that of its utterance alone, because every op that mixes frames sees
-// only the utterance's own: the convolutions read zeros past its end, the padding they have
-// alone, and attention masks the keys past it.
+// only the utterance's own: the subsampling runs on it alone, the convolutions of the layers read
+// zeros past its end, the padding they have alone, and attention masks the keys past it.
 void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector<std::vector<float>> & out) {
     metrics::Span span("encoder");
     const Params & p = s_.p;
@@ -135,7 +139,6 @@ void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector
 
     std::vector<size_t>  run;  // the utterances that have frames
     std::vector<int64_t> n;    // their mel frames
-    int64_t N = 0;
     for (size_t i = 0; i < fbank.size(); ++i) {
         if (fbank[i].empty()) continue;
         if (fbank[i].size() % p.n_mels != 0) {
@@ -144,13 +147,19 @@ void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector
         }
         run.push_back(i);
         n.push_back(int64_t(fbank[i].size() / p.n_mels));
-        N = std::max(N, n.back());
     }
     if (run.empty()) return;
     const int64_t B = int64_t(run.size()), d = p.enc_embd, H = p.enc_heads, dk = d / H, K = p.conv_kernel, C = p.sub_channels;
-    const bool padded = std::any_of(n.begin(), n.end(), [&](int64_t f) { return f != N; });
 
-    ggml_context * ctx = gr_.begin();
+    int64_t P = 0; // the frames of all of them after the subsampling
+    for (const int64_t f : n) P += Params::encoder_frames(f);
+    const int64_t ff_frames = std::max(kFeedForwardFrames, (P + kFeedForwardParts - 1) / kFeedForwardParts);
+    // room for every tensor of the graph: ggml aborts past the limit
+    const size_t max_nodes = 256 + 32 * size_t(B) + size_t(p.enc_layers) * (72 + 32 * size_t((P + ff_frames - 1) / ff_frames));
+    if (max_nodes > GraphRunner::kMaxNodes) {
+        throw std::runtime_error("cohere-transcribe-2: " + std::to_string(B) + " utterances are too many for one batch of the encoder");
+    }
+    ggml_context * ctx = gr_.begin(0, max_nodes);
     std::vector<std::pair<ggml_tensor *, std::vector<float>>> inputs;
     const auto input = [&](ggml_tensor * t, std::vector<float> data) {
         ggml_set_input(t);
@@ -163,72 +172,95 @@ void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector
         ggml_set_output(t);
         traced.emplace_back(name, t);
     };
-    // the frames of each utterance after `halvings` convolutions of stride 2
-    const auto lengths = [&](int halvings) {
-        std::vector<int64_t> len = n;
-        for (int64_t & l : len) {
-            for (int i = 0; i < halvings; ++i) l = (l + 1) / 2;
-        }
-        return len;
-    };
-    // x [bins, T, C, B] with zeros past the end of each utterance
-    const auto mask_frames = [&](ggml_tensor * x, int halvings) {
-        if (!padded) return x;
-        const std::vector<int64_t> len = lengths(halvings);
-        const int64_t T = x->ne[1];
-        std::vector<float> m(size_t(T * B), 0.0f);
-        for (int64_t b = 0; b < B; ++b) std::fill_n(m.begin() + b * T, len[size_t(b)], 1.0f);
-        return ggml_mul(ctx, x, input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, T, 1, B), std::move(m)));
-    };
     const auto channel_bias = [&](ggml_tensor * x, ggml_tensor * b) { return ggml_add(ctx, x, ggml_reshape_3d(ctx, b, 1, 1, C)); };
 
-    std::vector<float> mel(size_t(p.n_mels * N * B), 0.0f);
-    for (int64_t b = 0; b < B; ++b) std::copy(fbank[run[size_t(b)]].begin(), fbank[run[size_t(b)]].end(), mel.begin() + b * N * p.n_mels);
-    ggml_tensor * x = input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, p.n_mels, N, 1, B), std::move(mel));
+    // Subsampling, an utterance at a time: alone it has no padding to keep out of the
+    // convolutions, and its activations, 32 times as large as those of the layers, stay in the
+    // last-level cache of a GPU.
+    std::vector<float>         mel;
+    std::vector<int64_t>       len;   // encoder frames of each
+    std::vector<ggml_tensor *> parts; // [d, len]
+    for (const size_t i : run) mel.insert(mel.end(), fbank[i].begin(), fbank[i].end());
+    ggml_tensor * all_mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_mels, int64_t(mel.size()) / p.n_mels);
+    input(all_mel, std::move(mel));
+    size_t at = 0;
+    for (const int64_t f : n) {
+        ggml_tensor * x = ggml_view_4d(ctx, all_mel, p.n_mels, f, 1, 1, all_mel->nb[1], size_t(f) * all_mel->nb[1], size_t(f) * all_mel->nb[1], at);
+        at += size_t(f) * all_mel->nb[1];
+        x = ggml_silu(ctx, channel_bias(ggml_conv_2d_direct(ctx, w.sub_w[0], x, 2, 2, 1, 1, 1, 1), w.sub_b[0]));
+        for (int i = 1; i <= 2; ++i) {
+            const int dw = 2 * i - 1, pw = 2 * i;
+            x = channel_bias(ggml_conv_2d_dw_direct(ctx, w.sub_w[dw], x, 2, 2, 1, 1, 1, 1), w.sub_b[dw]);
+            x = ggml_silu(ctx, channel_bias(ggml_conv_2d_direct(ctx, w.sub_w[pw], x, 1, 1, 0, 0, 1, 1), w.sub_b[pw]));
+        }
+        len.push_back(x->ne[1]);
+        if (len.back() != Params::encoder_frames(f)) {
+            throw std::logic_error("cohere-transcribe-2: subsampling gave " + std::to_string(len.back()) + " frames, expected " +
+                                   std::to_string(Params::encoder_frames(f)));
+        }
+        x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3)); // [bins, C, len]: the bin innermost
+        parts.push_back(linear(ctx, ggml_reshape_2d(ctx, x, x->ne[0] * C, len.back()), w.sub_out_w, w.sub_out_b));
+    }
+    while (parts.size() > 1) { // neighbours first: each frame is copied log2(B) times
+        std::vector<ggml_tensor *> joined;
+        for (size_t i = 0; i < parts.size(); i += 2) joined.push_back(i + 1 < parts.size() ? ggml_concat(ctx, parts[i], parts[i + 1], 1) : parts[i]);
+        parts = std::move(joined);
+    }
 
-    // subsampling
-    x = ggml_silu(ctx, channel_bias(ggml_conv_2d_direct(ctx, w.sub_w[0], x, 2, 2, 1, 1, 1, 1), w.sub_b[0]));
-    for (int i = 1; i <= 2; ++i) {
-        const int dw = 2 * i - 1, pw = 2 * i;
-        x = channel_bias(ggml_conv_2d_dw_direct(ctx, w.sub_w[dw], mask_frames(x, i), 2, 2, 1, 1, 1, 1), w.sub_b[dw]);
-        x = ggml_silu(ctx, channel_bias(ggml_conv_2d_direct(ctx, w.sub_w[pw], x, 1, 1, 0, 0, 1, 1), w.sub_b[pw]));
-    }
-    const int64_t T = x->ne[1];
-    if (T != Params::encoder_frames(N)) {
-        throw std::logic_error("cohere-transcribe-2: subsampling gave " + std::to_string(T) + " frames, expected " +
-                               std::to_string(Params::encoder_frames(N)));
-    }
-    x = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3)); // [bins, C, T, B]: the bin innermost
-    x = linear(ctx, ggml_reshape_3d(ctx, x, x->ne[0] * C, T, B), w.sub_out_w, w.sub_out_b);
+    // The layers keep the frames of all utterances one after the other, x [d, P]: one large
+    // product with the weights, without padding. Attention and the convolution see an utterance
+    // at a time, [.., T, B]: `padded` takes the frames there and `packed` back.
+    ggml_tensor * x = parts.front();
     tap("subsampled", x);
-
-    const std::vector<int64_t> len = lengths(3);
+    const int64_t T = *std::max_element(len.begin(), len.end()), TB = T * B;
+    const bool equal = P == TB;
     ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_set_input(pos);
-    ggml_tensor * frames = nullptr, * keys = nullptr; // [1, T, B] 1 or 0; [T, T, 1, B] 0 or -inf
-    if (padded) {
-        std::vector<float> f(size_t(T * B), 0.0f), k(size_t(T * B), -INFINITY);
+    ggml_tensor * to_padded = nullptr, * to_packed = nullptr; // the frame that each one is, any for padding
+    ggml_tensor * frames = nullptr, * keys = nullptr;         // [1, T * B] 1 or 0; [T, T, 1, B] 0 or -inf
+    std::vector<int32_t> padded_ids(equal ? 0 : size_t(TB), 0), packed_ids;
+    if (!equal) {
+        std::vector<float> f(size_t(TB), 0.0f), k(size_t(TB), -INFINITY);
         for (int64_t b = 0; b < B; ++b) {
-            std::fill_n(f.begin() + b * T, len[size_t(b)], 1.0f);
-            std::fill_n(k.begin() + b * T, len[size_t(b)], 0.0f);
+            for (int64_t t = 0; t < len[size_t(b)]; ++t) {
+                const size_t i = size_t(b * T + t);
+                padded_ids[i] = int32_t(packed_ids.size());
+                packed_ids.push_back(int32_t(i));
+                f[i] = 1.0f;
+                k[i] = 0.0f;
+            }
         }
-        frames = input(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, T, B), std::move(f));
+        to_padded = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, TB);
+        to_packed = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P);
+        for (ggml_tensor * t : {to_padded, to_packed}) ggml_set_input(t);
+        frames = input(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, TB), std::move(f));
         keys   = ggml_repeat_4d(ctx, input(ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, 1, 1, B), std::move(k)), T, T, 1, B);
     }
+    const auto padded = [&](ggml_tensor * t) { return equal ? t : ggml_get_rows(ctx, t, to_padded); };
+    const auto packed = [&](ggml_tensor * t) { return equal ? t : ggml_get_rows(ctx, t, to_packed); };
 
     for (uint32_t l = 0; l < p.enc_layers; ++l) {
         const EncoderLayerWeights & Lw = w.layers[l];
         const auto row = [&](ggml_tensor * t) { return of_layer(ctx, t, l); };
         const auto feed_forward = [&](int f) { // half a step
-            ggml_tensor * h    = rms_norm(ctx, x, row(w.ff_norm[f]), p.enc_eps);
-            ggml_tensor * gate = ggml_silu(ctx, linear(ctx, h, Lw.ff[f].gate, row(w.gate_b[f])));
-            h = linear(ctx, ggml_mul(ctx, gate, linear(ctx, h, Lw.ff[f].up, row(w.up_b[f]))), Lw.ff[f].down, row(w.down_b[f]));
-            return ggml_add(ctx, x, ggml_scale(ctx, h, 0.5f));
+            ggml_tensor * norm = row(w.ff_norm[f]), * gate_b = row(w.gate_b[f]), * up_b = row(w.up_b[f]), * down_b = row(w.down_b[f]);
+            ggml_tensor * out_x = nullptr;
+            for (int64_t t = 0; t < P; t += ff_frames) {
+                const int64_t n_frames = std::min(ff_frames, P - t);
+                ggml_tensor * part = n_frames == P ? x : ggml_view_2d(ctx, x, d, n_frames, x->nb[1], size_t(t) * x->nb[1]);
+                ggml_tensor * h    = rms_norm(ctx, part, norm, p.enc_eps);
+                ggml_tensor * gate = linear(ctx, h, Lw.ff[f].gate, gate_b);
+                h = ggml_swiglu_split(ctx, gate, linear(ctx, h, Lw.ff[f].up, up_b)); // silu(gate) * up
+                h = linear(ctx, h, Lw.ff[f].down, down_b);
+                h = ggml_add(ctx, part, ggml_scale(ctx, h, 0.5f));
+                out_x = out_x ? ggml_concat(ctx, out_x, h, 1) : h;
+            }
+            return out_x;
         };
         x = feed_forward(0);
 
         { // self-attention; queries and keys are normalized before the rotation
-            ggml_tensor * h = rms_norm(ctx, x, row(w.att_norm), p.enc_eps);
+            ggml_tensor * h = padded(rms_norm(ctx, x, row(w.att_norm), p.enc_eps));
             const auto heads = [&](ggml_tensor * weight) { return ggml_reshape_4d(ctx, ggml_mul_mat(ctx, weight, h), dk, H, T, B); };
             const auto rotate = [&](ggml_tensor * t, ggml_tensor * norm) {
                 t = ggml_rope_ext(ctx, rms_norm(ctx, t, row(norm), p.enc_eps), pos, nullptr, int(dk), GGML_ROPE_TYPE_NEOX, 0,
@@ -239,20 +271,20 @@ void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector
             ggml_tensor * v = ggml_cont(ctx, ggml_permute(ctx, heads(Lw.v), 1, 2, 0, 3)); // [T, dk, H, B]
             ggml_tensor * attn = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), keys, 1.0f / std::sqrt(float(dk)), 0.0f);
             h = ggml_cont(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, v, attn), 0, 2, 1, 3)); // [dk, H, T, B]
-            x = ggml_add(ctx, x, linear(ctx, ggml_reshape_3d(ctx, h, d, T, B), Lw.o, row(w.o_b)));
+            x = ggml_add(ctx, x, linear(ctx, packed(ggml_reshape_2d(ctx, h, d, TB)), Lw.o, row(w.o_b)));
         }
 
         { // convolution module
-            ggml_tensor * h = linear(ctx, rms_norm(ctx, x, row(w.conv_norm), p.enc_eps), Lw.pw1, row(w.pw1_b)); // [2d, T, B]
-            const auto half = [&](int64_t i) { return ggml_cont(ctx, ggml_view_3d(ctx, h, d, T, B, h->nb[1], h->nb[2], size_t(i * d) * h->nb[0])); };
-            h = ggml_mul(ctx, half(0), ggml_sigmoid(ctx, half(1)));
+            ggml_tensor * h = linear(ctx, rms_norm(ctx, x, row(w.conv_norm), p.enc_eps), Lw.pw1, row(w.pw1_b)); // [2d, P]
+            const auto half = [&](int64_t i) { return ggml_view_2d(ctx, h, d, P, h->nb[1], size_t(i * d) * h->nb[0]); };
+            h = padded(ggml_mul(ctx, half(0), ggml_sigmoid(ctx, half(1))));
             if (frames) h = ggml_mul(ctx, h, frames);
             // as a 2D depthwise convolution of height 1: [T, 1, d, B]
-            h = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_permute(ctx, h, 1, 0, 2, 3)), T, 1, d, B);
+            h = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, h, d, T, B), 1, 0, 2, 3)), T, 1, d, B);
             ggml_tensor * kernel = ggml_reshape_4d(ctx, row(w.dw_w), K, 1, 1, d);
             h = ggml_conv_2d_dw_direct(ctx, kernel, h, 1, 1, int(K / 2), 0, 1, 1);
             h = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, h, T, d, B), 1, 0, 2, 3)); // [d, T, B]
-            h = ggml_silu(ctx, ggml_add(ctx, h, row(w.dw_b)));
+            h = ggml_silu(ctx, ggml_add(ctx, packed(ggml_reshape_2d(ctx, h, d, TB)), row(w.dw_b)));
             x = ggml_add(ctx, x, linear(ctx, h, Lw.pw2, row(w.pw2_b)));
         }
 
@@ -269,12 +301,18 @@ void Encoder::forward(const std::vector<std::vector<float>> & fbank, std::vector
     std::vector<int32_t> positions(static_cast<size_t>(T));
     for (int64_t t = 0; t < T; ++t) positions[size_t(t)] = int32_t(t);
     ggml_backend_tensor_set(pos, positions.data(), 0, ggml_nbytes(pos));
+    if (!equal) {
+        ggml_backend_tensor_set(to_padded, padded_ids.data(), 0, ggml_nbytes(to_padded));
+        ggml_backend_tensor_set(to_packed, packed_ids.data(), 0, ggml_nbytes(to_packed));
+    }
     gr_.compute(gf);
 
+    size_t done = 0;
     for (int64_t b = 0; b < B; ++b) {
         std::vector<float> & o = out[run[size_t(b)]];
         o.resize(size_t(len[size_t(b)] * int64_t(p.dec_embd)));
-        ggml_backend_tensor_get(x, o.data(), size_t(b) * x->nb[2], o.size() * sizeof(float));
+        ggml_backend_tensor_get(x, o.data(), done, o.size() * sizeof(float));
+        done += o.size() * sizeof(float);
     }
     for (const auto & [name, t] : traced) {
         std::vector<float> & o = (*trace)[name];
