@@ -260,6 +260,7 @@ static void test_voice_files(const fs::path & dir) {
         CHECK(files() == std::vector<std::string>{"voice-mai.safetensors"});
         std::ifstream in(path, std::ios::binary);
         const SafetensorsHeader h = read_safetensors_header(in, "voice");
+        in.close(); // Windows does not replace a file that is open
         CHECK(h.tensors.at("audio") == json({{"dtype", "F32"}, {"shape", {32000}}, {"data_offsets", {0, 128000}}}));
         CHECK(h.data_start % 8 == 0 && fs::file_size(path) == h.data_start + 128000);
         const json & m = h.tensors.at("__metadata__");
