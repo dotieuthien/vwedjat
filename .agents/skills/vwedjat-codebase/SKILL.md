@@ -9,13 +9,7 @@ Use this guide for implementation. For architectural decisions or a design revie
 
 ## Start with the repository
 
-Read [AGENTS.md](../../../AGENTS.md) for the build, contribution rules and known pitfalls. Consult [system design](../../../docs/README.md) and [model integration](../../../docs/model-integration.md) for the relevant runtime, model or scheduler recipe. Check the branch and working diff before editing. Preserve unrelated work. Ask before publishing or starting paid infrastructure when authorization is missing.
-
-## Adding a model
-
-Keep shared core changes out of model PRs. If the model needs a runtime extension, submit it in a separate PR and link it as a dependency.
-
-Before writing code, follow the [model integration workflow](references/adding-a-model.md). Identify the smallest end-to-end path, any missing runtime support and how to verify it against the reference. Use the same workflow when extending a partial port.
+Read [AGENTS.md](../../../AGENTS.md) for the build, contribution rules and known pitfalls. Consult [development.md](../../../docs/development.md) for the relevant runtime, model or scheduler recipe. Check the branch and working diff before editing. Preserve unrelated work. Ask before publishing or starting paid infrastructure when authorization is missing.
 
 ## Where to change code
 

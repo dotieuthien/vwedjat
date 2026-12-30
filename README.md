@@ -70,7 +70,7 @@ curl -fsS http://localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 - [Server API](https://dotieuthien.github.io/vwedjat/docs/server/) · File uploads and realtime WebSockets
 - [Benchmarking](https://dotieuthien.github.io/vwedjat/docs/benchmarking/) · Streaming, burst and sustained loads
 - [Metrics and tracing](https://dotieuthien.github.io/vwedjat/docs/monitoring/) · Prometheus, Grafana and Perfetto
-- [System design](docs/README.md) · [Adding a model](docs/model-integration.md) · [Contributing](CONTRIBUTING.md)
+- [Developer guide](docs/development.md) · Architecture and adding a model
 
 ## License
 

@@ -1,9 +1,9 @@
 # Agent guide
 
-[System design](docs/README.md) describes the runtime and component contracts.
-For new models and scheduler changes, follow [Model integration](docs/model-integration.md).
-[Contributing](CONTRIBUTING.md) covers layout, benchmarks and release procedures.
-Keep the project README focused on building and running vwedjat.
+Instructions for coding agents (and a short checklist for humans). `docs/development.md`
+is the source of truth for the layout, the runtime ("How it works") and the recipes
+("Add a model", "Customize a scheduler"); read the parts you touch rather than relying on this
+summary. `README.md` is for users: keep it to what they need to build and run.
 
 ## Repository skills
 
@@ -80,7 +80,7 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 
 ## Models and weights
 
-- A model lives in `src/models/<name>/`; [Add a model](docs/model-integration.md#add-a-model) has the steps.
+- A model lives in `src/models/<name>/`; `docs/development.md` "Add a model" has the steps.
 - hparams are `Key{"gguf.key", "config.json.path"}` constants in `<name>.cpp`. For a format
   we define (CosyVoice3), those keys and the tensor names are the contract the converter
   must write.
