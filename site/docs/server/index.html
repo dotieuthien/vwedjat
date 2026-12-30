@@ -87,8 +87,12 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         <code>unsupported_event</code>, <code>invalid_audio</code>) leaves the session open; a server error ends it.
         <code>session.update</code> is answered with the session as it is. It sets the language of the audio
         (<code>session.audio.input.transcription.language</code>), which is passed to the model with the request;
-        once audio has been sent the language cannot change (<code>cannot_update_language</code>). No model
-        applies the language yet, nor the prompt: Nemotron detects the language itself.</p>
+        once audio has been sent the language cannot change (<code>cannot_update_language</code>). A language
+        the model does not have is refused (<code>invalid_value</code>), here and as the <code>language</code>
+        field of <code>/v1/audio/transcriptions</code>. Nemotron takes the names of its checkpoint
+        (<code>en-US</code>, <code>vi-VN</code>, <code>auto</code>) and a language without its region
+        (<code>vi</code>) where that names one of them; without a language it detects it. The session's
+        <code>prompt</code> is not read yet.</p>
 
       <h2>Text to speech</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \
