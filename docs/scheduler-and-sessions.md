@@ -75,7 +75,7 @@ capability, return an error. When it omits the name, choose a compatible default
 | POST `/v1/audio/transcriptions` | Complete file | Final transcript | Submit a closed request |
 | Same endpoint with form field `stream=true` | Complete file | SSE deltas and final transcript | Same submission, stream available results |
 | WebSocket `/v1/realtime` | Audio appended over time | Partial and final results per turn | Open a session, append, commit turns, close |
-| POST `/v1/audio/speech` | Text | Audio | Submit to the TTS pipeline |
+| POST `/v1/audio/speech` | Text | Audio, complete, streamed or as SSE | Submit to the TTS pipeline |
 
 Long uploads may still be split into independent requests according to
 `PipelineConfig::audio_chunking`. That split is separate from the internal

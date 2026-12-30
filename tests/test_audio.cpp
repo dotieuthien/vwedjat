@@ -39,6 +39,12 @@ int main() {
     }
     CHECK(threw);
 
+    // a WAV sent before its length is known: the same header but for the two sizes
+    const std::string head = wav_stream_header(24000), unknown(4, char(0xff));
+    CHECK(head.size() == 44);
+    CHECK(head.substr(4, 4) == unknown && head.substr(40, 4) == unknown);
+    CHECK(head.substr(0, 4) == wav.substr(0, 4) && head.substr(8, 32) == wav.substr(8, 32));
+
     // raw PCM16 and base64, as the realtime API receives audio
     const std::vector<float> pcm = decode_pcm16(std::string("\x00\x80\xff\x7f\x00\x00", 6));
     CHECK(pcm.size() == 3 && pcm[0] == -1.0f && pcm[1] == 32767.0f / 32768.0f && pcm[2] == 0.0f);
@@ -48,6 +54,8 @@ int main() {
     CHECK(threw);
     CHECK(decode_base64("aGVsbG8gd29ybGQ=") == "hello world");
     CHECK(decode_base64("aGVsbG8gd29ybGQ") == "hello world"); // padding is optional
+    CHECK(encode_base64("") == "" && encode_base64("f") == "Zg==" && encode_base64("fo") == "Zm8=" && encode_base64("foo") == "Zm9v");
+    CHECK(encode_base64("\xff\xef") == "/+8=");
     CHECK(decode_base64("_-8=") == "\xff\xef");              // URL-safe alphabet
     threw = false;
     try { decode_base64("aGV*"); } catch (const std::runtime_error &) { threw = true; }

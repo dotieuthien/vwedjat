@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -17,6 +18,9 @@ namespace vwedjat::serve {
 //   400 invalid_request   a field is missing or invalid
 //   400 invalid_audio     not a WAV file, a format or sample rate the model does not take
 //   400 audio_too_long    past the model's limit
+//   400 input_too_long    the text to speak is past kMaxSpeechInput
+//   400 voice_not_found   the model has no such voice
+//   400 unsupported_parameter  the server, or the model, does not have this field
 //   404 model_not_found   no loaded model serves this endpoint
 //   404 not_found         no such route
 //   501 not_implemented   the model's code for it is not written yet
@@ -34,15 +38,25 @@ struct ProtocolError : std::runtime_error {
     std::string param; // empty: none
 };
 
-// POST /v1/audio/speech, JSON body
+constexpr int kMaxSpeechInput = 4096; // characters (Unicode code points), as OpenAI's
+
+// POST /v1/audio/speech, JSON body. No field is ignored: one that asks for something this
+// server or the model does not do is an error, so that a client never gets another voice
+// or another setting than it asked for.
 struct CreateSpeechRequest {
     std::string model;
     std::string input;
-    std::string voice;                    // TODO: speaker prompt
+    std::string voice;                    // a string or {"id": string}; empty or "default": the model's default
     std::string response_format = "wav";  // wav | pcm
-    bool        stream          = false;  // raw 16-bit PCM chunks while they are generated
+    bool        stream          = false;  // send the audio while it is generated
+    bool        sse             = false;  // stream_format "sse": as speech.audio.* events; implies stream
+    std::map<std::string, std::string> params; // the sampling fields given (SpeechSupport::parameters), as OmniRequest takes them
 
     static CreateSpeechRequest from_json(const std::string & body);
+
+    // Refuses what the model does not support, then adds the voice to `params` unless it
+    // is the default. `name`: the served name, for the messages.
+    void resolve(const std::string & name, const SpeechSupport & support);
 };
 
 // POST /v1/audio/transcriptions, multipart form
@@ -55,6 +69,9 @@ struct SpeechToTextForm {
 
     void validate() const;
 };
+
+// GET /v1/audio/voices
+nlohmann::json voice_list(const std::string & name, const SpeechSupport & support);
 
 // GET /v1/models, GET /model_info
 nlohmann::json model_card(const std::string & name, const Model & model);

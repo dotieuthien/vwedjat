@@ -61,7 +61,9 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
-  its own stages), which becomes the next stage's input.
+  its own stages), which becomes the next stage's input. Its parameters
+  (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
+  them from the items of its batches (`BatchItem::params`, `param()`).
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
@@ -278,7 +280,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
-       that decodes audio as it comes). An ASR model that takes whole utterances enables
+       that decodes audio as it comes). A TTS model lists its voices and the sampling
+       parameters its runners read in `speech_support()`: the server refuses any other.
+       An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;
      - `load_<name>()` at the end.

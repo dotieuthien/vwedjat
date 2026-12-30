@@ -43,6 +43,14 @@ struct ModelCapabilities {
 // the names of those it declares, in this order: {"transcription", "realtime"}
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
 
+// What a client may ask of a model that serves speech. The server refuses the rest before
+// the request enters the pipeline, so a model lists only what its runners read from
+// OmniRequest::params, where each has the name it has here.
+struct SpeechSupport {
+    std::vector<std::string> voices;     // values of "voice"; the first is the default, used when "voice" is absent
+    std::vector<std::string> parameters; // of "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens"
+};
+
 // Every model implements this. Implementations live in src/models/<name>/:
 //   <name>.cpp  hparams, pipeline_config(), one ModelRunner per stage, load_<name>()
 //   <name>.hpp  Params and the model's networks
@@ -66,6 +74,9 @@ public:
     // The scheduler of one stage: the model's own subclass of the core scheduler
     // stage.scheduler names, named <Model><Stage><Core> (schedulers.hpp).
     virtual std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const = 0;
+
+    // for a model with the speech capability; by default one unnamed voice and no parameters
+    virtual SpeechSupport speech_support() const { return {}; }
 };
 
 struct LoadOptions {

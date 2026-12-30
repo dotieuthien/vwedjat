@@ -7,6 +7,7 @@
 //   GET  /model_info
 //   POST /v1/audio/transcriptions
 //   POST /v1/audio/speech
+//   GET  /v1/audio/voices
 //   GET  /metrics                    (with enable_metrics)
 //   GET  /openapi.json, GET /docs    OpenAPI description, Swagger UI
 

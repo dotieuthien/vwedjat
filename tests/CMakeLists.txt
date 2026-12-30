@@ -69,6 +69,11 @@ if (TARGET vwedjat_serve) # server-side code: WAV
     target_include_directories(test_errors PRIVATE ${PROJECT_SOURCE_DIR}/src)
     add_test(NAME test_errors COMMAND test_errors)
 
+    add_executable(test_speech test_speech.cpp)
+    target_link_libraries(test_speech PRIVATE vwedjat_serve httplib::httplib nlohmann_json::nlohmann_json)
+    target_include_directories(test_speech PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    add_test(NAME test_speech COMMAND test_speech)
+
     add_executable(test_openapi test_openapi.cpp)
     target_link_libraries(test_openapi PRIVATE vwedjat_serve nlohmann_json::nlohmann_json)
     target_include_directories(test_openapi PRIVATE ${PROJECT_SOURCE_DIR}/src)
