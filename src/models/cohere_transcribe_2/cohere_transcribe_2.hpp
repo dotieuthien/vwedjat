@@ -194,6 +194,7 @@ public:
 private:
     struct Graph { // of a step, run again by those of the same shape
         int64_t       n = 0, B = 0, text = 0, audio = 0; // tokens, items, positions read of the two caches
+        bool          in_place = false;                  // item b is slot b, its caches are read where they lie
         uint64_t      used   = 0;                        // the last call that ran it
         ggml_cgraph * gf     = nullptr;
         ggml_tensor * tokens = nullptr, * pos = nullptr;
@@ -201,7 +202,7 @@ private:
         KVWriteRows   next;
         ggml_tensor * self_mask = nullptr, * cross_mask = nullptr, * logits = nullptr, * best = nullptr;
     };
-    Graph & graph(int64_t n, int64_t B, int64_t text, int64_t audio);
+    Graph & graph(int64_t n, int64_t B, int64_t text, int64_t audio, bool in_place);
 
     const Shared &           s_;
     GraphRunner &            gr_;
