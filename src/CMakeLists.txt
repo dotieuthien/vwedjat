@@ -16,6 +16,7 @@ add_library(vwedjat STATIC
     scheduling/session_scheduler.cpp
     scheduling/streaming_vocoder_scheduler.cpp
     scheduling/omni_scheduler.cpp
+    scheduling/speaker_cache.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp
@@ -66,7 +67,10 @@ if (VWEDJAT_BUILD_SERVER)
         serve/audio.cpp
         serve/audio_encoder.cpp
         serve/resampler.cpp
-        serve/voice_store.cpp
+        serve/sha256.cpp
+        serve/speaker_sample_store.cpp
+        serve/speech_service.cpp
+        serve/served_model.cpp
         serve/model_source.cpp
         serve/transcription_chunking.cpp
         serve/admission.cpp

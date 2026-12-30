@@ -36,6 +36,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/speech_service`, `serve/speaker_sample_store` | `SpeechService`, `SpeakerSampleStore` | What the speech endpoints share: a request becomes an `OmniRequest`, checked against the model and with its speaker; the voices clients upload |
 | `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
@@ -181,7 +182,7 @@ src/
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
-  serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
+  serve/                      launcher, openai_api, protocol, speech_service, audio (WAV), model_source (Hugging Face
                               downloads), webui/index.html (the page at GET /, embedded by
                               cmake/embed.cmake)   (library vwedjat_serve)
   models/
@@ -282,8 +283,10 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
        that decodes audio as it comes). A TTS model lists its voices, the
        parameters its runners read and its languages in `speech_support()`: the server refuses any
-       other. One with `voice_cloning` reads the speaker's recording from `BatchItem::speaker`, and may
-       keep what it computes from it under `SpeakerReference::id`.
+       other. One with `voice_cloning` reads the speaker's recording from `BatchItem::speaker`, and
+       keeps what it computes from it in `speaker_artifact_cache()` (`scheduling/speaker_cache.hpp`),
+       under `SpeakerReference::id`: deleting an uploaded voice clears it there. The `speech_reference_*`
+       fields say what the model needs, so the server refuses the rest before a batch is made.
        An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;

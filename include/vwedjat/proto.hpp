@@ -35,7 +35,7 @@ struct SpeakerReference {
     std::vector<float> pcm;  // mono, at the model's sample rate
     std::string        text; // what the recording says; empty: not known
     // The same id is the same recording and text, so a runner may keep what it computed
-    // from it for later requests; empty: a recording of this request only.
+    // from it for later requests (scheduling/speaker_cache.hpp). Empty: nothing is kept.
     std::string        id;
 };
 

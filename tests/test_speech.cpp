@@ -208,7 +208,8 @@ int main() {
         const json info = json::parse(cli.Get("/model_info")->body).at("models");
         CHECK(info.at(1).at("speech") == json({{"voices", {"lan", "minh"}}, {"default_voice", "lan"},
                                                {"parameters", {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}},
-                                               {"languages", {"vi", "en-US"}}, {"voice_cloning", false}}));
+                                               {"languages", {"vi", "en-US"}}, {"voice_cloning", false}, {"speech_reference_required", false},
+                                               {"speech_reference_text_required", false}, {"speech_reference_text_excludes_instructions", false}}));
     }
 
     app.stop();

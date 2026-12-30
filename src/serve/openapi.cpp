@@ -102,7 +102,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"instructions", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "The style of the delivery"}}},
                 {"language", {{"type", "string"}, {"description", "BCP 47 (vi, en-US), of those /model_info lists"}}},
                 {"sample_rate", {{"type", "integer"}, {"description", "8000, 16000, 24000, 48000 or the model's"}}},
-                {"ref_audio", {{"type", "string"}, {"description", "A recording of the speaker to sound like, for a model with voice_cloning: a WAV of 3 to 30 s as a data URL (data:audio/wav;base64,...)"}}},
+                {"ref_audio", {{"type", "string"}, {"description", "A recording of the speaker to sound like, for a model with voice_cloning: a WAV of 1 to 30 s as a data URL (data:audio/wav;base64,...)"}}},
                 {"ref_text", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "What ref_audio says"}}},
             }},
         }}}}}}}},
@@ -118,7 +118,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     };
     speech["responses"].update(error_responses());
 
-    json voices = get("List voices", "The voices of a TTS model; default_voice is the one a request without a voice gets.",
+    json voices = get("List voices", "The voices of a TTS model; the uploaded ones too, with their details in "
+                      "uploaded_voices. default_voice is the one a request without a voice gets; null: the model needs one.",
                       {{"description", "Voices"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}});
     voices["get"]["parameters"] = json::array({{
         {"name", "model"}, {"in", "query"}, {"required", false},
@@ -137,7 +138,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
             {"required", {"name", "audio_sample", "consent"}},
             {"properties", {
                 {"name", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_-]{1,64}$"}}},
-                {"audio_sample", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 3 to 30 s, up to 10 MiB"}}},
+                {"audio_sample", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 1 to 30 s, up to 10 MiB"}}},
                 {"consent", {{"type", "string"}, {"description", "How the speaker agreed to this use; kept with the voice, not checked"}}},
                 {"ref_text", {{"type", "string"}, {"description", "What the recording says"}}},
             }},

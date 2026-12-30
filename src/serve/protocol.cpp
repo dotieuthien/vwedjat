@@ -1,6 +1,7 @@
 #include "serve/protocol.hpp"
 
 #include "serve/audio_encoder.hpp"
+#include "serve/speaker_sample_store.hpp"
 
 #include <vwedjat/schedulers.hpp>
 
@@ -73,16 +74,10 @@ void check_length(const char * param, const std::string & text) {
 // The entry of `languages` that serves this one: itself, case ignored, or the language
 // without a region ("vi" for "vi-VN"). Null when there is none.
 const std::string * find_language(const std::vector<std::string> & languages, const std::string & wanted) {
-    auto lower = [](std::string s) {
-        for (char & c : s) {
-            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-        }
-        return s;
-    };
-    const std::string whole = lower(wanted), bare = whole.substr(0, whole.find('-'));
+    const std::string whole = ascii_lower(wanted), bare = whole.substr(0, whole.find('-'));
     for (const std::string & candidate : {whole, bare}) {
         for (const std::string & l : languages) {
-            if (lower(l) == candidate) return &l;
+            if (ascii_lower(l) == candidate) return &l;
         }
     }
     return nullptr;
@@ -168,7 +163,7 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     if (!req.ref_text.empty() && req.ref_audio.empty()) {
         throw ProtocolError("'ref_text' is what 'ref_audio' says, which is not given", "ref_text");
     }
-    if (!req.ref_audio.empty() && !req.voice.empty() && req.voice != "default") {
+    if (!req.ref_audio.empty() && !req.voice.empty() && ascii_lower(req.voice) != "default") {
         throw ProtocolError("give 'voice' or 'ref_audio', not both", "voice");
     }
     if (stream_format != "audio" && stream_format != "sse") {
@@ -180,7 +175,7 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
 }
 
 bool CreateSpeechRequest::resolve(const std::string & name, const SpeechSupport & support, int model_rate,
-                                  const std::vector<std::string> & uploaded) {
+                                  const std::vector<UploadedVoice> & uploaded) {
     for (const auto & param : params) {
         if (contains(support.parameters, param.first)) continue;
         throw ProtocolError(name + " does not support '" + param.first + "'" +
@@ -209,14 +204,20 @@ bool CreateSpeechRequest::resolve(const std::string & name, const SpeechSupport 
         }
         return false;
     }
-    if (contains(support.voices, voice)) {
-        params["voice"] = voice;
+    const std::string wanted = ascii_lower(voice);
+    for (const std::string & v : support.voices) {
+        if (ascii_lower(v) != wanted) continue;
+        params["voice"] = v;
         return false;
     }
-    if (voice.empty() || voice == "default") return false;
-    if (support.voice_cloning && contains(uploaded, voice)) return true;
+    if (voice.empty() || wanted == "default") return false;
     std::vector<std::string> has = support.voices;
-    if (support.voice_cloning) has.insert(has.end(), uploaded.begin(), uploaded.end());
+    if (support.voice_cloning) {
+        for (const UploadedVoice & v : uploaded) {
+            if (ascii_lower(v.name) == wanted) return true;
+            has.push_back(v.name);
+        }
+    }
     throw ProtocolError(name + " has no voice '" + voice + "'; it has " + (has.empty() ? "only its default" : joined(has)),
                         "voice", "voice_not_found");
 }
@@ -230,6 +231,30 @@ void SpeechToTextForm::validate() const {
     }
 }
 
+void CreateSpeechRequest::check_speaker(const std::string & name, const SpeechSupport & support, const SpeakerReference * speaker) const {
+    if (!speaker) {
+        if (support.speech_reference_required) {
+            throw ProtocolError(name + " has no voice of its own: give a recording in 'ref_audio', or the name of an uploaded 'voice'",
+                                "ref_audio");
+        }
+        return;
+    }
+    if (support.speech_reference_text_required && speaker->text.empty()) {
+        throw ProtocolError(name + " needs to know what the recording says: give 'ref_text' with 'ref_audio', or upload the voice with it",
+                            "ref_text");
+    }
+    if (support.speech_reference_text_excludes_instructions && !speaker->text.empty() && params.count("instructions")) {
+        throw ProtocolError(name + " takes 'instructions' or the text of a recording, not both", "instructions");
+    }
+}
+
+std::string ascii_lower(std::string text) {
+    for (char & c : text) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    return text;
+}
+
 bool is_text(const std::string & text) {
     try {
         json(text).dump(); // it refuses what is not UTF-8
@@ -239,9 +264,19 @@ bool is_text(const std::string & text) {
     return n_characters(text) <= size_t(kMaxSpeechInput);
 }
 
-json voice_list(const std::string & name, const SpeechSupport & support, const std::vector<std::string> & uploaded) {
-    return {{"model", name}, {"default_voice", default_voice(support)}, {"voices", support.voices},
-            {"uploaded_voices", support.voice_cloning ? json(uploaded) : json::array()}}; // no use to a model that cannot clone
+json voice_list(const std::string & name, const SpeechSupport & support, const std::vector<UploadedVoice> & uploaded) {
+    json voices = support.voices, details = json::array();
+    if (support.voice_cloning) { // they are no use to a model that cannot clone
+        for (const UploadedVoice & v : uploaded) {
+            voices.push_back(v.name);
+            json entry = {{"id", v.name}, {"name", v.name}, {"consent", v.consent}, {"created_at", v.created_at},
+                          {"file_size", v.file_size}, {"mime_type", "audio/wav"}};
+            if (!v.text.empty()) entry["ref_text"] = v.text;
+            details.push_back(std::move(entry));
+        }
+    }
+    return {{"model", name}, {"default_voice", support.speech_reference_required ? json(nullptr) : json(default_voice(support))},
+            {"voices", voices}, {"uploaded_voices", details}};
 }
 
 json model_card(const std::string & name, const Model & model) {
@@ -261,9 +296,12 @@ json model_info(const std::string & name, const Model & model, const PipelineCon
                  {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
     if (model.capabilities().speech) {
         const SpeechSupport support = model.speech_support();
-        info["speech"] = {{"voices", support.voices}, {"default_voice", default_voice(support)},
+        info["speech"] = {{"voices", support.voices}, {"default_voice", support.speech_reference_required ? json(nullptr) : json(default_voice(support))},
                           {"parameters", support.parameters}, {"languages", support.languages},
-                          {"voice_cloning", support.voice_cloning}};
+                          {"voice_cloning", support.voice_cloning},
+                          {"speech_reference_required", support.speech_reference_required},
+                          {"speech_reference_text_required", support.speech_reference_text_required},
+                          {"speech_reference_text_excludes_instructions", support.speech_reference_text_excludes_instructions}};
     }
     return info;
 }

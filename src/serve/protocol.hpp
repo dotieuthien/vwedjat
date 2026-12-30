@@ -14,6 +14,8 @@
 
 namespace vwedjat::serve {
 
+struct UploadedVoice;
+
 // An error answered to the client, with OpenAI's error object (error_object()). `code`
 // says what went wrong to a program, `param` which field when one is at fault.
 //   400 invalid_request   a field is missing or invalid
@@ -64,10 +66,14 @@ struct CreateSpeechRequest {
     static CreateSpeechRequest from_json(const std::string & body);
 
     // Refuses what the model does not support, then adds the language and the voice to
-    // `params`, unless it is the default. `name`: the served name, for the messages;
-    // `uploaded`: the voices clients uploaded. Returns whether `voice` is one of those.
+    // `params`, unless it is the default, as the model spells them. `name`: the served name,
+    // for the messages; `uploaded`: the voices clients uploaded. Returns whether `voice` is
+    // one of those.
     bool resolve(const std::string & name, const SpeechSupport & support, int model_rate,
-                 const std::vector<std::string> & uploaded = {});
+                 const std::vector<UploadedVoice> & uploaded);
+
+    // Refuses a request whose speaker is not what the model needs; null: no recording.
+    void check_speaker(const std::string & name, const SpeechSupport & support, const SpeakerReference * speaker) const;
 };
 
 // POST /v1/audio/transcriptions, multipart form
@@ -81,12 +87,15 @@ struct SpeechToTextForm {
     void validate() const;
 };
 
+// A-Z to a-z: names of voices and languages match whatever their case
+std::string ascii_lower(std::string text);
+
 // whether `text` is UTF-8 of at most kMaxSpeechInput characters
 bool is_text(const std::string & text);
 
 // GET /v1/audio/voices
 nlohmann::json voice_list(const std::string & name, const SpeechSupport & support,
-                          const std::vector<std::string> & uploaded = {});
+                          const std::vector<UploadedVoice> & uploaded);
 
 // GET /v1/models, GET /model_info
 nlohmann::json model_card(const std::string & name, const Model & model);

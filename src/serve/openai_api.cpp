@@ -5,6 +5,7 @@
 #include "serve/openapi.hpp"
 #include "serve/protocol.hpp"
 #include "serve/resampler.hpp"
+#include "serve/speech_service.hpp"
 #include "serve/webui.hpp"
 
 #include <vwedjat/metrics.hpp>
@@ -70,20 +71,6 @@ bool form_bool(const std::string & value, const char * param) {
 
 std::string sse(const json & event) {
     return "data: " + event.dump() + "\n\n";
-}
-
-// The model named in the request (by its served name or its architecture) when it
-// declares this capability, otherwise the first one that does, so clients sending
-// "whisper-1" or "tts-1" still work.
-ServedModel * pick_model(std::vector<ServedModel> & models, bool ModelCapabilities::*capability,
-                         const std::string & name) {
-    ServedModel * first = nullptr;
-    for (auto & m : models) {
-        if (!(m.model->capabilities().*capability)) continue;
-        if (name == m.name || name == m.model->arch()) return &m;
-        if (!first) first = &m;
-    }
-    return first;
 }
 
 // A place among the model's running requests (Admission), waiting for one while the
@@ -335,30 +322,6 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 // POST /v1/audio/speech
 //
 
-ServedModel & pick_speech_model(std::vector<ServedModel> & models, const std::string & name) {
-    ServedModel * m = pick_model(models, &ModelCapabilities::speech, name);
-    if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
-    return *m;
-}
-
-// The recording in a "data:audio/wav;base64,..." URL. No other URL and no path is read: to
-// fetch one for a client would let it reach into the server's network and files.
-std::shared_ptr<const SpeakerReference> inline_reference(const CreateSpeechRequest & body, int sample_rate) {
-    const size_t comma = body.ref_audio.find(',');
-    const std::string head = body.ref_audio.substr(0, comma == std::string::npos ? 0 : comma);
-    if (head != "data:audio/wav;base64" && head != "data:audio/x-wav;base64" && head != "data:audio/wave;base64") {
-        throw ProtocolError("'ref_audio' must be a WAV as a data URL: data:audio/wav;base64,...", "ref_audio", "invalid_audio");
-    }
-    std::string wav;
-    try {
-        wav = decode_base64(body.ref_audio.substr(comma + 1));
-    } catch (const std::exception & e) {
-        throw ProtocolError(e.what(), "ref_audio", "invalid_audio");
-    }
-    return std::make_shared<const SpeakerReference>(
-        SpeakerReference{decode_reference(wav, sample_rate, "ref_audio"), body.ref_text, ""});
-}
-
 // The model's audio on its way out: at the rate of the response, then in its format.
 struct SpeechOutput {
     Resampler                     resampler;
@@ -374,26 +337,19 @@ struct SpeechOutput {
     }
 };
 
-void speech(std::vector<ServedModel> & models, const VoiceStore * store, const httplib::Request & req, httplib::Response & res) {
+void speech(const SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     CreateSpeechRequest body;
     ServedModel * m = nullptr;
     OmniRequest request;
-    int model_rate = 0;
     try {
         body = CreateSpeechRequest::from_json(req.body);
-        m    = &pick_speech_model(models, body.model);
-        model_rate = int(m->model->sample_rate());
-        const bool uploaded = body.resolve(m->name, m->model->speech_support(), model_rate,
-                                           store ? store->names() : std::vector<std::string>());
-        if (uploaded) {
-            request.speaker = store->load(body.voice, model_rate);
-            if (!request.speaker) throw ProtocolError("the voice '" + body.voice + "' was deleted", "voice", "voice_not_found");
-        } else if (!body.ref_audio.empty()) {
-            request.speaker = inline_reference(body, model_rate);
-        }
+        SpeechService::GenerateRequest built = service.build_generate_request(body);
+        m       = built.model;
+        request = std::move(built.request);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
     }
+    const int model_rate = int(m->model->sample_rate());
     Client * client = m->client.get();
     std::shared_ptr<void> place = admit(*m, &res);
     if (!place) return;
@@ -403,8 +359,6 @@ void speech(std::vector<ServedModel> & models, const VoiceStore * store, const h
     // before the request is in: a failure here leaves nothing running
     auto output = std::make_shared<SpeechOutput>(format, model_rate, sample_rate);
 
-    request.inputs.text = std::move(body.input);
-    request.params      = std::move(body.params);
     auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
     res.set_header("X-Request-Id", st->request_id);
     do { // to the first audio: a failure before it still gets a status code
@@ -480,23 +434,17 @@ void speech(std::vector<ServedModel> & models, const VoiceStore * store, const h
 // GET, POST /v1/audio/voices, DELETE /v1/audio/voices/{id}
 //
 
-void list_voices(std::vector<ServedModel> & models, const VoiceStore * store, const httplib::Request & req, httplib::Response & res) {
+void list_voices(const SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     try {
-        const ServedModel & m = pick_speech_model(models, req.get_param_value("model"));
-        send_json(res, voice_list(m.name, m.model->speech_support(), store ? store->names() : std::vector<std::string>()));
+        send_json(res, service.list_voices(req.get_param_value("model")));
     } catch (const ProtocolError & e) {
         send_error(res, e);
     }
 }
 
-VoiceStore & uploads(VoiceStore * store) {
-    if (!store) throw ProtocolError("this server keeps no voices: it was started without --voices-dir", nullptr, "uploads_disabled", 403);
-    return *store;
-}
-
-void upload_voice(std::vector<ServedModel> & models, VoiceStore * store, const httplib::Request & req, httplib::Response & res) {
+void upload_voice(SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     try {
-        VoiceStore & voices = uploads(store);
+        service.check_uploads();
         for (const auto & field : req.form.fields) {
             if (field.first == "name" || field.first == "consent" || field.first == "ref_text") continue;
             throw ProtocolError("this server does not support the field '" + field.first + "'", field.first.c_str(), "unsupported_parameter");
@@ -511,36 +459,15 @@ void upload_voice(std::vector<ServedModel> & models, VoiceStore * store, const h
             if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to 4096 characters of UTF-8", param);
         }
         if (!req.form.has_file("audio_sample")) throw ProtocolError("'audio_sample' is required, a WAV file", "audio_sample");
-
-        bool clones = false;
-        for (const ServedModel & m : models) {
-            if (!m.model->capabilities().speech) continue;
-            const SpeechSupport support = m.model->speech_support();
-            clones = clones || support.voice_cloning;
-            // a voice of a model's own comes first, so an upload of that name could not be asked for
-            if (std::find(support.voices.begin(), support.voices.end(), voice.name) != support.voices.end()) {
-                throw ProtocolError(m.name + " has a voice '" + voice.name + "' of its own", "name", "voice_exists", 409);
-            }
-        }
-        if (!clones) throw ProtocolError("no model that clones voices is loaded", nullptr, "model_not_found", 404);
-
-        const std::string wav = req.form.get_file("audio_sample").content;
-        decode_reference(wav, 24000, "audio_sample"); // refused now rather than when it is used; any rate will do
-        voice = voices.add(std::move(voice), wav);
-        send_json(res, {{"object", "audio.voice"}, {"id", voice.name}, {"name", voice.name}, {"type", "audio_sample"},
-                        {"created_at", voice.created_at}});
+        send_json(res, service.upload_voice(std::move(voice), req.form.get_file("audio_sample").content));
     } catch (const ProtocolError & e) {
         send_error(res, e);
     }
 }
 
-void delete_voice(VoiceStore * store, const httplib::Request & req, httplib::Response & res) {
+void delete_voice(SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     try {
-        const std::string id = req.path_params.at("id");
-        if (!uploads(store).remove(id)) {
-            throw ProtocolError("there is no uploaded voice '" + id + "'", "id", "voice_not_found", 404);
-        }
-        send_json(res, {{"id", id}, {"object", "audio.voice.deleted"}, {"deleted", true}});
+        send_json(res, service.delete_voice(req.path_params.at("id")));
     } catch (const ProtocolError & e) {
         send_error(res, e);
     }
@@ -681,7 +608,10 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     ws.close();
 }
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics, VoiceStore * voices) {
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics,
+                std::unique_ptr<SpeakerSampleStore> voices) {
+    const auto speech_service = std::make_shared<SpeechService>(models, std::move(voices)); // the routes keep it
+
     app.set_exception_handler([](const httplib::Request & req, httplib::Response & res, std::exception_ptr ep) {
         std::string what = "unknown error";
         try {
@@ -723,17 +653,17 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     app.Post("/v1/audio/transcriptions", [&models](const httplib::Request & req, httplib::Response & res) {
         transcriptions(models, req, res);
     });
-    app.Post("/v1/audio/speech", [&models, voices](const httplib::Request & req, httplib::Response & res) {
-        speech(models, voices, req, res);
+    app.Post("/v1/audio/speech", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        speech(*speech_service, req, res);
     });
-    app.Get("/v1/audio/voices", [&models, voices](const httplib::Request & req, httplib::Response & res) {
-        list_voices(models, voices, req, res);
+    app.Get("/v1/audio/voices", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        list_voices(*speech_service, req, res);
     });
-    app.Post("/v1/audio/voices", [&models, voices](const httplib::Request & req, httplib::Response & res) {
-        upload_voice(models, voices, req, res);
+    app.Post("/v1/audio/voices", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        upload_voice(*speech_service, req, res);
     });
-    app.Delete("/v1/audio/voices/:id", [voices](const httplib::Request & req, httplib::Response & res) {
-        delete_voice(voices, req, res);
+    app.Delete("/v1/audio/voices/:id", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        delete_voice(*speech_service, req, res);
     });
     app.Get("/openapi.json", [&models, enable_metrics](const httplib::Request &, httplib::Response & res) {
         send_json(res, openapi_spec(models, enable_metrics));

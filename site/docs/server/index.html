@@ -104,7 +104,7 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
         <code>wav</code> starts with a header that does not know the length. With <code>&quot;stream_format&quot;: &quot;sse&quot;</code>
         the same bytes come in base64 as <code>speech.audio.delta</code> events, then <code>speech.audio.done</code> with the
         <code>duration</code> in seconds, or an <code>error</code> event.</p>
-      <p>A <code>voice</code> is a name from <code>GET /v1/audio/voices</code>; without one the model uses its default.
+      <p>A <code>voice</code> is a name from <code>GET /v1/audio/voices</code>, in any letter case; without one the model uses its default.
         <code>seed</code>, <code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>repetition_penalty</code> and
         <code>max_new_tokens</code>, <code>speed</code>, <code>instructions</code> and <code>language</code> are taken by the
         models that list them under <code>speech</code> in <code>GET /model_info</code>. Nothing is ignored: a field or a voice that would not be applied is a <code>400</code>.</p>
@@ -113,14 +113,14 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
 
       <h3>Voice cloning</h3>
       <p>A model with <code>voice_cloning</code> in <code>/model_info</code> speaks with the voice of a recording: a WAV of
-        3 to 30 seconds, up to 10 MiB. Send it with the request, as a data URL in <code>ref_audio</code> (and what it says in
+        1 to 30 seconds, up to 10 MiB. Send it with the request, as a data URL in <code>ref_audio</code> (and what it says in
         <code>ref_text</code>), or upload it once and use its name as the <code>voice</code>:</p>
       <pre><code class="language-bash">vwedjat serve --model MODEL --voices-dir voices
 curl localhost:8080/v1/audio/voices -F name=lan -F audio_sample=@lan.wav -F ref_text=&quot;Xin chào.&quot; \
     -F consent=&quot;signed 2026-12-30&quot;
 curl -X DELETE localhost:8080/v1/audio/voices/lan</code></pre>
       <p>Use only recordings whose speaker agreed: <code>consent</code> is required and kept with the voice, not checked.
-        A name in use is refused, not replaced. The server has no accounts, so whoever reaches it can add and delete
+        A name in use is refused, not replaced. Deleting a voice also drops what models computed from it. The server has no accounts, so whoever reaches it can add and delete
         voices; without <code>--voices-dir</code> it refuses uploads. No model served today clones voices.</p>
       <div class="callout warning"><div class="callout-title">In progress</div>
         <p>CosyVoice3 is not complete yet; the endpoint is there for when it is.</p></div>

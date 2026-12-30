@@ -57,6 +57,10 @@ struct SpeechSupport {
     std::vector<std::string> languages = {};
     // speaks with the voice of a recording: BatchItem::speaker
     bool voice_cloning = false;
+    // for one with voice_cloning (the names of sglang-omni's pipeline configs, but the first)
+    bool speech_reference_required                   = false; // has no voice of its own: every request names a recording
+    bool speech_reference_text_required              = false; // must know what the recording says
+    bool speech_reference_text_excludes_instructions = false; // takes that text or "instructions", not both
 };
 
 // Every model implements this. Implementations live in src/models/<name>/:

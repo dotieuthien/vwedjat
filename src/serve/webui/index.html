@@ -341,8 +341,8 @@ async function updateVoices() {
   if (model) {
     try {
       const v = await fetch("/v1/audio/voices?model=" + encodeURIComponent(model)).then((r) => r.json());
-      voices = [...v.voices, ...v.uploaded_voices];
-      if (!v.voices.length) voices.unshift(v.default_voice);
+      voices = v.voices; // the uploaded ones too
+      if (v.default_voice && !voices.includes(v.default_voice)) voices = [v.default_voice, ...voices];
     } catch {}
   }
   if (model !== $("tts-model").value) return; // another was chosen meanwhile
