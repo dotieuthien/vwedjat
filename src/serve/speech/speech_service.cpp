@@ -1,8 +1,8 @@
-#include "serve/speech_service.hpp"
+#include "serve/speech/speech_service.hpp"
 
-#include "serve/audio.hpp"
-#include "serve/resampler.hpp"
-#include "serve/sha256.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/audio/resampler.hpp"
+#include "serve/speech/sha256.hpp"
 
 #include <algorithm>
 #include <exception>
@@ -183,8 +183,10 @@ json SpeechService::upload_voice(const VoiceUpload & upload) {
     }
     if (!clones) throw ProtocolError("no model that clones voices is loaded", nullptr, "model_not_found", 404);
 
-    const UploadedVoice voice = store.upload(upload);
-    return {{"object", "audio.voice"}, {"id", voice.name}, {"name", voice.name}, {"type", "audio_sample"}, {"created_at", voice.created_at}};
+    const auto [voice, replaced] = store.upload(upload);
+    json answer = {{"object", "audio.voice"}, {"id", voice.name}, {"name", voice.name}, {"type", "audio_sample"}, {"created_at", voice.created_at}};
+    if (replaced) answer["warning"] = "Voice '" + voice.name + "' overwritten";
+    return answer;
 }
 
 json SpeechService::delete_voice(const std::string & id) {

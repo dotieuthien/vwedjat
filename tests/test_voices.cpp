@@ -4,11 +4,12 @@
 #include "speech_fixture.hpp"
 
 #include "core/reference_encoder.hpp"
+#include "core/safetensors_loader.hpp"
 #include "core/speaker_cache.hpp"
-#include "serve/audio.hpp"
-#include "serve/sha256.hpp"
-#include "serve/speaker_sample_store.hpp"
-#include "serve/speech_service.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/speech/sha256.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
+#include "serve/speech/speech_service.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -214,7 +215,7 @@ static void test_speech_service(std::vector<ServedModel> & models, const std::st
     CHECK(built.model == &models[0] && built.request.inputs.text == "abc" && !built.request.params.count("voice"));
     CHECK(built.request.speaker && built.request.speaker->pcm.size() == size_t(2 * kRate) && built.request.speaker->text == "chào");
 
-    fs::remove(fs::path(dir) / "voice-mai.wav"); // it is prepared once, not read again
+    fs::remove(fs::path(dir) / "voice-mai.safetensors"); // it is prepared once, not read again
     body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "mai"}}).dump());
     const auto again = service.build_generate_request(body);
     CHECK(again.request.speaker->pcm == built.request.speaker->pcm && again.request.speaker->id == built.request.speaker->id);
@@ -244,6 +245,94 @@ static void test_reference_rates(const std::string & dir) {
     CHECK(store.remove("rates") && !store.resolve_reference("rates", 24000));
 }
 
+// one file for each voice, that other programs read too
+static void test_voice_files(const fs::path & dir) {
+    const auto files = [&] {
+        std::vector<std::string> names;
+        for (const auto & entry : fs::directory_iterator(dir)) names.push_back(entry.path().filename().string());
+        return names;
+    };
+    const fs::path path = dir / "voice-mai.safetensors";
+    std::string first;
+    {
+        SpeakerSampleStore store(dir.string());
+        CHECK(!store.upload({"Mai", "signed", "chào", recording(2, 16000)}).replaced);
+        CHECK(files() == std::vector<std::string>{"voice-mai.safetensors"});
+        std::ifstream in(path, std::ios::binary);
+        const SafetensorsHeader h = read_safetensors_header(in, "voice");
+        CHECK(h.tensors.at("audio") == json({{"dtype", "F32"}, {"shape", {32000}}, {"data_offsets", {0, 128000}}}));
+        CHECK(h.data_start % 8 == 0 && fs::file_size(path) == h.data_start + 128000);
+        const json & m = h.tensors.at("__metadata__");
+        CHECK(m.at("name") == "Mai" && m.at("consent") == "signed" && m.at("ref_text") == "chào" && m.at("sample_rate") == "16000");
+        const auto mai = store.resolve_reference("mai", 16000);
+        CHECK(mai->pcm == decode_wav(recording(2, 16000)).samples && mai->text == "chào");
+        first = mai->id;
+
+        // the same name again: the new recording, under the name as it is now written
+        speaker_artifact_cache().put({0, first}, artifact(4)); // as of a model
+        const auto again = store.upload({"MAI", "signed again", "", recording(3, 16000)});
+        CHECK(again.replaced && again.voice.name == "MAI" && store.list().size() == 1 && store.list()[0].consent == "signed again");
+        CHECK(!speaker_artifact_cache().get({0, first}) && files().size() == 1);
+        const auto now = store.resolve_reference("mai", 16000);
+        CHECK(now->pcm.size() == 48000 && now->text.empty() && now->id != first);
+        first = now->id;
+
+        // one that cannot be written leaves the voice as it was
+        const fs::path aside = dir.string() + "_aside";
+        fs::rename(dir, aside);
+        bool failed = false;
+        try {
+            store.upload({"mai", "yes", "", recording(2, 16000)});
+        } catch (const std::runtime_error &) {
+            failed = true;
+        }
+        fs::rename(aside, dir);
+        CHECK(failed && store.list()[0].name == "MAI" && store.resolve_reference("mai", 24000)->id == first);
+    }
+
+    // what a server that stopped, or a disk, left: only whole voices are there
+    std::ifstream in(path, std::ios::binary);
+    const std::string whole{std::istreambuf_iterator<char>(in), {}};
+    in.close();
+    const auto put = [&](const char * name, const std::string & bytes) { std::ofstream(dir / name, std::ios::binary) << bytes; };
+    put("voice-mai.0123.part", whole);
+    put("voice-cut.safetensors", whole.substr(0, whole.size() - 4));
+    put("voice-header.safetensors", whole.substr(0, 40));
+    put("voice-empty.safetensors", "");
+    put("voice-other.safetensors", whole); // it names MAI
+    put("notes.part", "not of this server");
+    const SpeakerSampleStore store(dir.string());
+    CHECK(store.list().size() == 1 && store.list()[0].name == "MAI" && store.resolve_reference("mai", 16000)->id == first);
+    CHECK(!fs::exists(dir / "voice-mai.0123.part") && fs::exists(dir / "notes.part"));
+    fs::remove_all(dir);
+}
+
+// a voice replaced while requests use it: each gets a recording with the text of that recording
+static void test_replaced_while_used(const fs::path & dir) {
+    {
+        SpeakerSampleStore store(dir.string());
+        const auto upload = [&](int seconds) { store.upload({"mai", "yes", std::to_string(seconds), recording(seconds, 8000)}); };
+        upload(1);
+        std::atomic<bool> stop{false};
+        std::atomic<int>  wrong{0}, seen{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) {
+            threads.emplace_back([&] {
+                while (!stop) {
+                    const auto mai = store.resolve_reference("mai", 8000);
+                    if (!mai || mai->pcm.size() != size_t(std::stoi(mai->text)) * 8000) ++wrong;
+                    ++seen;
+                }
+            });
+        }
+        for (int i = 0; i < 60; ++i) upload(1 + i % 3);
+        stop = true;
+        for (std::thread & t : threads) t.join();
+        CHECK(wrong == 0 && seen > 0);
+    }
+    fs::remove_all(dir);
+}
+
 int main() {
     test_speaker_cache();
     test_reference_encoder();
@@ -262,6 +351,8 @@ int main() {
 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path dir = fs::temp_directory_path() / ("vwedjat_test_voices_" + std::to_string(stamp));
+    test_voice_files(dir);
+    test_replaced_while_used(dir);
     test_speech_service(models, dir.string());
     test_reference_rates(dir.string());
     std::string first_id;
@@ -330,14 +421,22 @@ int main() {
             CHECK(g_params.at("voice") == "lan"); // as the model spells it
         }
 
-        // a name in use is never replaced
-        refused(s.upload("Mai-01", recording(3, 16000)), 409, "voice_exists", "name");
-        refused(s.upload("mai-01", recording(3, 16000)), 409, "voice_exists", "name");
+        // the name again: replaced, and the client is told
+        CHECK(!voice.contains("warning"));
+        const auto again = s.upload("mai-01", recording(2, 48000));
+        CHECK(again && again->status == 200 && json::parse(again->body).at("warning") == "Voice 'mai-01' overwritten");
+        CHECK(s.voices("cloner").at("voices") == json({"lan", "mai-01"}));
+        CHECK(s.speak({{"input", "a"}, {"voice", "Mai-01"}})->status == 200);
+        CHECK(speaker().id != first_id && speaker().pcm.size() == size_t(2 * kRate) && speaker().text.empty());
+        CHECK(json::parse(s.upload("Mai-01", recording(3, 48000), {{"ref_text", "chào bạn", "", ""}})->body).contains("warning"));
+        CHECK(s.speak({{"input", "a"}, {"voice", "Mai-01"}})->status == 200);
+        first_id = speaker().id;
+
         refused(s.upload("Lan", recording(3, 16000)), 409, "voice_exists", "name");
         for (const char * bad : {"../evil", "a/b", "a b", "a.b", "default", "\xc3\xa0"}) {
             refused(s.upload(bad, recording(3, 16000)), 400, "invalid_request", "name");
         }
-        CHECK(!fs::exists(dir.parent_path() / "evil.wav"));
+        CHECK(!fs::exists(dir.parent_path() / "evil.safetensors"));
         refused(s.upload("short", recording(0.9, 16000)), 400, "invalid_audio", "audio_sample");
         refused(s.upload("big", std::string(kMaxReferenceBytes + 1, 'x')), 400, "invalid_audio", "audio_sample");
         refused(s.upload("typo", recording(3, 16000), {{"ref_txt", "a", "", ""}}), 400, "unsupported_parameter", "ref_txt");
@@ -374,13 +473,6 @@ int main() {
         refused(s.upload("x", recording(3, 16000)), 403, "uploads_disabled");
         refused(s.remove("x"), 403, "uploads_disabled");
         CHECK(s.speak({{"input", "a"}, {"ref_audio", data_url(recording(4, 16000))}})->status == 200);
-    }
-    { // damaged voices are skipped, the others are there
-        std::ofstream(dir / "voice-bad.json") << "{";
-        std::ofstream(dir / "voice-lost.json")
-            << json({{"name", "lost"}, {"ref_text", ""}, {"consent", "x"}, {"created_at", 1}, {"version", "1"}}).dump(); // no .wav
-        const SpeakerSampleStore store(dir.string());
-        CHECK(store.list().size() == 1 && store.list()[0].name == "Mai-01");
     }
     fs::remove_all(dir);
 

@@ -19,7 +19,7 @@
 #ifdef VWEDJAT_HAS_SERVER
 #include <vwedjat/serve.hpp>
 
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 #include "serve/model_source.hpp"
 
 namespace vwedjat {

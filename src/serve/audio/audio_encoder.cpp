@@ -1,6 +1,6 @@
-#include "serve/audio_encoder.hpp"
+#include "serve/audio/audio_encoder.hpp"
 
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 
 #ifdef VWEDJAT_HAS_MP3
 #include <lame/lame.h>

@@ -4,9 +4,9 @@
 // a request into the one the engine takes, and keeps the voices clients upload.
 // Thread-safe. Errors throw ProtocolError.
 
-#include "serve/protocol.hpp"
+#include "serve/api/protocol.hpp"
 #include "serve/served_model.hpp"
-#include "serve/speaker_sample_store.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
 
 #include <memory>
 #include <string>

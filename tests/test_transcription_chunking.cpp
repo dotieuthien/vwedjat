@@ -4,10 +4,10 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/audio.hpp"
-#include "serve/openai_api.hpp"
-#include "serve/protocol.hpp"
-#include "serve/transcription_chunking.hpp"
+#include "serve/api/openai_api.hpp"
+#include "serve/api/protocol.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/transcription/transcription_chunking.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

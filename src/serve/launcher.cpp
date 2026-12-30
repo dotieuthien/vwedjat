@@ -4,9 +4,9 @@
 #include <vwedjat/serve.hpp>
 #include <vwedjat/schedulers.hpp>
 
+#include "serve/api/openai_api.hpp"
 #include "serve/model_source.hpp"
-#include "serve/openai_api.hpp"
-#include "serve/speech_service.hpp"
+#include "serve/speech/speech_service.hpp"
 
 #include <httplib.h>
 

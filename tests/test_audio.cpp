@@ -1,8 +1,8 @@
 // WAV encode / decode round trip, the resampler, and the encoders of the speech endpoint.
 
-#include "serve/audio.hpp"
-#include "serve/audio_encoder.hpp"
-#include "serve/resampler.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/audio/audio_encoder.hpp"
+#include "serve/audio/resampler.hpp"
 
 #include <algorithm>
 #include <cmath>

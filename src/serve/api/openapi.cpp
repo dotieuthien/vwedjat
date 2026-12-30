@@ -1,10 +1,10 @@
 // OpenAPI 3 description of the HTTP API, and the Swagger UI page that reads it
 // (FastAPI's /openapi.json and /docs in sglang-omni).
 
-#include "serve/openapi.hpp"
+#include "serve/api/openapi.hpp"
 
-#include "serve/audio_encoder.hpp"
-#include "serve/protocol.hpp"
+#include "serve/api/protocol.hpp"
+#include "serve/audio/audio_encoder.hpp"
 
 namespace vwedjat::serve {
 
@@ -132,7 +132,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     voices["post"] = {
         {"summary", "Upload a voice"},
         {"description", "Keeps a recording as a voice of the models that clone voices, for the voice field of "
-                        "/v1/audio/speech. Needs --voices-dir."},
+                        "/v1/audio/speech. A voice uploaded before under the same name is replaced, and the answer has a "
+                        "warning. Needs --voices-dir."},
         {"requestBody", {{"required", true}, {"content", {{"multipart/form-data", {{"schema", {
             {"type", "object"},
             {"required", {"name", "audio_sample", "consent"}},
@@ -148,7 +149,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
             {"400", {{"description", "invalid_request, invalid_audio, unsupported_parameter"}, {"content", error_body}}},
             {"403", {{"description", "uploads_disabled: no --voices-dir"}, {"content", error_body}}},
             {"404", {{"description", "model_not_found: no loaded model clones voices"}, {"content", error_body}}},
-            {"409", {{"description", "voice_exists, too_many_voices"}, {"content", error_body}}},
+            {"409", {{"description", "voice_exists: a model has a voice of this name; too_many_voices"}, {"content", error_body}}},
         }},
     };
     const json delete_voice = {

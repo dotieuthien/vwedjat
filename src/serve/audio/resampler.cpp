@@ -1,4 +1,4 @@
-#include "serve/resampler.hpp"
+#include "serve/audio/resampler.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -1,7 +1,7 @@
 // GET /openapi.json and /docs: the OpenAPI description lists every route of the
 // server, and the Swagger UI page loads pinned, hash-checked assets.
 
-#include "serve/openapi.hpp"
+#include "serve/api/openapi.hpp"
 
 #include <cstdio>
 #include <cstdlib>

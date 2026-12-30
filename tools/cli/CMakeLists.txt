@@ -4,7 +4,7 @@ if (TARGET vwedjat_serve)
     target_link_libraries(vwedjat-bin PRIVATE vwedjat_serve) # carries vwedjat
     target_compile_definitions(vwedjat-bin PRIVATE VWEDJAT_HAS_SERVER)
     target_sources(vwedjat-bin PRIVATE bench.cpp)                             # reads WAV like the server
-    target_include_directories(vwedjat-bin PRIVATE ${PROJECT_SOURCE_DIR}/src) # serve/audio.hpp
+    target_include_directories(vwedjat-bin PRIVATE ${PROJECT_SOURCE_DIR}/src) # serve/audio/audio.hpp
 else()
     target_link_libraries(vwedjat-bin PRIVATE vwedjat::vwedjat)
 endif()

@@ -4,10 +4,10 @@
 
 #include "speech_fixture.hpp"
 
-#include "serve/audio.hpp"
-#include "serve/audio_encoder.hpp"
-#include "serve/protocol.hpp"
-#include "serve/speech_service.hpp"
+#include "serve/api/protocol.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/audio/audio_encoder.hpp"
+#include "serve/speech/speech_service.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

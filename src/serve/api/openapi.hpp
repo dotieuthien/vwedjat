@@ -2,7 +2,7 @@
 
 // GET /openapi.json (OpenAPI 3) and GET /docs (Swagger UI).
 
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
 
 #include <nlohmann/json.hpp>
 

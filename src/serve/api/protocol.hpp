@@ -28,7 +28,7 @@ struct UploadedVoice;
 //   404 voice_not_found   no uploaded voice to delete
 //   404 model_not_found   no loaded model serves this endpoint
 //   404 not_found         no such route
-//   409 voice_exists      the name of an upload is taken
+//   409 voice_exists      an upload has the name of a model's own voice
 //   409 too_many_voices   the server keeps no more
 //   501 not_implemented   the model's code for it is not written yet
 //   500 internal_error    the model failed; the server log has the details

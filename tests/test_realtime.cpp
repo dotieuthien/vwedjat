@@ -6,8 +6,8 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/audio.hpp"
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>

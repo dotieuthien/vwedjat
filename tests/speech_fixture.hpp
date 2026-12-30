@@ -4,7 +4,7 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
 
 #include <cstdio>
 #include <cstdlib>

@@ -1,7 +1,7 @@
-#include "serve/protocol.hpp"
+#include "serve/api/protocol.hpp"
 
-#include "serve/audio_encoder.hpp"
-#include "serve/speaker_sample_store.hpp"
+#include "serve/audio/audio_encoder.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
 
 #include <vwedjat/schedulers.hpp>
 

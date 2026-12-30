@@ -1,12 +1,12 @@
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
 
-#include "serve/audio.hpp"
-#include "serve/audio_encoder.hpp"
-#include "serve/openapi.hpp"
-#include "serve/protocol.hpp"
-#include "serve/resampler.hpp"
-#include "serve/speech_service.hpp"
-#include "serve/webui.hpp"
+#include "serve/api/openapi.hpp"
+#include "serve/api/protocol.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/audio/audio_encoder.hpp"
+#include "serve/audio/resampler.hpp"
+#include "serve/speech/speech_service.hpp"
+#include "serve/webui/webui.hpp"
 
 #include <vwedjat/metrics.hpp>
 

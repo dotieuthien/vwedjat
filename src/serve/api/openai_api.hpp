@@ -12,7 +12,7 @@
 //   GET  /openapi.json, GET /docs    OpenAPI description, Swagger UI
 
 #include "serve/served_model.hpp"
-#include "serve/speaker_sample_store.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
 
 #include <memory>
 #include <vector>

@@ -1,25 +1,21 @@
-#include "serve/speaker_sample_store.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
 
 #include "core/speaker_cache.hpp"
-#include "serve/protocol.hpp"
-#include "serve/resampler.hpp"
-
-#include <nlohmann/json.hpp>
+#include "serve/api/protocol.hpp"
+#include "serve/audio/resampler.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <ctime>
-#include <fstream>
-#include <iterator>
 #include <random>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 namespace vwedjat::serve {
 
 namespace fs = std::filesystem;
-using nlohmann::json;
 
 namespace {
 
@@ -30,24 +26,16 @@ bool valid_name(const std::string & name) {
     });
 }
 
-std::string read_file(const fs::path & path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot read " + path.string());
-    return {std::istreambuf_iterator<char>(in), {}};
-}
-
-// whole or not at all: a server that stops while it writes leaves no half file under the name
-void write_file(const fs::path & path, const std::string & bytes) {
-    fs::path part = path;
-    part += ".part";
-    {
-        std::ofstream out(part, std::ios::binary | std::ios::trunc);
-        out.write(bytes.data(), std::streamsize(bytes.size()));
-        out.close();
-        if (!out) throw std::runtime_error("cannot write " + part.string());
+// Removes a file that was not renamed to its place. It is a recording of someone: not to be left behind.
+struct RemoveAtExit {
+    fs::path path;
+    ~RemoveAtExit() {
+        std::error_code ec;
+        fs::remove(path, ec);
     }
-    fs::rename(part, path);
-}
+};
+
+struct VoiceChanged {}; // the voice was replaced or deleted since it was looked up
 
 // SpeakerReference::id of an uploaded voice
 std::string speaker_id(const UploadedVoice & v) { return "voice:" + v.name + "@" + v.version; }
@@ -94,30 +82,27 @@ Audio decode_reference(const std::string & wav, const char * param) {
 
 SpeakerSampleStore::SpeakerSampleStore(const std::string & dir) : dir_(dir) {
     fs::create_directories(dir_);
+    std::vector<fs::path> unfinished; // uploads of a server that stopped
     for (const auto & entry : fs::directory_iterator(dir_)) {
-        if (entry.path().extension() != ".json") continue;
+        const fs::path path = entry.path();
+        if (path.extension() == ".part" && path.filename().string().rfind("voice-", 0) == 0) unfinished.push_back(path);
+        if (path.extension() != ".safetensors") continue;
         try {
-            UploadedVoice v;
-            const json j = json::parse(read_file(entry.path()));
-            v.name       = j.at("name").get<std::string>();
-            v.text       = j.at("ref_text").get<std::string>();
-            v.consent    = j.at("consent").get<std::string>();
-            v.created_at = j.at("created_at").get<int64_t>();
-            v.version    = j.at("version").get<std::string>();
-            if (!valid_name(v.name) || entry.path().filename() != file(v.name, ".json").filename()) {
+            UploadedVoice v = read_voice(path);
+            if (!valid_name(v.name) || path.filename() != file(v.name).filename()) {
                 throw std::runtime_error("it names another voice, '" + v.name + "'");
             }
-            v.file_size = uint64_t(fs::file_size(file(v.name, ".wav"))); // throws when it is missing
             voices_[ascii_lower(v.name)] = std::move(v);
         } catch (const std::exception & e) { // one damaged voice does not stop the server
-            std::fprintf(stderr, "warning: skipped the voice %s: %s\n", entry.path().string().c_str(), e.what());
+            std::fprintf(stderr, "warning: skipped the voice %s: %s\n", path.string().c_str(), e.what());
         }
     }
+    for (const fs::path & path : unfinished) fs::remove(path);
 }
 
 // "voice-" keeps clear of the names Windows reserves (con, nul)
-fs::path SpeakerSampleStore::file(const std::string & name, const char * extension) const {
-    return dir_ / ("voice-" + ascii_lower(name) + extension);
+fs::path SpeakerSampleStore::file(const std::string & name) const {
+    return dir_ / ("voice-" + ascii_lower(name) + ".safetensors");
 }
 
 std::vector<UploadedVoice> SpeakerSampleStore::list() const {
@@ -127,7 +112,7 @@ std::vector<UploadedVoice> SpeakerSampleStore::list() const {
     return out;
 }
 
-UploadedVoice SpeakerSampleStore::upload(const VoiceUpload & upload) {
+SpeakerSampleStore::UploadResult SpeakerSampleStore::upload(const VoiceUpload & upload) {
     if (!valid_name(upload.name) || ascii_lower(upload.name) == "default") {
         throw ProtocolError("'name' must be 1 to 64 letters, digits, '-' and '_', and not 'default'", "name");
     }
@@ -135,72 +120,76 @@ UploadedVoice SpeakerSampleStore::upload(const VoiceUpload & upload) {
     for (const auto & [param, text] : {std::pair("consent", &upload.consent), std::pair("ref_text", &upload.text)}) {
         if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to 4096 characters of UTF-8", param);
     }
-    decode_reference(upload.wav, "audio_sample"); // refused now rather than when it is used
+    const Audio audio = decode_reference(upload.wav, "audio_sample");
 
     UploadedVoice voice;
     voice.name    = upload.name;
     voice.text    = upload.text;
     voice.consent = upload.consent;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (voices_.count(ascii_lower(voice.name))) {
-        throw ProtocolError("there is a voice '" + voices_[ascii_lower(voice.name)].name + "' already", "name", "voice_exists", 409);
-    }
-    if (voices_.size() >= kMaxVoices) {
-        throw ProtocolError("the server keeps " + std::to_string(kMaxVoices) + " voices, and has them; delete one first", nullptr,
-                            "too_many_voices", 409);
-    }
     voice.created_at = int64_t(std::time(nullptr));
     voice.version    = random_version();
     voice.file_size  = upload.wav.size();
-    // the .json last: it is what makes the voice exist
-    write_file(file(voice.name, ".wav"), upload.wav);
-    write_file(file(voice.name, ".json"), json{{"name", voice.name}, {"ref_text", voice.text}, {"consent", voice.consent},
-                                               {"created_at", voice.created_at}, {"version", voice.version}}.dump(2));
-    voices_[ascii_lower(voice.name)] = voice;
-    return voice;
+
+    // Written aside, then renamed: the voice is there whole or not at all, and the one it
+    // replaces until then.
+    const std::string  key = ascii_lower(voice.name);
+    const RemoveAtExit part{dir_ / ("voice-" + key + "." + voice.version + ".part")};
+    write_voice_file(part.path, voice, audio);
+    std::lock_guard<std::mutex> lock(mu_);
+    const auto old      = voices_.find(key);
+    const bool replaced = old != voices_.end();
+    if (!replaced && voices_.size() >= kMaxVoices) {
+        throw ProtocolError("the server keeps " + std::to_string(kMaxVoices) + " voices, and has them; delete one first", nullptr,
+                            "too_many_voices", 409);
+    }
+    fs::rename(part.path, file(voice.name));
+    if (replaced) speaker_artifact_cache().clear_voice(speaker_id(old->second));
+    voices_[key] = voice;
+    return {voice, replaced};
 }
 
 bool SpeakerSampleStore::remove(const std::string & name) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto it = voices_.find(ascii_lower(name));
     if (it == voices_.end()) return false;
-    fs::remove(file(name, ".json"));
-    fs::remove(file(name, ".wav"));
+    fs::remove(file(name));
     speaker_artifact_cache().clear_voice(speaker_id(it->second));
     voices_.erase(it);
     return true;
 }
 
 std::shared_ptr<const SpeakerReference> SpeakerSampleStore::resolve_reference(const std::string & name, int sample_rate) const {
-    std::string text, id;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        const auto it = voices_.find(ascii_lower(name));
-        if (it == voices_.end()) return nullptr;
-        text = it->second.text;
-        id   = speaker_id(it->second);
-    }
     ReferenceEncodeService * prepared;
     {
         std::lock_guard<std::mutex> lock(prepared_mu_);
         prepared = &prepared_[sample_rate];
     }
-    const auto recording = prepared->get_or_encode(id, [&] {
-        std::string wav;
+    for (;;) {
+        std::string text, id;
         {
             std::lock_guard<std::mutex> lock(mu_);
             const auto it = voices_.find(ascii_lower(name));
-            if (it == voices_.end() || speaker_id(it->second) != id) {
-                throw ProtocolError("the voice '" + name + "' was deleted", "voice", "voice_not_found");
-            }
-            wav = read_file(file(name, ".wav"));
+            if (it == voices_.end()) return nullptr;
+            text = it->second.text;
+            id   = speaker_id(it->second);
         }
-        const Audio audio = decode_reference(wav, "voice");
-        StagePayload payload;
-        payload.pcm = resample(audio.samples, audio.sample_rate, sample_rate);
-        return payload;
-    });
-    return std::make_shared<const SpeakerReference>(SpeakerReference{recording->pcm, text, id});
+        try {
+            const auto recording = prepared->get_or_encode(id, [&] {
+                Audio audio;
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    const auto it = voices_.find(ascii_lower(name));
+                    if (it == voices_.end() || speaker_id(it->second) != id) throw VoiceChanged{};
+                    audio = read_voice_audio(file(name));
+                }
+                StagePayload payload;
+                payload.pcm = resample(audio.samples, audio.sample_rate, sample_rate);
+                return payload;
+            });
+            return std::make_shared<const SpeakerReference>(SpeakerReference{recording->pcm, text, id});
+        } catch (const VoiceChanged &) { // the voice as it is now, with its own text
+        }
+    }
 }
 
 } // namespace vwedjat::serve

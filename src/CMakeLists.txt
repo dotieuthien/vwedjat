@@ -62,19 +62,24 @@ endif()
 if (VWEDJAT_BUILD_SERVER)
     add_library(vwedjat_serve STATIC
         serve/launcher.cpp
-        serve/openai_api.cpp
-        serve/openapi.cpp
-        serve/protocol.cpp
-        serve/audio.cpp
-        serve/audio_encoder.cpp
-        serve/resampler.cpp
-        serve/sha256.cpp
-        serve/speaker_sample_store.cpp
-        serve/speech_service.cpp
-        serve/served_model.cpp
         serve/model_source.cpp
-        serve/transcription_chunking.cpp
+        serve/served_model.cpp
         serve/admission.cpp
+
+        serve/api/openai_api.cpp
+        serve/api/openapi.cpp
+        serve/api/protocol.cpp
+
+        serve/audio/audio.cpp
+        serve/audio/audio_encoder.cpp
+        serve/audio/resampler.cpp
+
+        serve/speech/speech_service.cpp
+        serve/speech/speaker_sample_store.cpp
+        serve/speech/voice_file.cpp
+        serve/speech/sha256.cpp
+
+        serve/transcription/transcription_chunking.cpp
     )
     target_include_directories(vwedjat_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(vwedjat_serve
@@ -104,5 +109,5 @@ if (VWEDJAT_BUILD_SERVER)
                 -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS ${webui_html} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
         COMMENT "Embedding the web UI")
-    target_sources(vwedjat_serve PRIVATE serve/webui.cpp ${webui_cpp})
+    target_sources(vwedjat_serve PRIVATE serve/webui/webui.cpp ${webui_cpp})
 endif()

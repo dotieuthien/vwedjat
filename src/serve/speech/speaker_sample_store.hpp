@@ -1,14 +1,15 @@
 #pragma once
 
 // The voices clients upload (sglang_omni/serve/speech_voices.py; POST /v1/audio/voices): a recording each, kept in
-// --voices-dir as <name>.wav and <name>.json, for every model that clones voices.
+// --voices-dir (voice_file.hpp), for every model that clones voices.
 // Thread-safe. One server per folder. Letter case does not tell two voices apart, as it does
 // not on every file system.
 
 #include <vwedjat/proto.hpp>
 
 #include "core/reference_encoder.hpp"
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/speech/voice_file.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -36,15 +37,6 @@ struct VoiceUpload {
     std::string wav;
 };
 
-struct UploadedVoice {
-    std::string name;
-    std::string text;           // what the recording says, if the client said
-    std::string consent;        // what the client gave; kept, not checked
-    int64_t     created_at = 0; // Unix time
-    uint64_t    file_size = 0;  // of the recording
-    std::string version;        // new with each upload, so that a name used again is another voice
-};
-
 class SpeakerSampleStore {
 public:
     // Reads what is in `dir`, which is created if need be. A voice whose files are damaged is
@@ -53,9 +45,15 @@ public:
 
     std::vector<UploadedVoice> list() const; // by name
 
-    // Checks and keeps a voice. Throws ProtocolError: a field or the recording is not valid, or
-    // the name is in use (voice_exists).
-    UploadedVoice upload(const VoiceUpload & upload);
+    struct UploadResult {
+        UploadedVoice voice;
+        bool          replaced; // there was one of this name
+    };
+    // Checks and keeps a voice, in place of the one of the same name if there is one: what models
+    // computed from that is dropped, and a request that has it goes on with it. Throws
+    // ProtocolError when a field or the recording is not valid, or there are too many voices.
+    // TODO: a speaker embedding in place of a recording, once a model takes one
+    UploadResult upload(const VoiceUpload & upload);
     // Deletes the voice and what models computed from it (ReferenceEncodeService). False: no such voice.
     bool          remove(const std::string & name);
 
@@ -64,7 +62,7 @@ public:
     std::shared_ptr<const SpeakerReference> resolve_reference(const std::string & name, int sample_rate) const;
 
 private:
-    std::filesystem::path file(const std::string & name, const char * extension) const;
+    std::filesystem::path file(const std::string & name) const;
 
     std::filesystem::path                dir_;
     mutable std::mutex                   mu_; // of the files and `voices_`
