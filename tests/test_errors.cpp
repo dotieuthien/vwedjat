@@ -55,6 +55,9 @@ struct PickyAsr : Model {
     uint32_t          sample_rate() const override { return 16000; }
     std::string       describe() const override { return ""; }
     ModelCapabilities capabilities() const override { return {true, false, false}; }
+    std::string check_param(const std::string & name, const std::string & value) const override { // any language but "xx"
+        return name == "language" && value == "xx" ? "picky has no language 'xx'" : "";
+    }
     PipelineConfig    pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<PickyAsrSimpleScheduler>(stage.params);
@@ -112,8 +115,10 @@ int main() {
     httplib::Client cli("127.0.0.1", port);
     cli.set_read_timeout(30);
 
-    auto transcribe = [&](size_t samples, int rate = 16000, const char * stream = "false", const char * bytes = nullptr) {
+    auto transcribe = [&](size_t samples, int rate = 16000, const char * stream = "false", const char * bytes = nullptr,
+                          const char * language = nullptr) {
         httplib::UploadFormDataItems form = {{"stream", stream, "", ""}};
+        if (language) form.push_back({"language", language, "", ""});
         form.push_back({"file", bytes ? std::string(bytes) : encode_wav(std::vector<float>(samples, 0.1f), rate), "a.wav", "audio/wav"});
         return answer(cli.Post("/v1/audio/transcriptions", form));
     };
@@ -134,6 +139,33 @@ int main() {
     CHECK(transcribe(1600, 16000, "True").status == 200);
     check(transcribe(0, 16000, "false", "not a wav"), 400, "invalid_audio", "file");
     check(transcribe(1600, 8000), 400, "invalid_audio", "file");
+    // a value the model does not take, with the model's reason; the pipeline refuses it too
+    const Answer language = transcribe(1600, 16000, "false", nullptr, "xx");
+    check(language, 400, "invalid_value", "language");
+    CHECK(language.error.at("message") == "picky has no language 'xx'");
+    CHECK(transcribe(1600, 16000, "false", nullptr, "en").status == 200);
+    {
+        OmniRequest request;
+        request.inputs.pcm.assign(1600, 0.1f);
+        request.params["language"] = "xx";
+        std::string refused;
+        try {
+            m.client->submit(request);
+        } catch (const std::runtime_error & e) {
+            refused = e.what();
+        }
+        CHECK(refused == "picky-asr: parameter 'language': picky has no language 'xx'");
+        request.params["language"] = "en";
+        const std::string id = m.client->submit(request);
+        std::string text;
+        for (;;) {
+            const StreamItem item = m.client->recv(id);
+            CHECK(item.error.empty());
+            text += item.data.text;
+            if (item.done) break;
+        }
+        CHECK(text == "ok");
+    }
     check(answer(cli.Post("/v1/audio/speech", R"({"input": "hi"})", "application/json")), 404, "model_not_found", "model");
     check(answer(cli.Post("/v1/audio/speech", "{", "application/json")), 400, "invalid_request");
     // no such route: a JSON body too

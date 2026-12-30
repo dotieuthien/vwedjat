@@ -63,7 +63,10 @@ Terms:
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
   its own stages), which becomes the next stage's input. Its parameters
   (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
-  them from the items of its batches (`BatchItem::params`, `param()`).
+  them from the items of its batches (`BatchItem::params`, `param()`). A model refuses a
+  value it does not take in `Model::check_param()`, which the server (HTTP 400) and
+  `Coordinator::submit()` ask before the request is in: a runner that throws fails every
+  request of its batch.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values

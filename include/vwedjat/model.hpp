@@ -57,6 +57,12 @@ public:
     virtual std::string  describe() const = 0;
     virtual ModelCapabilities capabilities() const = 0;
 
+    // Why the model does not take this value of a request parameter (a language or a voice
+    // it does not have), or empty if it does. Asked before a request enters the pipeline: a
+    // runner that refused it there would fail every request of its batch. A name the model
+    // does not read is taken.
+    virtual std::string check_param(const std::string & /*name*/, const std::string & /*value*/) const { return {}; }
+
     // stages, the core scheduler of each and how they connect
     virtual PipelineConfig pipeline_config() const = 0;
 

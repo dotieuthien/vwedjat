@@ -28,7 +28,8 @@ public:
 
     const Model & model() const;
 
-    // whole input at once; returns the request id
+    // Whole input at once; returns the request id. This and open_session() throw
+    // std::runtime_error for a parameter the model does not take (Model::check_param).
     std::string submit(OmniRequest request);
 
     // input streamed in pieces (e.g. live microphone ASR)

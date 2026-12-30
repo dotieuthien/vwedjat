@@ -31,11 +31,12 @@ class Stage;
 
 class Coordinator {
 public:
-    explicit Coordinator(const Model & model); // labels the request metrics
+    explicit Coordinator(const Model & model); // labels the request metrics and checks the parameters: it outlives this
 
     void register_stage(Stage * stage); // the first one is the entry stage
 
-    // a new request; more input follows through append() unless input_done
+    // A new request; more input follows through append() unless input_done. Throws
+    // std::runtime_error for a parameter the model does not take (Model::check_param).
     std::string submit(OmniRequest request, bool input_done);
     void        append(const std::string & request_id, StagePayload chunk, bool input_done);
 
@@ -87,6 +88,7 @@ private:
     void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,
              ErrorKind kind);
 
+    const Model &                                       model_;
     double                                              sample_rate_;
     Metrics                                             metrics_;
     std::mutex                                          mu_;

@@ -151,6 +151,9 @@ struct LiveAsr : Model {
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
     ModelCapabilities capabilities() const override { return {true, true, false}; }
+    std::string check_param(const std::string & name, const std::string & value) const override { // any language but "xx"
+        return name == "language" && value == "xx" ? "live has no language 'xx'" : "";
+    }
     PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Session, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<LiveAsrSessionScheduler>(stage.params);
@@ -206,6 +209,7 @@ static void test_events() {
                             {"session", {{"audio", {{"input", {{"transcription", {{"language", language}}}}}}}}}}.dump();
             };
             expect_error(language_update(7), "invalid_event", "language", "c4");
+            expect_error(language_update("xx"), "invalid_value", "language", "c4"); // not one the model has
             // nothing of a refused update is applied: a good language beside a bad one, two that differ
             for (const json & other : {json(7), json("fr")}) {
                 expect_error(json{{"type", "session.update"}, {"event_id", "c5"},

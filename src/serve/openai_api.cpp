@@ -233,6 +233,13 @@ void transcribe_chunks(std::shared_ptr<ChunkedTranscription> st, bool stream, co
 // POST /v1/audio/transcriptions
 //
 
+// A value of a parameter the model does not take (Model::check_param): refused before the
+// request has a place, with the model's reason.
+void check_param(const Model & model, const char * name, const std::string & value) {
+    const std::string why = model.check_param(name, value);
+    if (!why.empty()) throw ProtocolError(why, name, "invalid_value");
+}
+
 void transcriptions(std::vector<ServedModel> & models, const httplib::Request & req, httplib::Response & res) {
     SpeechToTextForm form;
     auto field = [&](const char * key, const std::string & fallback) {
@@ -253,6 +260,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
         m = pick_model(models, &ModelCapabilities::transcription, form.model);
         if (!m) throw ProtocolError("no model that transcribes audio is loaded", "model", "model_not_found", 404);
         client = m->client.get();
+        if (!form.language.empty()) check_param(client->model(), "language", form.language);
         try {
             audio = decode_wav(form.file);
         } catch (const std::exception & e) {
@@ -338,6 +346,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
         body = CreateSpeechRequest::from_json(req.body);
         m    = pick_model(models, &ModelCapabilities::speech, body.model);
         if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
+        if (!body.voice.empty()) check_param(*m->model, "voice", body.voice);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
     }
@@ -516,6 +525,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
             throw ProtocolError("the language of a session cannot change once audio has been sent", "language",
                                 "cannot_update_language");
         }
+        if (!wanted.empty()) check_param(*m->model, "language", wanted);
         language = wanted;
         if (language.empty()) session.erase("input_audio_transcription");
         else                  session["input_audio_transcription"] = {{"language", language}};
