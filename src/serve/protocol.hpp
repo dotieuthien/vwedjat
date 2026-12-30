@@ -10,6 +10,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace vwedjat::serve {
 
@@ -18,11 +19,15 @@ namespace vwedjat::serve {
 //   400 invalid_request   a field is missing or invalid
 //   400 invalid_audio     not a WAV file, a format or sample rate the model does not take
 //   400 audio_too_long    past the model's limit
-//   400 input_too_long    the text to speak is past kMaxSpeechInput
+//   400 input_too_long    a text is past kMaxSpeechInput
 //   400 voice_not_found   the model has no such voice
 //   400 unsupported_parameter  the server, or the model, does not have this field
+//   403 uploads_disabled  the server keeps no voices (--voices-dir)
+//   404 voice_not_found   no uploaded voice to delete
 //   404 model_not_found   no loaded model serves this endpoint
 //   404 not_found         no such route
+//   409 voice_exists      the name of an upload is taken
+//   409 too_many_voices   the server keeps no more
 //   501 not_implemented   the model's code for it is not written yet
 //   500 internal_error    the model failed; the server log has the details
 //   503 server_busy       the model's running and queued requests are full (Retry-After)
@@ -47,16 +52,22 @@ struct CreateSpeechRequest {
     std::string model;
     std::string input;
     std::string voice;                    // a string or {"id": string}; empty or "default": the model's default
-    std::string response_format = "wav";  // wav | pcm
+    std::string response_format = "wav";  // one of audio_formats()
     bool        stream          = false;  // send the audio while it is generated
     bool        sse             = false;  // stream_format "sse": as speech.audio.* events; implies stream
-    std::map<std::string, std::string> params; // the sampling fields given (SpeechSupport::parameters), as OmniRequest takes them
+    int         sample_rate     = 0;      // of the audio sent; 0: the model's
+    std::string language;                 // BCP 47; empty: the model's choice
+    std::string ref_audio;                // the speaker to clone, a base64 data URL; empty: none
+    std::string ref_text;                 // what it says
+    std::map<std::string, std::string> params; // the fields of SpeechSupport::parameters given, as OmniRequest takes them
 
     static CreateSpeechRequest from_json(const std::string & body);
 
-    // Refuses what the model does not support, then adds the voice to `params` unless it
-    // is the default. `name`: the served name, for the messages.
-    void resolve(const std::string & name, const SpeechSupport & support);
+    // Refuses what the model does not support, then adds the language and the voice to
+    // `params`, unless it is the default. `name`: the served name, for the messages;
+    // `uploaded`: the voices clients uploaded. Returns whether `voice` is one of those.
+    bool resolve(const std::string & name, const SpeechSupport & support, int model_rate,
+                 const std::vector<std::string> & uploaded = {});
 };
 
 // POST /v1/audio/transcriptions, multipart form
@@ -70,8 +81,12 @@ struct SpeechToTextForm {
     void validate() const;
 };
 
+// whether `text` is UTF-8 of at most kMaxSpeechInput characters
+bool is_text(const std::string & text);
+
 // GET /v1/audio/voices
-nlohmann::json voice_list(const std::string & name, const SpeechSupport & support);
+nlohmann::json voice_list(const std::string & name, const SpeechSupport & support,
+                          const std::vector<std::string> & uploaded = {});
 
 // GET /v1/models, GET /model_info
 nlohmann::json model_card(const std::string & name, const Model & model);

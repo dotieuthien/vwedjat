@@ -47,8 +47,16 @@ std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
 // the request enters the pipeline, so a model lists only what its runners read from
 // OmniRequest::params, where each has the name it has here.
 struct SpeechSupport {
-    std::vector<std::string> voices;     // values of "voice"; the first is the default, used when "voice" is absent
-    std::vector<std::string> parameters; // of "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens"
+    // values of "voice"; the first is the default, used when "voice" is absent
+    std::vector<std::string> voices = {};
+    // of "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens",
+    // "speed" (1 is not passed on), "instructions" (the style of the delivery)
+    std::vector<std::string> parameters = {};
+    // values of "language", BCP 47 ("vi", "en-US"). A client's "vi-VN" is passed on as "vi"
+    // when only that is listed.
+    std::vector<std::string> languages = {};
+    // speaks with the voice of a recording: BatchItem::speaker
+    bool voice_cloning = false;
 };
 
 // Every model implements this. Implementations live in src/models/<name>/:

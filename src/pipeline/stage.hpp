@@ -65,9 +65,9 @@ private:
     void fail(const std::string & request_id, const std::string & error, ErrorKind kind);
 
     struct Waiting { // no free slot yet
-        StagePayload                         data;
-        bool                                 done = false;
-        std::shared_ptr<const RequestParams> params;
+        StagePayload                          data;
+        bool                                  done = false;
+        std::shared_ptr<const RequestContext> context;
     };
 
     StageConfig                    config_;
@@ -85,7 +85,7 @@ private:
     std::map<std::string, RequestId> id_of_;      // request id -> scheduler id
     std::map<RequestId, std::string> request_of_; // scheduler id -> request id
     std::map<RequestId, StagePayload> input_;     // received, not scheduled yet
-    std::map<RequestId, std::shared_ptr<const RequestParams>> params_; // of the requests that have any
+    std::map<RequestId, std::shared_ptr<const RequestContext>> context_; // of the requests that have any
     std::deque<std::pair<std::string, Waiting>> waiting_queue_; // arrival order
 
     // vwedjat_stage_* series of this stage

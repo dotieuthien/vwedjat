@@ -22,7 +22,7 @@ int main() {
     std::vector<ServedModel> none;
     const auto spec = openapi_spec(none, /*with_metrics =*/ true);
     CHECK(spec["openapi"] == "3.0.3");
-    for (const char * path : {"/v1/audio/transcriptions", "/v1/realtime", "/v1/audio/speech", "/v1/audio/voices", "/v1/models", "/model_info", "/health", "/metrics"}) {
+    for (const char * path : {"/v1/audio/transcriptions", "/v1/realtime", "/v1/audio/speech", "/v1/audio/voices", "/v1/audio/voices/{id}", "/v1/models", "/model_info", "/health", "/metrics"}) {
         CHECK(spec["paths"].contains(path));
     }
     const auto & form = spec["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"];
@@ -35,6 +35,9 @@ int main() {
         const auto & parameters = spec["paths"][path]["get"]["parameters"];
         CHECK(parameters.is_array() && parameters.size() == 1 && parameters[0]["name"] == "model");
     }
+    CHECK(spec["paths"]["/v1/audio/voices"]["post"]["requestBody"]["content"].contains("multipart/form-data"));
+    const auto & id = spec["paths"]["/v1/audio/voices/{id}"]["delete"]["parameters"];
+    CHECK(id.is_array() && id.size() == 1 && id[0]["in"] == "path");
     CHECK(spec["components"]["schemas"].contains("Error"));
     CHECK(!openapi_spec(none, /*with_metrics =*/ false)["paths"].contains("/metrics"));
 

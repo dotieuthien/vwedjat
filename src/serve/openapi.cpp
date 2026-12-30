@@ -3,6 +3,7 @@
 
 #include "serve/openapi.hpp"
 
+#include "serve/audio_encoder.hpp"
 #include "serve/protocol.hpp"
 
 namespace vwedjat::serve {
@@ -76,8 +77,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
 
     json speech = {
         {"summary", "Synthesize speech"},
-        {"description", "OpenAI-compatible. The audio is 16-bit mono at the model's rate, which X-Sample-Rate "
-                        "gives. With stream=true it is sent as it is generated (a streamed WAV has 0xFFFFFFFF as its "
+        {"description", "OpenAI-compatible. The audio is mono, at the model's rate unless sample_rate asks for "
+                        "another; X-Sample-Rate gives it. With stream=true it is sent as it is generated (a streamed WAV has 0xFFFFFFFF as its "
                         "sizes). With stream_format=sse it comes in server-sent events: speech.audio.delta, whose audio "
                         "is the next bytes of the file in base64, then speech.audio.done, or error. A field the server or "
                         "the model does not support is refused, not ignored: /model_info lists what each model takes."},
@@ -88,7 +89,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"input", {{"type", "string"}, {"minLength", 1}, {"maxLength", kMaxSpeechInput}, {"example", "Xin chào"}}},
                 {"model", {{"type", "string"}, {"example", tts_models.empty() ? json("tts-1") : tts_models[0]}}},
                 {"voice", {{"type", "string"}, {"default", "default"}, {"description", "A name from /v1/audio/voices, also as {\"id\": name}"}}},
-                {"response_format", {{"type", "string"}, {"enum", {"wav", "pcm"}}, {"default", "wav"}}},
+                {"response_format", {{"type", "string"}, {"enum", audio_formats()}, {"default", "wav"}}},
                 {"stream", {{"type", "boolean"}, {"default", false}}},
                 {"stream_format", {{"type", "string"}, {"enum", {"audio", "sse"}}, {"default", "audio"}, {"description", "sse implies stream"}}},
                 {"seed", {{"type", "integer"}, {"minimum", 0}, {"description", "Per model, as the fields below"}}},
@@ -97,12 +98,20 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"top_k", {{"type", "integer"}, {"minimum", 1}}},
                 {"repetition_penalty", {{"type", "number"}, {"minimum", 0}, {"exclusiveMinimum", true}, {"maximum", 2}}},
                 {"max_new_tokens", {{"type", "integer"}, {"minimum", 1}}},
+                {"speed", {{"type", "number"}, {"minimum", 0.25}, {"maximum", 4}, {"default", 1}}},
+                {"instructions", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "The style of the delivery"}}},
+                {"language", {{"type", "string"}, {"description", "BCP 47 (vi, en-US), of those /model_info lists"}}},
+                {"sample_rate", {{"type", "integer"}, {"description", "8000, 16000, 24000, 48000 or the model's"}}},
+                {"ref_audio", {{"type", "string"}, {"description", "A recording of the speaker to sound like, for a model with voice_cloning: a WAV of 3 to 30 s as a data URL (data:audio/wav;base64,...)"}}},
+                {"ref_text", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "What ref_audio says"}}},
             }},
         }}}}}}}},
         {"responses", {
             {"200", {{"description", "The audio"}, {"content", {
                 {"audio/wav", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
                 {"audio/pcm", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
+                {"audio/mpeg", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
+                {"audio/ogg", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
                 {"text/event-stream", {{"schema", {{"type", "string"}}}}},
             }}}},
         }},
@@ -117,6 +126,39 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"schema", {{"type", "string"}}},
     }});
     voices["get"]["responses"]["404"] = error_responses()["404"];
+
+    const json error_body = {{"application/json", {{"schema", {{"$ref", "#/components/schemas/Error"}}}}}};
+    voices["post"] = {
+        {"summary", "Upload a voice"},
+        {"description", "Keeps a recording as a voice of the models that clone voices, for the voice field of "
+                        "/v1/audio/speech. Needs --voices-dir."},
+        {"requestBody", {{"required", true}, {"content", {{"multipart/form-data", {{"schema", {
+            {"type", "object"},
+            {"required", {"name", "audio_sample", "consent"}},
+            {"properties", {
+                {"name", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_-]{1,64}$"}}},
+                {"audio_sample", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 3 to 30 s, up to 10 MiB"}}},
+                {"consent", {{"type", "string"}, {"description", "How the speaker agreed to this use; kept with the voice, not checked"}}},
+                {"ref_text", {{"type", "string"}, {"description", "What the recording says"}}},
+            }},
+        }}}}}}}},
+        {"responses", {
+            {"200", {{"description", "The voice; its id is its name"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}}},
+            {"400", {{"description", "invalid_request, invalid_audio, unsupported_parameter"}, {"content", error_body}}},
+            {"403", {{"description", "uploads_disabled: no --voices-dir"}, {"content", error_body}}},
+            {"404", {{"description", "model_not_found: no loaded model clones voices"}, {"content", error_body}}},
+            {"409", {{"description", "voice_exists, too_many_voices"}, {"content", error_body}}},
+        }},
+    };
+    const json delete_voice = {
+        {"summary", "Delete an uploaded voice"},
+        {"parameters", json::array({{{"name", "id"}, {"in", "path"}, {"required", true}, {"schema", {{"type", "string"}}}}})},
+        {"responses", {
+            {"200", {{"description", "Deleted"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}}},
+            {"403", {{"description", "uploads_disabled: no --voices-dir"}, {"content", error_body}}},
+            {"404", {{"description", "voice_not_found: a model's own voices cannot be deleted"}, {"content", error_body}}},
+        }},
+    };
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
     const json realtime = {
@@ -147,6 +189,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"/v1/realtime", {{"get", realtime}}},
         {"/v1/audio/speech", {{"post", speech}}},
         {"/v1/audio/voices", voices},
+        {"/v1/audio/voices/{id}", {{"delete", delete_voice}}},
         {"/v1/models", get("List models", "The served models: id is the served name (--served-model-name), arch the architecture.",
                            {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
         {"/model_info", get("Model details", "Task, sample rate and pipeline stages of each served model, and the voices and "
@@ -174,7 +217,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"param", {{"type", "string"}, {"nullable", true}, {"description", "The field at fault"}}},
                 {"code", {{"type", "string"}, {"description", "What went wrong, for a program: invalid_request, "
                           "invalid_audio, audio_too_long, input_too_long, voice_not_found, unsupported_parameter, "
-                          "model_not_found, not_found, not_implemented, "
+                          "model_not_found, not_found, uploads_disabled, voice_exists, too_many_voices, not_implemented, "
                           "internal_error, server_busy, request_aborted"}}}}}}}}},
         }}}}}},
     };

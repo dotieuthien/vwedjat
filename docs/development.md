@@ -280,8 +280,10 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
-       that decodes audio as it comes). A TTS model lists its voices and the sampling
-       parameters its runners read in `speech_support()`: the server refuses any other.
+       that decodes audio as it comes). A TTS model lists its voices, the
+       parameters its runners read and its languages in `speech_support()`: the server refuses any
+       other. One with `voice_cloning` reads the speaker's recording from `BatchItem::speaker`, and may
+       keep what it computes from it under `SpeakerReference::id`.
        An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;

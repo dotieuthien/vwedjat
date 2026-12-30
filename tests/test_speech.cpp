@@ -2,102 +2,22 @@
 // the voice and the sampling fields down to the model's runner, and the refusal of what
 // the server or the model does not support.
 
-#include <vwedjat/vwedjat.hpp>
+#include "speech_fixture.hpp"
 
 #include "serve/audio.hpp"
-#include "serve/openai_api.hpp"
+#include "serve/audio_encoder.hpp"
 #include "serve/protocol.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#include <cstdio>
-#include <cstdlib>
-#include <map>
-#include <mutex>
-#include <stdexcept>
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <thread>
 #include <vector>
 
-using namespace vwedjat;
-using namespace vwedjat::serve;
 using nlohmann::json;
-
-#define CHECK(cond)                                                                       \
-    do {                                                                                  \
-        if (!(cond)) {                                                                    \
-            std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #cond); \
-            std::exit(1);                                                                 \
-        }                                                                                 \
-    } while (0)
-
-constexpr int kRate = 24000;
-
-static std::mutex    g_mu;
-static RequestParams g_params; // what the runner was given for the last request
-
-// Text in, a quarter of a second of audio per letter, one letter a step. A '!' fails.
-struct SpellerRunner : ModelRunner {
-    std::map<RequestId, std::string> left; // by request
-
-    std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
-        std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < batch.items.size(); ++i) {
-            const BatchItem & item = batch.items[i];
-            std::string & text = left[item.id];
-            if (item.phase == Phase::Prefill) {
-                text += inputs[i].text;
-                std::lock_guard<std::mutex> lock(g_mu);
-                g_params = *item.params;
-                out.push_back({item.id, {}, false});
-                continue;
-            }
-            const char c = text.front();
-            text.erase(0, 1);
-            if (c == '!') throw std::runtime_error("speller: cannot open /secret/kernel.bin");
-            StagePayload audio;
-            audio.pcm.assign(kRate / 4, 0.5f);
-            out.push_back({item.id, audio, text.empty()});
-        }
-        return out;
-    }
-};
-
-struct SpellerTtsOmniScheduler : OmniScheduler {
-    using OmniScheduler::OmniScheduler;
-    const char * name() const override { return "speller_tts_omni_scheduler"; }
-};
-
-struct Speller : Model {
-    const char *      arch() const override { return "speller"; }
-    Task              task() const override { return Task::TTS; }
-    uint32_t          sample_rate() const override { return kRate; }
-    std::string       describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {false, false, true}; }
-    SpeechSupport     speech_support() const override { return support; }
-    PipelineConfig    pipeline_config() const override { return {{{"tts", SchedulerKind::Omni, SchedulerParams{}, ""}}}; }
-    std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
-        return std::make_unique<SpellerTtsOmniScheduler>(stage.params);
-    }
-    std::unique_ptr<ModelRunner> create_model_runner(const StageConfig &) const override {
-        return std::make_unique<SpellerRunner>();
-    }
-
-    SpeechSupport support;
-};
-
-static ServedModel serve_speller(const char * name, SpeechSupport support) {
-    ServedModel m;
-    auto model     = std::make_unique<Speller>();
-    model->support = std::move(support);
-    m.name   = name;
-    m.model  = std::move(model);
-    m.runner = std::make_unique<PipelineRunner>(*m.model);
-    m.runner->start();
-    m.client = std::make_unique<Client>(*m.runner);
-    return m;
-}
 
 // the JSON of every "data:" line
 static std::vector<json> events(const std::string & body) {
@@ -115,7 +35,7 @@ static std::vector<json> events(const std::string & body) {
 int main() {
     std::vector<ServedModel> models;
     models.push_back(serve_speller("plain", {}));
-    models.push_back(serve_speller("voiced", {{"lan", "minh"}, {"seed", "temperature", "top_p", "top_k"}}));
+    models.push_back(serve_speller("voiced", {{"lan", "minh"}, {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}, {"vi", "en-US"}}));
 
     httplib::Server app;
     create_app(app, models);
@@ -221,6 +141,44 @@ int main() {
     refused({{"input", "a"}, {"instructions", "whisper"}}, "unsupported_parameter", "instructions");
     CHECK(speak({{"input", "a"}, {"speed", 1.0}, {"instructions", ""}, {"seed", nullptr}, {"voice", nullptr}})->status == 200);
 
+    // speed, instructions and language, for a model that lists them
+    CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1.5}, {"instructions", "whisper"}, {"language", "vi-VN"}})->status == 200);
+    CHECK(params() == (RequestParams{{"speed", "1.5"}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
+    CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1}, {"language", "EN-us"}})->status == 200);
+    CHECK(params() == (RequestParams{{"language", "en-US"}}));
+    refused({{"model", "voiced"}, {"input", "a"}, {"language", "en"}}, "invalid_request", "language"); // of which region?
+    refused({{"model", "voiced"}, {"input", "a"}, {"language", "fr"}}, "invalid_request", "language");
+    refused({{"model", "plain"}, {"input", "a"}, {"language", "vi"}}, "unsupported_parameter", "language");
+    refused({{"model", "voiced"}, {"input", "a"}, {"speed", 4.5}}, "invalid_request", "speed");
+
+    // another sample rate: the same length in time, complete or streamed
+    for (bool stream : {false, true}) {
+        const auto r = speak({{"input", "abc"}, {"sample_rate", 8000}, {"stream", stream}});
+        CHECK(r && r->status == 200 && r->get_header_value("X-Sample-Rate") == "8000");
+        const Audio audio = decode_wav(r->body);
+        CHECK(audio.sample_rate == 8000 && audio.samples.size() == 6000);
+        CHECK(std::fabs(audio.samples[3000] - 0.5f) < 1e-3f);
+    }
+    CHECK(speak({{"input", "a"}, {"sample_rate", kRate}, {"response_format", "pcm"}})->body == encode_pcm16(std::vector<float>(kRate / 4, 0.5f)));
+    refused({{"input", "a"}, {"sample_rate", 11025}}, "invalid_request", "sample_rate");
+    refused({{"input", "a"}, {"sample_rate", "8000"}}, "invalid_request", "sample_rate");
+
+    // mp3 and opus: a build has them or says that it does not
+    for (const char * format : {"mp3", "opus"}) {
+        const std::vector<std::string> & formats = audio_formats();
+        if (std::find(formats.begin(), formats.end(), format) == formats.end()) {
+            CHECK(refused({{"input", "a"}, {"response_format", format}}, "invalid_request", "response_format").find("built without") != std::string::npos);
+            continue;
+        }
+        const std::string start = format == std::string("mp3") ? "\xff" : "OggS";
+        for (bool stream : {false, true}) {
+            const auto r = speak({{"input", "abc"}, {"response_format", format}, {"stream", stream}});
+            CHECK(r && r->status == 200 && r->get_header_value("Content-Type") == audio_content_type(format));
+            CHECK(r->body.rfind(start, 0) == 0 && r->body.size() > 1000 && r->body.size() < pcm.size());
+            CHECK(!r->has_header("X-Bit-Depth"));
+        }
+    }
+
     // values out of range
     refused({{"model", "voiced"}, {"input", "a"}, {"seed", -1}}, "invalid_request", "seed");
     refused({{"model", "voiced"}, {"input", "a"}, {"seed", 9223372036854775808ull}}, "invalid_request", "seed");
@@ -229,7 +187,7 @@ int main() {
     refused({{"model", "voiced"}, {"input", "a"}, {"temperature", "hot"}}, "invalid_request", "temperature");
     refused({{"model", "voiced"}, {"input", "a"}, {"top_p", 0}}, "invalid_request", "top_p");
     refused({{"model", "voiced"}, {"input", "a"}, {"top_k", 0}}, "invalid_request", "top_k");
-    refused({{"input", "a"}, {"response_format", "mp3"}}, "invalid_request", "response_format");
+    refused({{"input", "a"}, {"response_format", "flac"}}, "invalid_request", "response_format");
     refused({{"input", "a"}, {"stream_format", "json"}}, "invalid_request", "stream_format");
     refused({{"input", ""}}, "invalid_request", "input");
 
@@ -249,7 +207,8 @@ int main() {
         CHECK(plain.at("model") == "plain" && plain.at("default_voice") == "default" && plain.at("voices").empty());
         const json info = json::parse(cli.Get("/model_info")->body).at("models");
         CHECK(info.at(1).at("speech") == json({{"voices", {"lan", "minh"}}, {"default_voice", "lan"},
-                                               {"parameters", {"seed", "temperature", "top_p", "top_k"}}}));
+                                               {"parameters", {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}},
+                                               {"languages", {"vi", "en-US"}}, {"voice_cloning", false}}));
     }
 
     app.stop();

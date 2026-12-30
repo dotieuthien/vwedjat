@@ -81,6 +81,10 @@ struct BatchItem {
     // batch no stage has run.
     const RequestParams * params = nullptr;
 
+    // the recording of the speaker the request is to sound like (OmniRequest::speaker), set
+    // as `params` is; null when there is none
+    const SpeakerReference * speaker = nullptr;
+
     // the request's parameter `key`; null when the request does not give it
     const std::string * param(const std::string & key) const {
         if (!params) return nullptr;

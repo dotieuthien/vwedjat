@@ -128,7 +128,7 @@ bool Stage::process_input_requests(std::vector<IncomingMessage> & messages) {
         }
         w->second.data.append(std::move(msg.data));
         w->second.done = w->second.done || done;
-        if (msg.params) w->second.params = std::move(msg.params);
+        if (msg.context) w->second.context = std::move(msg.context);
     }
     return changed;
 }
@@ -144,7 +144,7 @@ bool Stage::admit_waiting() {
         id_of_[rid]      = id;
         request_of_[id]  = rid;
         input_[id]       = std::move(w.data);
-        if (w.params) params_[id] = std::move(w.params);
+        if (w.context) context_[id] = std::move(w.context);
         scheduler_->push_input(id, input_[id].n_units(), w.done);
         waiting_queue_.pop_front();
         admitted = true;
@@ -154,12 +154,14 @@ bool Stage::admit_waiting() {
 
 void Stage::run_batch(ScheduleBatch & batch) {
     // Prefill items consume their input in order; Decode items take none
-    static const RequestParams no_params;
+    static const RequestContext no_context;
     std::vector<StagePayload> inputs;
     for (BatchItem & item : batch.items) {
         inputs.push_back(item.phase == Phase::Prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
-        const auto params = params_.find(item.id);
-        item.params = params == params_.end() ? &no_params : params->second.get();
+        const auto found = context_.find(item.id);
+        const RequestContext & context = found == context_.end() ? no_context : *found->second;
+        item.params  = &context.params;
+        item.speaker = context.speaker.get();
     }
 
     const auto start = std::chrono::steady_clock::now();
@@ -211,7 +213,7 @@ bool Stage::retire_done() {
         request_of_.erase(req.id);
         id_of_.erase(rid);
         input_.erase(req.id);
-        params_.erase(req.id);
+        context_.erase(req.id);
         any = true;
     }
     return any;
@@ -220,13 +222,13 @@ bool Stage::retire_done() {
 void Stage::route(RequestId id, StagePayload data, bool done, int64_t audio_done) {
     const std::string & request_id = request_of_.at(id);
     if (next_) {
-        const auto found = params_.find(id);
-        const std::shared_ptr<const RequestParams> params = found == params_.end() ? nullptr : found->second;
+        const auto found = context_.find(id);
+        const std::shared_ptr<const RequestContext> context = found == context_.end() ? nullptr : found->second;
         if (!data.empty()) {
-            next_->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(data), params});
+            next_->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(data), context});
         }
         if (done) {
-            next_->submit({request_id, IncomingMessage::Type::StreamDone, {}, params});
+            next_->submit({request_id, IncomingMessage::Type::StreamDone, {}, context});
         }
         return;
     }

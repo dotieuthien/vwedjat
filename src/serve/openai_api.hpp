@@ -7,7 +7,7 @@
 //   GET  /model_info
 //   POST /v1/audio/transcriptions
 //   POST /v1/audio/speech
-//   GET  /v1/audio/voices
+//   GET, POST /v1/audio/voices, DELETE /v1/audio/voices/{id}
 //   GET  /metrics                    (with enable_metrics)
 //   GET  /openapi.json, GET /docs    OpenAPI description, Swagger UI
 
@@ -17,6 +17,7 @@
 
 #include "serve/admission.hpp"
 #include "serve/transcription_chunking.hpp"
+#include "serve/voice_store.hpp"
 
 #include <memory>
 #include <vector>
@@ -37,7 +38,9 @@ struct ServedModel {
     std::shared_ptr<Admission>      admission; // --max-running-requests, --max-queued-requests; null = no limit
 };
 
-// The routes, and GET / a page to try the models from a browser.
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false);
+// The routes, and GET / a page to try the models from a browser. `voices` holds the uploaded
+// voices and outlives the server; null: uploads are refused.
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics = false,
+                VoiceStore * voices = nullptr);
 
 } // namespace vwedjat::serve

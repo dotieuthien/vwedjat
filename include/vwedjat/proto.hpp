@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,15 @@ struct StagePayload {
 // Parameters of a request, by name (e.g. "voice", "language").
 using RequestParams = std::map<std::string, std::string>;
 
+// A recording of the speaker a request is to sound like (voice cloning).
+struct SpeakerReference {
+    std::vector<float> pcm;  // mono, at the model's sample rate
+    std::string        text; // what the recording says; empty: not known
+    // The same id is the same recording and text, so a runner may keep what it computed
+    // from it for later requests; empty: a recording of this request only.
+    std::string        id;
+};
+
 // What a client submits: the input of the entry stage, plus request parameters that the
 // model runners of every stage may read (BatchItem::params).
 struct OmniRequest {
@@ -37,6 +47,8 @@ struct OmniRequest {
     // also hand the client an item each time more of the input audio is through the
     // pipeline, text or not (StreamItem::audio_done)
     bool          report_progress = false;
+    // the voice to speak with (BatchItem::speaker); null: a voice of the model's own
+    std::shared_ptr<const SpeakerReference> speaker;
 };
 
 enum class RequestState { Pending, Running, Completed, Failed, Aborted };

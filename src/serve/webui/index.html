@@ -334,11 +334,19 @@ async function loadModels() {
 }
 fetch("/metrics", { method: "HEAD" }).then((r) => { $("metrics").hidden = !r.ok; }).catch(() => {});
 
-// the voices of the chosen model; one without named voices has only its default
-function updateVoices() {
-  const speech = (state.info[$("tts-model").value] || {}).speech;
-  const voices = speech && speech.voices.length ? speech.voices : ["default"];
-  $("voice").replaceChildren(...voices.map((v) => new Option(v, v)));
+// the voices of the chosen model and those uploaded for it; one without any has only its default
+async function updateVoices() {
+  const model = $("tts-model").value;
+  let voices = [];
+  if (model) {
+    try {
+      const v = await fetch("/v1/audio/voices?model=" + encodeURIComponent(model)).then((r) => r.json());
+      voices = [...v.voices, ...v.uploaded_voices];
+      if (!v.voices.length) voices.unshift(v.default_voice);
+    } catch {}
+  }
+  if (model !== $("tts-model").value) return; // another was chosen meanwhile
+  $("voice").replaceChildren(...(voices.length ? voices : ["default"]).map((v) => new Option(v, v)));
 }
 
 function setMode(mode) {
@@ -762,7 +770,7 @@ async function speak() {
     const t0 = performance.now();
     const res = await fetch("/v1/audio/speech", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model, input: text, voice: $("voice").value, response_format: "wav" }),
+      body: JSON.stringify({ model, input: text, voice: $("voice").value || "default", response_format: "wav" }),
     });
     if (!res.ok) throw new Error(await apiError(res));
     const blob = await res.blob(), total = (performance.now() - t0) / 1000;

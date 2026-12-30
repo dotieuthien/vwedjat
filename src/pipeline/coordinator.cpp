@@ -96,15 +96,15 @@ std::string Coordinator::submit(OmniRequest request, bool input_done) {
     metrics_.active.inc();
     count_input(*info, request.inputs, input_done);
 
-    // the stages hand the parameters on with the request's output
-    std::shared_ptr<const RequestParams> params;
-    if (!request.params.empty()) {
-        params = std::make_shared<const RequestParams>(std::move(request.params));
+    // the stages hand the context on with the request's output
+    std::shared_ptr<const RequestContext> context;
+    if (!request.params.empty() || request.speaker) {
+        context = std::make_shared<const RequestContext>(RequestContext{std::move(request.params), std::move(request.speaker)});
     }
     Stage * entry = stages_.front();
-    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs), params});
+    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs), context});
     if (input_done) {
-        entry->submit({id, IncomingMessage::Type::StreamDone, {}, params});
+        entry->submit({id, IncomingMessage::Type::StreamDone, {}, context});
     }
     return id;
 }
