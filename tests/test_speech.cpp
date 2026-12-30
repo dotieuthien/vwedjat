@@ -7,6 +7,7 @@
 #include "serve/audio.hpp"
 #include "serve/audio_encoder.hpp"
 #include "serve/protocol.hpp"
+#include "serve/speech_service.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -32,10 +33,51 @@ static std::vector<json> events(const std::string & body) {
     return out;
 }
 
+template <typename F>
+static std::string logic_error(F && f) {
+    try {
+        f();
+    } catch (const std::logic_error & e) {
+        return e.what();
+    }
+    return "";
+}
+
+// what a runner reads of a request
+static void test_typed_parameters() {
+    const RequestParams params{{"voice", "lan"}, {"seed", "9223372036854775807"}, {"temperature", "1e-05"}, {"top_k", "20"}, {"speed", "1.5"}};
+    BatchItem item{};
+    CHECK(item.integer(SpeechParameter::Seed, 7) == 7 && item.text(SpeechParameter::Voice).empty()); // no request
+    item.params = &params;
+    CHECK(item.text(SpeechParameter::Voice) == "lan" && item.text(SpeechParameter::Language, "vi") == "vi");
+    CHECK(item.integer(SpeechParameter::Seed, 0) == 9223372036854775807);
+    CHECK(item.number(SpeechParameter::Temperature, 1.0) == 1e-5 && item.number(SpeechParameter::TopP, 0.9) == 0.9);
+    CHECK(item.number(SpeechParameter::TopK, 0) == 20.0);
+    CHECK(logic_error([&] { item.integer(SpeechParameter::Speed, 1); }).find("speed is '1.5'") != std::string::npos);
+    CHECK(!logic_error([&] { item.number(SpeechParameter::Voice, 1); }).empty());
+}
+
+// contradictions in what a model declares are found when it is loaded
+static void test_check_speech_support() {
+    SpeechSupport good{{"lan", "minh"}, {SpeechParameter::Seed}, {"vi"}, VoiceCloning{}};
+    check_speech_support("m", good);
+    check_speech_support("m", {});
+    check_speech_support("m", {{}, {}, {}, VoiceCloning{true, true, true}});
+    CHECK(logic_error([] { check_speech_support("m", {{"lan"}, {}, {}, VoiceCloning{true}}); }).find("without voices") != std::string::npos);
+    CHECK(!logic_error([] { check_speech_support("m", {{"lan", "Lan"}}); }).empty());
+    CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Voice}}); }).empty());
+    CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Language}}); }).empty());
+}
+
 int main() {
+    test_typed_parameters();
+    test_check_speech_support();
+
     std::vector<ServedModel> models;
     models.push_back(serve_speller("plain", {}));
-    models.push_back(serve_speller("voiced", {{"lan", "minh"}, {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}, {"vi", "en-US"}}));
+    models.push_back(serve_speller("voiced", {{"lan", "minh"}, {SpeechParameter::Seed, SpeechParameter::Temperature, SpeechParameter::TopP,
+                                                                 SpeechParameter::TopK, SpeechParameter::Speed, SpeechParameter::Instructions},
+                                             {"vi", "en-US"}}));
 
     httplib::Server app;
     create_app(app, models);
@@ -125,7 +167,9 @@ int main() {
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", {{"id", "lan"}}}})->status == 200);
     CHECK(params() == (RequestParams{{"voice", "lan"}}));
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", "default"}})->status == 200);
-    CHECK(params().empty());
+    CHECK(params() == (RequestParams{{"voice", "lan"}})); // the runner is told which voice that is
+    CHECK(speak({{"model", "voiced"}, {"input", "a"}})->status == 200);
+    CHECK(params() == (RequestParams{{"voice", "lan"}}));
 
     // a voice the model does not have is never another speaker
     CHECK(refused({{"model", "voiced"}, {"input", "a"}, {"voice", "alloy"}}, "voice_not_found", "voice").find("lan, minh") != std::string::npos);
@@ -143,9 +187,9 @@ int main() {
 
     // speed, instructions and language, for a model that lists them
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1.5}, {"instructions", "whisper"}, {"language", "vi-VN"}})->status == 200);
-    CHECK(params() == (RequestParams{{"speed", "1.5"}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", "1.5"}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1}, {"language", "EN-us"}})->status == 200);
-    CHECK(params() == (RequestParams{{"language", "en-US"}}));
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"language", "en-US"}}));
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "en"}}, "invalid_request", "language"); // of which region?
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "fr"}}, "invalid_request", "language");
     refused({{"model", "plain"}, {"input", "a"}, {"language", "vi"}}, "unsupported_parameter", "language");

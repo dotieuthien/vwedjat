@@ -5,6 +5,22 @@
 
 namespace vwedjat {
 
+const char * to_string(SpeechParameter parameter) {
+    switch (parameter) {
+        case SpeechParameter::Voice:             return "voice";
+        case SpeechParameter::Language:          return "language";
+        case SpeechParameter::Instructions:      return "instructions";
+        case SpeechParameter::Seed:              return "seed";
+        case SpeechParameter::Temperature:       return "temperature";
+        case SpeechParameter::TopP:              return "top_p";
+        case SpeechParameter::TopK:              return "top_k";
+        case SpeechParameter::RepetitionPenalty: return "repetition_penalty";
+        case SpeechParameter::MaxNewTokens:      return "max_new_tokens";
+        case SpeechParameter::Speed:             return "speed";
+    }
+    return "?";
+}
+
 void StagePayload::append(const StagePayload & other) {
     pcm.insert(pcm.end(), other.pcm.begin(), other.pcm.end());
     tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());

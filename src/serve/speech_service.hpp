@@ -14,6 +14,10 @@
 
 namespace vwedjat::serve {
 
+// Throws std::logic_error when what a model says it supports contradicts itself: some
+// requests would be refused whatever they ask, or a parameter would not reach it.
+void check_speech_support(const std::string & name, const SpeechSupport & support);
+
 class SpeechService {
 public:
     // `models` outlives the service. `voices`: null when the server keeps none (no --voices-dir).
@@ -23,21 +27,18 @@ public:
         ServedModel * model;
         OmniRequest   request; // for model->client
     };
-    // Picks the model, refuses what it does not support and finds the speaker. Moves the
-    // text and the parameters out of `body`.
-    GenerateRequest build_generate_request(CreateSpeechRequest & body) const;
+    // Picks the model, refuses what it does not support and finds the speaker.
+    GenerateRequest build_generate_request(const CreateSpeechRequest & body) const;
 
     // the answers of GET, POST /v1/audio/voices and DELETE /v1/audio/voices/{id}
     nlohmann::json list_voices(const std::string & model) const;
-    nlohmann::json upload_voice(UploadedVoice voice, const std::string & wav);
+    nlohmann::json upload_voice(const VoiceUpload & upload);
     nlohmann::json delete_voice(const std::string & id);
-
-    void check_uploads() const; // throws when the server keeps no voices
 
 private:
     ServedModel &              pick_speech_model(const std::string & name) const;
+    SpeakerSampleStore &       uploads() const; // throws when the server keeps no voices
     std::vector<UploadedVoice> uploaded_voices() const;
-    std::shared_ptr<const SpeakerReference> resolve_uploaded_voice_reference(const std::string & voice, int sample_rate) const;
 
     std::vector<ServedModel> &          models_;
     std::unique_ptr<SpeakerSampleStore> voices_;

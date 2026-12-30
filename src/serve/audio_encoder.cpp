@@ -23,7 +23,7 @@ namespace {
 
 class PcmEncoder : public AudioEncoder {
 public:
-    explicit PcmEncoder(std::string header) : header_(std::move(header)) {}
+    PcmEncoder(int sample_rate, std::string header) : AudioEncoder(sample_rate), header_(std::move(header)) {}
 
     std::string encode(const std::vector<float> & pcm) override {
         std::string out = std::move(header_) + encode_pcm16(pcm);
@@ -46,7 +46,7 @@ private:
 
 class Mp3Encoder : public AudioEncoder {
 public:
-    explicit Mp3Encoder(int sample_rate) : lame_(lame_init(), &lame_close) {
+    explicit Mp3Encoder(int sample_rate) : AudioEncoder(sample_rate), lame_(lame_init(), &lame_close) {
         if (!lame_) throw std::runtime_error("mp3: lame_init failed");
         lame_global_flags * g = lame_.get();
         lame_set_num_channels(g, 1);
@@ -96,7 +96,8 @@ void put_le(std::string & out, uint64_t value, int bytes) {
 // Opus packets of 20 ms in an Ogg file (RFC 3533, RFC 7845)
 class OggOpusEncoder : public AudioEncoder {
 public:
-    explicit OggOpusEncoder(int sample_rate) : rate_(sample_rate), frame_(size_t(sample_rate / 50)), enc_(nullptr, &opus_encoder_destroy) {
+    explicit OggOpusEncoder(int sample_rate)
+        : AudioEncoder(sample_rate), frame_(size_t(sample_rate / 50)), enc_(nullptr, &opus_encoder_destroy) {
         int error = OPUS_OK;
         enc_.reset(opus_encoder_create(sample_rate, 1, OPUS_APPLICATION_AUDIO, &error));
         opus_int32 lookahead = 0;
@@ -149,7 +150,7 @@ public:
 private:
     static constexpr int kFirst = 2, kLast = 4; // page flags
 
-    int64_t ticks(int64_t samples) const { return samples * 48000 / rate_; } // Ogg Opus counts at 48 kHz
+    int64_t ticks(int64_t samples) const { return samples * 48000 / sample_rate(); } // Ogg Opus counts at 48 kHz
 
     void encode_frame(const float * x) {
         std::array<unsigned char, 1500> packet;
@@ -191,7 +192,6 @@ private:
         n_packets_ = 0;
     }
 
-    int                rate_;
     size_t             frame_;        // samples of a packet
     std::unique_ptr<OpusEncoder, void (*)(OpusEncoder *)> enc_;
     int64_t            skip_    = 0;  // the encoder's delay, in samples
@@ -206,8 +206,9 @@ private:
 
 #endif
 
-bool one_of(int value, std::initializer_list<int> list) {
-    return std::find(list.begin(), list.end(), value) != list.end();
+// `sample_rate` when the format has it, otherwise 48000
+[[maybe_unused]] int rate_of(int sample_rate, std::initializer_list<int> rates) {
+    return std::find(rates.begin(), rates.end(), sample_rate) != rates.end() ? sample_rate : 48000;
 }
 
 } // namespace
@@ -232,20 +233,14 @@ const char * audio_content_type(const std::string & format) {
     return "audio/wav";
 }
 
-int encoder_sample_rate(const std::string & format, int sample_rate) {
-    if (format == "mp3" && !one_of(sample_rate, {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000})) return 48000;
-    if (format == "opus" && !one_of(sample_rate, {8000, 12000, 16000, 24000, 48000})) return 48000;
-    return sample_rate;
-}
-
 std::unique_ptr<AudioEncoder> make_audio_encoder(const std::string & format, int sample_rate) {
-    if (format == "wav") return std::make_unique<PcmEncoder>(wav_stream_header(sample_rate));
-    if (format == "pcm") return std::make_unique<PcmEncoder>("");
+    if (format == "wav") return std::make_unique<PcmEncoder>(sample_rate, wav_stream_header(sample_rate));
+    if (format == "pcm") return std::make_unique<PcmEncoder>(sample_rate, "");
 #ifdef VWEDJAT_HAS_MP3
-    if (format == "mp3") return std::make_unique<Mp3Encoder>(sample_rate);
+    if (format == "mp3") return std::make_unique<Mp3Encoder>(rate_of(sample_rate, {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000}));
 #endif
 #ifdef VWEDJAT_HAS_OPUS
-    if (format == "opus") return std::make_unique<OggOpusEncoder>(sample_rate);
+    if (format == "opus") return std::make_unique<OggOpusEncoder>(rate_of(sample_rate, {8000, 12000, 16000, 24000, 48000}));
 #endif
     throw std::runtime_error("this build has no encoder for " + format);
 }

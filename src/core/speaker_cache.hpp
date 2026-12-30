@@ -1,18 +1,13 @@
 #pragma once
 
-// What models computed from the recordings of speakers (sglang_omni/scheduling/speaker_cache.py):
-// a runner looks here before it encodes BatchItem::speaker, and keeps the result here.
-//
-//     const SpeakerCacheKey key{"my-model", item.speaker->id, "embedding"};
-//     auto embedding = speaker_artifact_cache().get(key);
-//     if (!embedding) {
-//         embedding = std::make_shared<const StagePayload>(encode(item.speaker->pcm));
-//         speaker_artifact_cache().put(key, embedding);
-//     }
+// The memory behind ReferenceEncodeService (core/reference_encoder.hpp), which model
+// code uses instead: what was computed from the recordings of speakers, for all models
+// (sglang_omni/scheduling/speaker_cache.py).
 
 #include <vwedjat/proto.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <list>
 #include <map>
 #include <memory>
@@ -25,12 +20,11 @@
 namespace vwedjat {
 
 struct SpeakerCacheKey {
-    std::string model_type;    // Model::arch()
-    std::string speaker_id;    // SpeakerReference::id
-    std::string artifact_kind; // "embedding", "speech_tokens": the model's own names
+    uint64_t    service;    // the ReferenceEncodeService that computed it
+    std::string speaker_id; // SpeakerReference::id
 
     bool operator<(const SpeakerCacheKey & o) const {
-        return std::tie(speaker_id, model_type, artifact_kind) < std::tie(o.speaker_id, o.model_type, o.artifact_kind);
+        return std::tie(speaker_id, service) < std::tie(o.speaker_id, o.service);
     }
 };
 
@@ -47,19 +41,21 @@ public:
     // The voice was deleted: drops all that was computed from it, for every model, and what
     // a request still running would put after.
     void clear_voice(const std::string & speaker_id);
+    void clear_service(uint64_t service);
 
     size_t bytes() const;
 
 private:
     using Entry = std::pair<SpeakerCacheKey, std::shared_ptr<const StagePayload>>;
+    using Index = std::map<SpeakerCacheKey, std::list<Entry>::iterator>;
 
-    void erase(std::map<SpeakerCacheKey, std::list<Entry>::iterator>::iterator it);
+    Index::iterator erase(Index::iterator it); // the entry after it
 
-    const size_t       max_bytes_;
-    mutable std::mutex mu_;
-    std::list<Entry>   entries_; // the last used first
-    std::map<SpeakerCacheKey, std::list<Entry>::iterator> index_;
-    size_t             bytes_ = 0;
+    const size_t          max_bytes_;
+    mutable std::mutex    mu_;
+    std::list<Entry>      entries_; // the last used first
+    Index                 index_;
+    size_t                bytes_ = 0;
     std::set<std::string> deleted_; // ids are not used again
 };
 

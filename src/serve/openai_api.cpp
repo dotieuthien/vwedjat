@@ -324,11 +324,11 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 
 // The model's audio on its way out: at the rate of the response, then in its format.
 struct SpeechOutput {
-    Resampler                     resampler;
     std::unique_ptr<AudioEncoder> encoder;
+    Resampler                     resampler; // from the model's rate to the encoder's
 
-    SpeechOutput(const std::string & format, int model_rate, int rate)
-        : resampler(model_rate, rate), encoder(make_audio_encoder(format, rate)) {}
+    SpeechOutput(std::unique_ptr<AudioEncoder> enc, int model_rate)
+        : encoder(std::move(enc)), resampler(model_rate, encoder->sample_rate()) {}
 
     std::string encode(const std::vector<float> & pcm, bool last) {
         std::string out = encoder->encode(resampler.process(pcm));
@@ -354,10 +354,10 @@ void speech(const SpeechService & service, const httplib::Request & req, httplib
     std::shared_ptr<void> place = admit(*m, &res);
     if (!place) return;
 
-    const std::string format      = body.response_format;
-    const int         sample_rate = encoder_sample_rate(format, body.sample_rate ? body.sample_rate : model_rate);
+    const std::string format = body.response_format;
     // before the request is in: a failure here leaves nothing running
-    auto output = std::make_shared<SpeechOutput>(format, model_rate, sample_rate);
+    auto output = std::make_shared<SpeechOutput>(make_audio_encoder(format, body.sample_rate ? body.sample_rate : model_rate), model_rate);
+    const int sample_rate = output->encoder->sample_rate();
 
     auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
     res.set_header("X-Request-Id", st->request_id);
@@ -444,22 +444,17 @@ void list_voices(const SpeechService & service, const httplib::Request & req, ht
 
 void upload_voice(SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     try {
-        service.check_uploads();
         for (const auto & field : req.form.fields) {
             if (field.first == "name" || field.first == "consent" || field.first == "ref_text") continue;
             throw ProtocolError("this server does not support the field '" + field.first + "'", field.first.c_str(), "unsupported_parameter");
         }
-        UploadedVoice voice;
-        voice.name    = req.form.get_field("name");
-        voice.consent = req.form.get_field("consent");
-        voice.text    = req.form.get_field("ref_text");
-        if (voice.name.empty()) throw ProtocolError("'name' is required", "name");
-        if (voice.consent.empty()) throw ProtocolError("'consent' is required: how the speaker agreed to this use", "consent");
-        for (const auto & [param, text] : {std::pair("consent", &voice.consent), std::pair("ref_text", &voice.text)}) {
-            if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to 4096 characters of UTF-8", param);
-        }
         if (!req.form.has_file("audio_sample")) throw ProtocolError("'audio_sample' is required, a WAV file", "audio_sample");
-        send_json(res, service.upload_voice(std::move(voice), req.form.get_file("audio_sample").content));
+        VoiceUpload upload;
+        upload.name    = req.form.get_field("name");
+        upload.consent = req.form.get_field("consent");
+        upload.text    = req.form.get_field("ref_text");
+        upload.wav     = req.form.get_file("audio_sample").content;
+        send_json(res, service.upload_voice(upload));
     } catch (const ProtocolError & e) {
         send_error(res, e);
     }

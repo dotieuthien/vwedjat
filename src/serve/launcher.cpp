@@ -6,6 +6,7 @@
 
 #include "serve/model_source.hpp"
 #include "serve/openai_api.hpp"
+#include "serve/speech_service.hpp"
 
 #include <httplib.h>
 
@@ -47,6 +48,7 @@ int launch_server(const ServerArgs & args) {
             m.admission = serve::Admission::create(args.max_running_requests, args.max_queued_requests);
             m.chunking = m.runner->config().audio_chunking;
             serve::validate_audio_chunking(m.chunking);
+            serve::check_speech_support(m.name, m.model->speech_support());
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
                         m.model->describe().c_str());
             int max_slots = 0;

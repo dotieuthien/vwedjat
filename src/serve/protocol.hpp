@@ -61,19 +61,9 @@ struct CreateSpeechRequest {
     std::string language;                 // BCP 47; empty: the model's choice
     std::string ref_audio;                // the speaker to clone, a base64 data URL; empty: none
     std::string ref_text;                 // what it says
-    std::map<std::string, std::string> params; // the fields of SpeechSupport::parameters given, as OmniRequest takes them
+    RequestParams params;                 // the fields for SpeechSupport::parameters that are given
 
     static CreateSpeechRequest from_json(const std::string & body);
-
-    // Refuses what the model does not support, then adds the language and the voice to
-    // `params`, unless it is the default, as the model spells them. `name`: the served name,
-    // for the messages; `uploaded`: the voices clients uploaded. Returns whether `voice` is
-    // one of those.
-    bool resolve(const std::string & name, const SpeechSupport & support, int model_rate,
-                 const std::vector<UploadedVoice> & uploaded);
-
-    // Refuses a request whose speaker is not what the model needs; null: no recording.
-    void check_speaker(const std::string & name, const SpeechSupport & support, const SpeakerReference * speaker) const;
 };
 
 // POST /v1/audio/transcriptions, multipart form
@@ -86,6 +76,9 @@ struct SpeechToTextForm {
 
     void validate() const;
 };
+
+// "a, b, c", for messages
+std::string joined(const std::vector<std::string> & list);
 
 // A-Z to a-z: names of voices and languages match whatever their case
 std::string ascii_lower(std::string text);

@@ -91,6 +91,12 @@ struct BatchItem {
         const auto it = params->find(key);
         return it == params->end() ? nullptr : &it->second;
     }
+
+    // A parameter of the speech API, or `otherwise` when the request does not give it. Reading
+    // one as what it is not (a temperature as an integer) throws std::logic_error.
+    std::string text(SpeechParameter parameter, const std::string & otherwise = "") const;
+    double      number(SpeechParameter parameter, double otherwise) const;
+    int64_t     integer(SpeechParameter parameter, int64_t otherwise) const;
 };
 
 struct ScheduleBatch {

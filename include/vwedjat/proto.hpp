@@ -30,12 +30,30 @@ struct StagePayload {
 // Parameters of a request, by name (e.g. "voice", "language").
 using RequestParams = std::map<std::string, std::string>;
 
+// The parameters of /v1/audio/speech that a model may take (SpeechSupport). A runner reads
+// them with BatchItem::text(), number() and integer().
+enum class SpeechParameter {
+    Voice,             // text: one of SpeechSupport::voices
+    Language,          // text: one of SpeechSupport::languages
+    Instructions,      // text: the style of the delivery
+    Seed,              // integer, from 0
+    Temperature,       // number, 0 to 2
+    TopP,              // number, above 0, to 1
+    TopK,              // integer, from 1
+    RepetitionPenalty, // number, above 0, to 2
+    MaxNewTokens,      // integer, from 1
+    Speed,             // number, 0.25 to 4; not passed on when it is 1
+};
+
+// the name in the API and in RequestParams: "voice", "top_p"
+const char * to_string(SpeechParameter parameter);
+
 // A recording of the speaker a request is to sound like (voice cloning).
 struct SpeakerReference {
     std::vector<float> pcm;  // mono, at the model's sample rate
     std::string        text; // what the recording says; empty: not known
     // The same id is the same recording and text, so a runner may keep what it computed
-    // from it for later requests (scheduling/speaker_cache.hpp). Empty: nothing is kept.
+    // from it for later requests (core/reference_encoder.hpp). Empty: nothing is kept.
     std::string        id;
 };
 

@@ -5,7 +5,9 @@
 #include <vwedjat/scheduler.hpp>
 #include <vwedjat/schedulers.hpp>
 
+#include <locale>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -93,6 +95,36 @@ std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfi
         throw std::logic_error(where + "scheduler '" + name + "' has " + differs + "; build it from stage.params");
     }
     return own;
+}
+
+namespace {
+
+template <typename T>
+T read_as(const BatchItem & item, SpeechParameter parameter, T otherwise, const char * type) {
+    const std::string * value = item.param(to_string(parameter));
+    if (!value) return otherwise;
+    std::istringstream in(*value);
+    in.imbue(std::locale::classic()); // "0.5" whatever the locale of the process
+    T out{};
+    if (!(in >> out) || in.peek() != std::istringstream::traits_type::eof()) {
+        throw std::logic_error(std::string("parameter ") + to_string(parameter) + " is '" + *value + "', read as " + type);
+    }
+    return out;
+}
+
+} // namespace
+
+std::string BatchItem::text(SpeechParameter parameter, const std::string & otherwise) const {
+    const std::string * value = param(to_string(parameter));
+    return value ? *value : otherwise;
+}
+
+double BatchItem::number(SpeechParameter parameter, double otherwise) const {
+    return read_as(*this, parameter, otherwise, "a number");
+}
+
+int64_t BatchItem::integer(SpeechParameter parameter, int64_t otherwise) const {
+    return read_as(*this, parameter, otherwise, "an integer");
 }
 
 int64_t ScheduleBatch::n_units() const {

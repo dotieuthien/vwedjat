@@ -64,7 +64,7 @@ Terms:
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
   its own stages), which becomes the next stage's input. Its parameters
   (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
-  them from the items of its batches (`BatchItem::params`, `param()`).
+  them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`).
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
@@ -178,7 +178,8 @@ include/vwedjat/            public API
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
-                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
+                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool,
+                              ReferenceEncodeService (recordings of speakers, encoded once)
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
@@ -283,10 +284,12 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
        that decodes audio as it comes). A TTS model lists its voices, the
        parameters its runners read and its languages in `speech_support()`: the server refuses any
-       other. One with `voice_cloning` reads the speaker's recording from `BatchItem::speaker`, and
-       keeps what it computes from it in `speaker_artifact_cache()` (`scheduling/speaker_cache.hpp`),
-       under `SpeakerReference::id`: deleting an uploaded voice clears it there. The `speech_reference_*`
-       fields say what the model needs, so the server refuses the rest before a batch is made.
+       other, and passes on the default voice when a request names none. Voices and languages that
+       depend on the checkpoint are read from it with the hparams, not written in the code. One with `voice_cloning`
+       reads the speaker's recording from `BatchItem::speaker` and encodes it through a
+       `ReferenceEncodeService` of its runner (`core/reference_encoder.hpp`), which does each
+       recording once and forgets those of a deleted voice. The fields of `VoiceCloning` say what the
+       model needs, so the server refuses the rest before a batch is made.
        An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;

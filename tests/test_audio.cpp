@@ -67,8 +67,6 @@ static uint64_t le(const std::string & b, size_t at, int bytes) {
 }
 
 static void test_encoders() {
-    CHECK(encoder_sample_rate("opus", 44100) == 48000 && encoder_sample_rate("opus", 24000) == 24000);
-    CHECK(encoder_sample_rate("mp3", 44100) == 44100 && encoder_sample_rate("wav", 12345) == 12345);
     for (const std::string & format : audio_formats()) {
         for (int rate : {8000, 16000, 24000, 48000}) {
             // pieces that are no whole number of frames
@@ -104,6 +102,10 @@ static void test_encoders() {
             }
         }
         make_audio_encoder(format, 24000)->finish(); // no audio at all
+        // a rate the format does not have becomes one it has
+        CHECK(make_audio_encoder(format, 24000)->sample_rate() == 24000);
+        CHECK(make_audio_encoder(format, 44100)->sample_rate() == (format == "opus" ? 48000 : 44100));
+        CHECK(make_audio_encoder(format, 12345)->sample_rate() == (format == "opus" || format == "mp3" ? 48000 : 12345));
     }
 }
 

@@ -171,6 +171,9 @@ public:
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return p_.sample_rate; }
     ModelCapabilities capabilities() const override { return {false, false, true}; } // transcription, realtime, speech
+    // TODO: speech_support(), once the runners read the recording: the checkpoint has no voice of
+    // its own, so VoiceCloning with speech_reference_required and
+    // speech_reference_text_excludes_instructions
 
     std::string describe() const override {
         return "LLM " + std::to_string(p_.n_layer) + " layers, d_model " + std::to_string(p_.n_embd) +

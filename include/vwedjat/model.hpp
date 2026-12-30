@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -43,24 +44,26 @@ struct ModelCapabilities {
 // the names of those it declares, in this order: {"transcription", "realtime"}
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
 
-// What a client may ask of a model that serves speech. The server refuses the rest before
-// the request enters the pipeline, so a model lists only what its runners read from
-// OmniRequest::params, where each has the name it has here.
-struct SpeechSupport {
-    // values of "voice"; the first is the default, used when "voice" is absent
-    std::vector<std::string> voices = {};
-    // of "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens",
-    // "speed" (1 is not passed on), "instructions" (the style of the delivery)
-    std::vector<std::string> parameters = {};
-    // values of "language", BCP 47 ("vi", "en-US"). A client's "vi-VN" is passed on as "vi"
-    // when only that is listed.
-    std::vector<std::string> languages = {};
-    // speaks with the voice of a recording: BatchItem::speaker
-    bool voice_cloning = false;
-    // for one with voice_cloning (the names of sglang-omni's pipeline configs, but the first)
+// What a model that clones voices needs (the names of sglang-omni's pipeline configs, but the first).
+struct VoiceCloning {
     bool speech_reference_required                   = false; // has no voice of its own: every request names a recording
     bool speech_reference_text_required              = false; // must know what the recording says
-    bool speech_reference_text_excludes_instructions = false; // takes that text or "instructions", not both
+    bool speech_reference_text_excludes_instructions = false; // takes that text or Instructions, not both
+};
+
+// What a client may ask of a model that serves speech. The server refuses the rest before
+// the request enters the pipeline, so a model lists only what its runners read.
+struct SpeechSupport {
+    // Values of SpeechParameter::Voice. The first is the default: a model with voices always
+    // gets one of them, or a recording.
+    std::vector<std::string> voices = {};
+    // the others it takes, but Voice and Language, which have lists of their own
+    std::vector<SpeechParameter> parameters = {};
+    // Values of SpeechParameter::Language, BCP 47 ("vi", "en-US"). A client's "vi-VN" is
+    // passed on as "vi" when only that is listed.
+    std::vector<std::string> languages = {};
+    // speaks with the voice of a recording: BatchItem::speaker
+    std::optional<VoiceCloning> voice_cloning = std::nullopt;
 };
 
 // Every model implements this. Implementations live in src/models/<name>/:

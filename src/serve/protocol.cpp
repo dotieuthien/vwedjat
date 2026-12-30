@@ -18,21 +18,21 @@ namespace {
 
 // A number a client may set, when the model lists it (SpeechSupport::parameters).
 struct NumberField {
-    const char * name;
-    bool         integer;
-    double       min, max;
-    bool         above_min; // min itself is refused
-    const char * range;     // for the message
+    SpeechParameter parameter;
+    bool            integer;
+    double          min, max;
+    bool            above_min; // min itself is refused
+    const char *    range;     // for the message
 };
 
 const NumberField kNumberFields[] = {
-    {"seed",               true,  0.0, double(std::numeric_limits<int64_t>::max()), false, "an integer from 0 to 2^63-1"},
-    {"temperature",        false, 0.0, 2.0,                                         false, "a number from 0 to 2"},
-    {"top_p",              false, 0.0, 1.0,                                         true,  "a number above 0, up to 1"},
-    {"top_k",              true,  1.0, double(std::numeric_limits<int32_t>::max()), false, "an integer from 1"},
-    {"repetition_penalty", false, 0.0, 2.0,                                         true,  "a number above 0, up to 2"},
-    {"max_new_tokens",     true,  1.0, double(std::numeric_limits<int32_t>::max()), false, "an integer from 1"},
-    {"speed",              false, 0.25, 4.0,                                        false, "a number from 0.25 to 4"},
+    {SpeechParameter::Seed,              true,  0.0,  double(std::numeric_limits<int64_t>::max()),          false, "an integer from 0 to 2^63-1"},
+    {SpeechParameter::Temperature,       false, 0.0,  2.0,                                                  false, "a number from 0 to 2"},
+    {SpeechParameter::TopP,              false, 0.0,  1.0,                                                  true,  "a number above 0, up to 1"},
+    {SpeechParameter::TopK,              true,  1.0,  double(std::numeric_limits<int32_t>::max()),          false, "an integer from 1"},
+    {SpeechParameter::RepetitionPenalty, false, 0.0,  2.0,                                                  true,  "a number above 0, up to 2"},
+    {SpeechParameter::MaxNewTokens,      true,  1.0,  double(std::numeric_limits<int32_t>::max()),          false, "an integer from 1"},
+    {SpeechParameter::Speed,             false, 0.25, 4.0,                                                  false, "a number from 0.25 to 4"},
 };
 
 // The value as OmniRequest::params holds it. Throws ProtocolError.
@@ -44,11 +44,9 @@ std::string number_param(const NumberField & f, const json & value) {
     }
     // 2^63 and the integers just below it are the same double
     if (ok && value.is_number_unsigned()) ok = value.get<uint64_t>() <= uint64_t(std::numeric_limits<int64_t>::max());
-    if (!ok) throw ProtocolError(std::string("'") + f.name + "' must be " + f.range, f.name);
+    if (!ok) throw ProtocolError(std::string("'") + to_string(f.parameter) + "' must be " + f.range, to_string(f.parameter));
     return value.dump();
 }
-
-constexpr int kSampleRates[] = {8000, 16000, 24000, 48000}; // and the model's
 
 size_t n_characters(const std::string & utf8) {
     return size_t(std::count_if(utf8.begin(), utf8.end(), [](char c) { return (uint8_t(c) & 0xC0) != 0x80; }));
@@ -58,12 +56,6 @@ bool contains(const std::vector<std::string> & list, const std::string & value) 
     return std::find(list.begin(), list.end(), value) != list.end();
 }
 
-std::string joined(const std::vector<std::string> & list) {
-    std::string out;
-    for (const std::string & s : list) out += (out.empty() ? "" : ", ") + s;
-    return out;
-}
-
 void check_length(const char * param, const std::string & text) {
     const size_t n = n_characters(text);
     if (n <= size_t(kMaxSpeechInput)) return;
@@ -71,19 +63,9 @@ void check_length(const char * param, const std::string & text) {
                             std::to_string(kMaxSpeechInput), param, "input_too_long");
 }
 
-// The entry of `languages` that serves this one: itself, case ignored, or the language
-// without a region ("vi" for "vi-VN"). Null when there is none.
-const std::string * find_language(const std::vector<std::string> & languages, const std::string & wanted) {
-    const std::string whole = ascii_lower(wanted), bare = whole.substr(0, whole.find('-'));
-    for (const std::string & candidate : {whole, bare}) {
-        for (const std::string & l : languages) {
-            if (ascii_lower(l) == candidate) return &l;
-        }
-    }
-    return nullptr;
-}
-
-std::string default_voice(const SpeechSupport & support) {
+// null: the model has none, and every request names a recording
+json default_voice(const SpeechSupport & support) {
+    if (support.voice_cloning && support.voice_cloning->speech_reference_required) return nullptr;
     return support.voices.empty() ? "default" : support.voices.front();
 }
 
@@ -141,7 +123,7 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
             check_length("ref_text", req.ref_text);
         } else {
             const auto * field = std::find_if(std::begin(kNumberFields), std::end(kNumberFields),
-                                              [&, &name = key](const NumberField & f) { return name == f.name; });
+                                              [&, &name = key](const NumberField & f) { return name == to_string(f.parameter); });
             if (field != std::end(kNumberFields)) {
                 req.params[key] = number_param(*field, value);
                 if (key == "speed" && value.get<double>() == 1.0) req.params.erase(key); // asks for nothing
@@ -174,54 +156,6 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     return req;
 }
 
-bool CreateSpeechRequest::resolve(const std::string & name, const SpeechSupport & support, int model_rate,
-                                  const std::vector<UploadedVoice> & uploaded) {
-    for (const auto & param : params) {
-        if (contains(support.parameters, param.first)) continue;
-        throw ProtocolError(name + " does not support '" + param.first + "'" +
-                                (support.parameters.empty() ? "" : "; it takes " + joined(support.parameters)),
-                            param.first.c_str(), "unsupported_parameter");
-    }
-    if (sample_rate != 0 && sample_rate != model_rate &&
-        std::find(std::begin(kSampleRates), std::end(kSampleRates), sample_rate) == std::end(kSampleRates)) {
-        std::string rates;
-        for (int rate : kSampleRates) rates += std::to_string(rate) + ", ";
-        throw ProtocolError("'sample_rate' must be one of " + rates + "or the model's " + std::to_string(model_rate), "sample_rate");
-    }
-    if (!language.empty()) {
-        if (support.languages.empty()) {
-            throw ProtocolError(name + " does not support 'language'", "language", "unsupported_parameter");
-        }
-        const std::string * found = find_language(support.languages, language);
-        if (!found) {
-            throw ProtocolError(name + " does not speak '" + language + "'; it speaks " + joined(support.languages), "language");
-        }
-        params["language"] = *found;
-    }
-    if (!ref_audio.empty()) {
-        if (!support.voice_cloning) {
-            throw ProtocolError(name + " does not support 'ref_audio': it cannot clone a voice", "ref_audio", "unsupported_parameter");
-        }
-        return false;
-    }
-    const std::string wanted = ascii_lower(voice);
-    for (const std::string & v : support.voices) {
-        if (ascii_lower(v) != wanted) continue;
-        params["voice"] = v;
-        return false;
-    }
-    if (voice.empty() || wanted == "default") return false;
-    std::vector<std::string> has = support.voices;
-    if (support.voice_cloning) {
-        for (const UploadedVoice & v : uploaded) {
-            if (ascii_lower(v.name) == wanted) return true;
-            has.push_back(v.name);
-        }
-    }
-    throw ProtocolError(name + " has no voice '" + voice + "'; it has " + (has.empty() ? "only its default" : joined(has)),
-                        "voice", "voice_not_found");
-}
-
 void SpeechToTextForm::validate() const {
     if (file.empty()) {
         throw ProtocolError("'file' is required (multipart/form-data)", "file");
@@ -231,21 +165,10 @@ void SpeechToTextForm::validate() const {
     }
 }
 
-void CreateSpeechRequest::check_speaker(const std::string & name, const SpeechSupport & support, const SpeakerReference * speaker) const {
-    if (!speaker) {
-        if (support.speech_reference_required) {
-            throw ProtocolError(name + " has no voice of its own: give a recording in 'ref_audio', or the name of an uploaded 'voice'",
-                                "ref_audio");
-        }
-        return;
-    }
-    if (support.speech_reference_text_required && speaker->text.empty()) {
-        throw ProtocolError(name + " needs to know what the recording says: give 'ref_text' with 'ref_audio', or upload the voice with it",
-                            "ref_text");
-    }
-    if (support.speech_reference_text_excludes_instructions && !speaker->text.empty() && params.count("instructions")) {
-        throw ProtocolError(name + " takes 'instructions' or the text of a recording, not both", "instructions");
-    }
+std::string joined(const std::vector<std::string> & list) {
+    std::string out;
+    for (const std::string & s : list) out += (out.empty() ? "" : ", ") + s;
+    return out;
 }
 
 std::string ascii_lower(std::string text) {
@@ -275,7 +198,7 @@ json voice_list(const std::string & name, const SpeechSupport & support, const s
             details.push_back(std::move(entry));
         }
     }
-    return {{"model", name}, {"default_voice", support.speech_reference_required ? json(nullptr) : json(default_voice(support))},
+    return {{"model", name}, {"default_voice", default_voice(support)},
             {"voices", voices}, {"uploaded_voices", details}};
 }
 
@@ -296,12 +219,15 @@ json model_info(const std::string & name, const Model & model, const PipelineCon
                  {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
     if (model.capabilities().speech) {
         const SpeechSupport support = model.speech_support();
-        info["speech"] = {{"voices", support.voices}, {"default_voice", support.speech_reference_required ? json(nullptr) : json(default_voice(support))},
-                          {"parameters", support.parameters}, {"languages", support.languages},
-                          {"voice_cloning", support.voice_cloning},
-                          {"speech_reference_required", support.speech_reference_required},
-                          {"speech_reference_text_required", support.speech_reference_text_required},
-                          {"speech_reference_text_excludes_instructions", support.speech_reference_text_excludes_instructions}};
+        const VoiceCloning  cloning = support.voice_cloning.value_or(VoiceCloning{});
+        json parameters = json::array();
+        for (const SpeechParameter parameter : support.parameters) parameters.push_back(to_string(parameter));
+        info["speech"] = {{"voices", support.voices}, {"default_voice", default_voice(support)},
+                          {"parameters", parameters}, {"languages", support.languages},
+                          {"voice_cloning", support.voice_cloning.has_value()},
+                          {"speech_reference_required", cloning.speech_reference_required},
+                          {"speech_reference_text_required", cloning.speech_reference_text_required},
+                          {"speech_reference_text_excludes_instructions", cloning.speech_reference_text_excludes_instructions}};
     }
     return info;
 }

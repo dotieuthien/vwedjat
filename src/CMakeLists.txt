@@ -3,6 +3,8 @@ add_library(vwedjat STATIC
     core/cpu.cpp
     core/graph.cpp
     core/kv_cache.cpp
+    core/reference_encoder.cpp
+    core/speaker_cache.cpp
     core/metrics.cpp
     core/model_loader.cpp
     core/gguf_loader.cpp
@@ -16,7 +18,6 @@ add_library(vwedjat STATIC
     scheduling/session_scheduler.cpp
     scheduling/streaming_vocoder_scheduler.cpp
     scheduling/omni_scheduler.cpp
-    scheduling/speaker_cache.cpp
 
     pipeline/stage_payload.cpp
     pipeline/stage.cpp

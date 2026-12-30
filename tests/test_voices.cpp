@@ -3,7 +3,8 @@
 
 #include "speech_fixture.hpp"
 
-#include "scheduling/speaker_cache.hpp"
+#include "core/reference_encoder.hpp"
+#include "core/speaker_cache.hpp"
 #include "serve/audio.hpp"
 #include "serve/sha256.hpp"
 #include "serve/speaker_sample_store.hpp"
@@ -12,6 +13,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -82,7 +84,7 @@ static std::shared_ptr<const StagePayload> artifact(size_t floats) {
 
 static void test_speaker_cache() {
     SpeakerArtifactCache cache(100 * sizeof(float));
-    const SpeakerCacheKey a{"m", "a", "embedding"}, a2{"other", "a", "tokens"}, b{"m", "b", "embedding"}, c{"m", "c", "embedding"};
+    const SpeakerCacheKey a{1, "a"}, a2{2, "a"}, b{1, "b"}, c{1, "c"};
     cache.put(a, artifact(40));
     cache.put(b, artifact(40));
     CHECK(cache.get(a) && cache.get(a)->features.size() == 40 && !cache.get(a2) && !cache.get(c));
@@ -91,14 +93,101 @@ static void test_speaker_cache() {
     cache.put(a, artifact(10)); // replaced
     CHECK(cache.bytes() == 50 * sizeof(float));
     cache.put(b, artifact(101));
-    cache.put({"m", "", "embedding"}, artifact(1));
-    CHECK(!cache.get(b) && !cache.get({"m", "", "embedding"}) && cache.get(c));
+    cache.put({1, ""}, artifact(1));
+    CHECK(!cache.get(b) && !cache.get({1, ""}) && cache.get(c));
 
     cache.put(a2, artifact(10));
-    cache.clear_voice("a"); // for every model
+    cache.clear_voice("a"); // for every service
     CHECK(!cache.get(a) && !cache.get(a2) && cache.get(c));
     cache.put(a, artifact(10)); // from a request that was running
     CHECK(!cache.get(a) && cache.bytes() == 40 * sizeof(float));
+    cache.put({2, "c"}, artifact(10));
+    cache.clear_service(1);
+    CHECK(!cache.get(c) && cache.get({2, "c"}) && cache.bytes() == 10 * sizeof(float));
+}
+
+static void test_reference_encoder() {
+    using Speakers = ReferenceEncodeService::Speakers;
+    // what a model computes: here the length of the recording
+    std::vector<std::string> encoded;
+    const auto encode = [&](const Speakers & missing) {
+        std::vector<StagePayload> out(missing.size());
+        for (size_t i = 0; i < missing.size(); ++i) {
+            encoded.push_back(missing[i]->id);
+            out[i].tokens = {int32_t(missing[i]->pcm.size())};
+        }
+        return out;
+    };
+    const auto lengths = [](const std::vector<ReferenceEncodeService::Artifact> & artifacts) {
+        std::vector<int32_t> out;
+        for (const auto & a : artifacts) out.push_back(a ? a->tokens.at(0) : -1);
+        return out;
+    };
+    const SpeakerReference a{{0, 0}, "", "enc-a"}, b{{0, 0, 0}, "", "enc-b"}, c{{0}, "", "enc-c"}, no_id{{0, 0, 0, 0}, "", ""};
+    ReferenceEncodeService service;
+    CHECK(lengths(service.get_or_encode({&a}, encode)) == std::vector<int32_t>{2});
+    // one that is known, one there twice, a request without a recording: in order, and each encoded once
+    CHECK((lengths(service.get_or_encode({&b, nullptr, &a, &b, &c}, encode)) == std::vector<int32_t>{3, -1, 2, 3, 1}));
+    CHECK((encoded == std::vector<std::string>{"enc-a", "enc-b", "enc-c"}));
+    CHECK(lengths(service.get_or_encode({nullptr}, encode)) == std::vector<int32_t>{-1} && service.get_or_encode({}, encode).empty());
+    CHECK((lengths(service.get_or_encode({&no_id, &no_id}, encode)) == std::vector<int32_t>{4, 4}) && encoded.size() == 5);
+    {
+        ReferenceEncodeService other; // of another model: not the same artifacts
+        CHECK(lengths(other.get_or_encode({&a}, encode)) == std::vector<int32_t>{2} && encoded.size() == 6);
+    }
+
+    // a failure is not kept
+    const SpeakerReference d{{0}, "", "enc-d"};
+    for (const bool wrong_count : {false, true}) {
+        bool failed = false;
+        try {
+            service.get_or_encode({&d}, [&](const Speakers &) {
+                if (!wrong_count) throw std::runtime_error("no memory");
+                return std::vector<StagePayload>(2);
+            });
+        } catch (const std::logic_error &) {
+            failed = wrong_count;
+        } catch (const std::runtime_error &) {
+            failed = !wrong_count;
+        }
+        CHECK(failed);
+    }
+    CHECK(lengths(service.get_or_encode({&d}, encode)) == std::vector<int32_t>{1});
+
+    // together: one encodes, the others get its result, or its failure
+    for (const bool fails : {false, true}) {
+        const std::string id = fails ? "enc-fails" : "enc-shared";
+        std::atomic<int> calls{0}, got{0}, errors{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 8; ++i) {
+            threads.emplace_back([&] {
+                try {
+                    const auto artifact = service.get_or_encode(id, [&] {
+                        ++calls;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                        if (fails) throw std::runtime_error("no memory");
+                        StagePayload p;
+                        p.tokens = {5};
+                        return p;
+                    });
+                    if (artifact->tokens.at(0) == 5) ++got;
+                } catch (const std::runtime_error &) {
+                    ++errors;
+                }
+            });
+        }
+        for (std::thread & t : threads) t.join();
+        CHECK(fails ? errors == 8 : (calls == 1 && got == 8)); // a thread that starts after a failure tries again
+    }
+
+    // a voice deleted while it is encoded: the request goes on, nothing is kept
+    int calls = 0;
+    const auto deleted = [&] {
+        ++calls;
+        speaker_artifact_cache().clear_voice("enc-deleted");
+        return StagePayload{};
+    };
+    CHECK(service.get_or_encode("enc-deleted", deleted) && service.get_or_encode("enc-deleted", deleted) && calls == 2);
 }
 
 static void test_sha256() { // FIPS 180-4 examples, and the padding around a block
@@ -112,16 +201,23 @@ static void test_sha256() { // FIPS 180-4 examples, and the padding around a blo
 // the service without a server: what any speech endpoint gets from it
 static void test_speech_service(std::vector<ServedModel> & models, const std::string & dir) {
     SpeechService service(models, std::make_unique<SpeakerSampleStore>(dir));
-    UploadedVoice voice;
-    voice.name    = "Mai";
-    voice.consent = "yes";
-    voice.text    = "chào";
-    service.upload_voice(voice, recording(2, 16000));
+    service.upload_voice({"Mai", "yes", "chào", recording(2, 16000)});
+    try { // whoever calls it
+        service.upload_voice({"nobody", "", "", recording(2, 16000)});
+        CHECK(false);
+    } catch (const ProtocolError & e) {
+        CHECK(e.param == "consent");
+    }
 
     auto body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "mai"}}).dump());
     const auto built = service.build_generate_request(body);
     CHECK(built.model == &models[0] && built.request.inputs.text == "abc" && !built.request.params.count("voice"));
     CHECK(built.request.speaker && built.request.speaker->pcm.size() == size_t(2 * kRate) && built.request.speaker->text == "chào");
+
+    fs::remove(fs::path(dir) / "voice-mai.wav"); // it is prepared once, not read again
+    body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "mai"}}).dump());
+    const auto again = service.build_generate_request(body);
+    CHECK(again.request.speaker->pcm == built.request.speaker->pcm && again.request.speaker->id == built.request.speaker->id);
 
     body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "lan"}}).dump());
     const auto own = service.build_generate_request(body);
@@ -138,25 +234,36 @@ static void test_speech_service(std::vector<ServedModel> & models, const std::st
     CHECK(code == "voice_not_found");
 }
 
+static void test_reference_rates(const std::string & dir) {
+    SpeakerSampleStore store(dir);
+    store.upload({"rates", "yes", "", recording(2, 48000)});
+    for (int i = 0; i < 2; ++i) { // models of two rates do not get each other's
+        CHECK(store.resolve_reference("rates", 24000)->pcm.size() == 48000);
+        CHECK(store.resolve_reference("rates", 16000)->pcm.size() == 32000);
+    }
+    CHECK(store.remove("rates") && !store.resolve_reference("rates", 24000));
+}
+
 int main() {
     test_speaker_cache();
+    test_reference_encoder();
     test_sha256();
 
     std::vector<ServedModel> models;
     SpeechSupport cloner;
     cloner.voices        = {"lan"};
-    cloner.voice_cloning = true;
+    cloner.voice_cloning = VoiceCloning{};
     models.push_back(serve_speller("cloner", cloner));
     models.push_back(serve_speller("plain", {}));
     SpeechSupport needy; // no voice of its own
-    needy.parameters    = {"instructions"};
-    needy.voice_cloning = true;
-    needy.speech_reference_required = needy.speech_reference_text_required = needy.speech_reference_text_excludes_instructions = true;
+    needy.parameters    = {SpeechParameter::Instructions};
+    needy.voice_cloning = VoiceCloning{true, true, true};
     models.push_back(serve_speller("needy", needy));
 
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path dir = fs::temp_directory_path() / ("vwedjat_test_voices_" + std::to_string(stamp));
     test_speech_service(models, dir.string());
+    test_reference_rates(dir.string());
     std::string first_id;
     {
         const TestServer s(models, dir.string());
@@ -246,7 +353,7 @@ int main() {
 
         refused(s.remove("lan"), 404, "voice_not_found", "id"); // the model's own
         refused(s.remove("%ff"), 404, "voice_not_found", "id"); // not UTF-8, quoted in the message
-        const SpeakerCacheKey key{"speller", first_id, "embedding"};
+        const SpeakerCacheKey key{0, first_id}; // as of a model
         speaker_artifact_cache().put(key, artifact(4));
         CHECK(speaker_artifact_cache().get(key));
         const auto r = s.remove("mai-01");

@@ -1,7 +1,6 @@
 #include "serve/speaker_sample_store.hpp"
 
-#include "scheduling/speaker_cache.hpp"
-#include "serve/audio.hpp"
+#include "core/speaker_cache.hpp"
 #include "serve/protocol.hpp"
 #include "serve/resampler.hpp"
 
@@ -15,6 +14,7 @@
 #include <iterator>
 #include <random>
 #include <stdexcept>
+#include <utility>
 
 namespace vwedjat::serve {
 
@@ -61,7 +61,7 @@ std::string random_version() {
 
 } // namespace
 
-std::vector<float> decode_reference(const std::string & wav, int sample_rate, const char * param) {
+Audio decode_reference(const std::string & wav, const char * param) {
     if (wav.size() > kMaxReferenceBytes) {
         throw ProtocolError("the recording has " + std::to_string(wav.size()) + " bytes; the limit is " +
                                 std::to_string(kMaxReferenceBytes), param, "invalid_audio");
@@ -89,7 +89,7 @@ std::vector<float> decode_reference(const std::string & wav, int sample_rate, co
     if (std::all_of(audio.samples.begin(), audio.samples.end(), [](float x) { return std::fabs(x) <= 1e-5f; })) {
         throw ProtocolError("the recording is silent", param, "invalid_audio");
     }
-    return resample(audio.samples, audio.sample_rate, sample_rate);
+    return audio;
 }
 
 SpeakerSampleStore::SpeakerSampleStore(const std::string & dir) : dir_(dir) {
@@ -127,10 +127,20 @@ std::vector<UploadedVoice> SpeakerSampleStore::list() const {
     return out;
 }
 
-UploadedVoice SpeakerSampleStore::upload(UploadedVoice voice, const std::string & wav) {
-    if (!valid_name(voice.name) || ascii_lower(voice.name) == "default") {
+UploadedVoice SpeakerSampleStore::upload(const VoiceUpload & upload) {
+    if (!valid_name(upload.name) || ascii_lower(upload.name) == "default") {
         throw ProtocolError("'name' must be 1 to 64 letters, digits, '-' and '_', and not 'default'", "name");
     }
+    if (upload.consent.empty()) throw ProtocolError("'consent' is required: how the speaker agreed to this use", "consent");
+    for (const auto & [param, text] : {std::pair("consent", &upload.consent), std::pair("ref_text", &upload.text)}) {
+        if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to 4096 characters of UTF-8", param);
+    }
+    decode_reference(upload.wav, "audio_sample"); // refused now rather than when it is used
+
+    UploadedVoice voice;
+    voice.name    = upload.name;
+    voice.text    = upload.text;
+    voice.consent = upload.consent;
     std::lock_guard<std::mutex> lock(mu_);
     if (voices_.count(ascii_lower(voice.name))) {
         throw ProtocolError("there is a voice '" + voices_[ascii_lower(voice.name)].name + "' already", "name", "voice_exists", 409);
@@ -141,9 +151,9 @@ UploadedVoice SpeakerSampleStore::upload(UploadedVoice voice, const std::string 
     }
     voice.created_at = int64_t(std::time(nullptr));
     voice.version    = random_version();
-    voice.file_size  = wav.size();
+    voice.file_size  = upload.wav.size();
     // the .json last: it is what makes the voice exist
-    write_file(file(voice.name, ".wav"), wav);
+    write_file(file(voice.name, ".wav"), upload.wav);
     write_file(file(voice.name, ".json"), json{{"name", voice.name}, {"ref_text", voice.text}, {"consent", voice.consent},
                                                {"created_at", voice.created_at}, {"version", voice.version}}.dump(2));
     voices_[ascii_lower(voice.name)] = voice;
@@ -162,16 +172,35 @@ bool SpeakerSampleStore::remove(const std::string & name) {
 }
 
 std::shared_ptr<const SpeakerReference> SpeakerSampleStore::resolve_reference(const std::string & name, int sample_rate) const {
-    std::string wav, text, id;
+    std::string text, id;
     {
         std::lock_guard<std::mutex> lock(mu_);
         const auto it = voices_.find(ascii_lower(name));
         if (it == voices_.end()) return nullptr;
         text = it->second.text;
         id   = speaker_id(it->second);
-        wav  = read_file(file(name, ".wav"));
     }
-    return std::make_shared<const SpeakerReference>(SpeakerReference{decode_reference(wav, sample_rate, "voice"), text, id});
+    ReferenceEncodeService * prepared;
+    {
+        std::lock_guard<std::mutex> lock(prepared_mu_);
+        prepared = &prepared_[sample_rate];
+    }
+    const auto recording = prepared->get_or_encode(id, [&] {
+        std::string wav;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            const auto it = voices_.find(ascii_lower(name));
+            if (it == voices_.end() || speaker_id(it->second) != id) {
+                throw ProtocolError("the voice '" + name + "' was deleted", "voice", "voice_not_found");
+            }
+            wav = read_file(file(name, ".wav"));
+        }
+        const Audio audio = decode_reference(wav, "voice");
+        StagePayload payload;
+        payload.pcm = resample(audio.samples, audio.sample_rate, sample_rate);
+        return payload;
+    });
+    return std::make_shared<const SpeakerReference>(SpeakerReference{recording->pcm, text, id});
 }
 
 } // namespace vwedjat::serve

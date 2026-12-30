@@ -1,4 +1,6 @@
-#include "scheduling/speaker_cache.hpp"
+#include "core/speaker_cache.hpp"
+
+#include <iterator>
 
 namespace vwedjat {
 namespace {
@@ -34,8 +36,13 @@ void SpeakerArtifactCache::put(const SpeakerCacheKey & key, std::shared_ptr<cons
 void SpeakerArtifactCache::clear_voice(const std::string & speaker_id) {
     std::lock_guard<std::mutex> lock(mu_);
     deleted_.insert(speaker_id);
-    auto it = index_.lower_bound({"", speaker_id, ""}); // the speaker's are together
-    while (it != index_.end() && it->first.speaker_id == speaker_id) erase(it++);
+    auto it = index_.lower_bound({0, speaker_id}); // the speaker's are together
+    while (it != index_.end() && it->first.speaker_id == speaker_id) it = erase(it);
+}
+
+void SpeakerArtifactCache::clear_service(uint64_t service) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto it = index_.begin(); it != index_.end();) it = it->first.service == service ? erase(it) : std::next(it);
 }
 
 size_t SpeakerArtifactCache::bytes() const {
@@ -43,10 +50,10 @@ size_t SpeakerArtifactCache::bytes() const {
     return bytes_;
 }
 
-void SpeakerArtifactCache::erase(std::map<SpeakerCacheKey, std::list<Entry>::iterator>::iterator it) {
+SpeakerArtifactCache::Index::iterator SpeakerArtifactCache::erase(Index::iterator it) {
     bytes_ -= size_of(*it->second->second);
     entries_.erase(it->second);
-    index_.erase(it);
+    return index_.erase(it);
 }
 
 SpeakerArtifactCache & speaker_artifact_cache() {
