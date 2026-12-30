@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 
@@ -29,17 +31,55 @@ constexpr float  kLogGuard    = 1.0f / (1 << 24);
 constexpr float  kStdGuard    = 1e-5f;
 constexpr size_t kNormalBlock = 16; // torch turns 16 uniform values at a time into normal ones
 
+// log(x), x in (0, 1], and the cosine and sine of 2 pi t, t in [0, 1), to a few units in the
+// last place of a float. Without branches or calls, so that a loop over them is vectorized: the
+// C library's took most of the time of the features.
+float fast_log(float x) {
+    int32_t bits;
+    std::memcpy(&bits, &x, sizeof bits);
+    const int32_t e = (bits - 0x3f3504f3) >> 23; // x = m 2^e, m in [sqrt(1/2), sqrt(2))
+    bits -= e * (1 << 23);
+    float m;
+    std::memcpy(&m, &bits, sizeof m);
+    const float f = m - 1.0f, z = f * f;
+    float y = 7.0376836292e-2f; // Cephes logf
+    y = y * f - 1.1514610310e-1f;
+    y = y * f + 1.1676998740e-1f;
+    y = y * f - 1.2420140846e-1f;
+    y = y * f + 1.4249322787e-1f;
+    y = y * f - 1.6668057665e-1f;
+    y = y * f + 2.0000714765e-1f;
+    y = y * f - 2.4999993993e-1f;
+    y = y * f + 3.3333331174e-1f;
+    return f + (y * f * z - 0.5f * z) + float(e) * 0.69314718056f;
+}
+
+void fast_cos_sin(float t, float & c, float & s) {
+    const int32_t q = int32_t(t * 4.0f + 0.5f); // the nearest quarter turn, and the rest in radians
+    const float   r = (t - float(q) * 0.25f) * float(2.0 * kPi), z = r * r;
+    const float   sr = r + r * z * (-1.6666654611e-1f + z * (8.3321608736e-3f - z * 1.9515295891e-4f)); // Cephes sinf, cosf
+    const float   cr = 1.0f - 0.5f * z + z * z * (4.166664568298827e-2f + z * (-1.388731625493765e-3f + z * 2.443315711809948e-5f));
+    const float   u = (q & 1) ? sr : cr, v = (q & 1) ? cr : sr;
+    c = ((q + 1) & 2) ? -u : u;
+    s = (q & 2) ? -v : v;
+}
+
 // torch.randn(n) of a CPU generator seeded with n, n >= 16
 std::vector<float> dither(size_t n) {
     std::mt19937 gen{uint32_t(n)};
     const auto uniform = [&] { return float(gen() & 0xFFFFFFu) * (1.0f / (1 << 24)); };
     const auto to_normal = [](float * x) { // Box-Muller, 8 pairs
-        for (size_t j = 0; j < kNormalBlock / 2; ++j) {
-            const float u1 = 1.0f - x[j], u2 = x[j + kNormalBlock / 2];
-            const float radius = std::sqrt(-2.0f * std::log(u1)), theta = float(2.0 * kPi) * u2;
-            x[j]                    = radius * std::cos(theta);
-            x[j + kNormalBlock / 2] = radius * std::sin(theta);
+        constexpr size_t half = kNormalBlock / 2;
+        float re[half], im[half];
+        for (size_t j = 0; j < half; ++j) {
+            const float radius = std::sqrt(-2.0f * fast_log(1.0f - x[j]));
+            float c, s;
+            fast_cos_sin(x[j + half], c, s);
+            re[j] = radius * c;
+            im[j] = radius * s;
         }
+        std::copy_n(re, half, x);
+        std::copy_n(im, half, x + half);
     };
     std::vector<float> x(n);
     for (float & v : x) v = uniform();
@@ -50,6 +90,26 @@ std::vector<float> dither(size_t n) {
         to_normal(last);
     }
     return x;
+}
+
+constexpr int64_t kLanes = 8; // frames that go through the FFT together
+
+// a, b = a + w b, a - w b for kLanes complex numbers; b is `apart` values after a
+void butterfly(float * re, float * im, int64_t apart, float wr, float wi) {
+    float ar[kLanes], ai[kLanes], tr[kLanes], ti[kLanes]; // local: nothing they could overlap with
+    for (int64_t l = 0; l < kLanes; ++l) {
+        ar[l] = re[l];
+        ai[l] = im[l];
+    }
+    for (int64_t l = 0; l < kLanes; ++l) {
+        const float br = re[apart + l], bi = im[apart + l];
+        tr[l] = br * wr - bi * wi;
+        ti[l] = br * wi + bi * wr;
+    }
+    for (int64_t l = 0; l < kLanes; ++l) re[l] = ar[l] + tr[l];
+    for (int64_t l = 0; l < kLanes; ++l) im[l] = ai[l] + ti[l];
+    for (int64_t l = 0; l < kLanes; ++l) re[apart + l] = ar[l] - tr[l];
+    for (int64_t l = 0; l < kLanes; ++l) im[apart + l] = ai[l] - ti[l];
 }
 
 } // namespace
@@ -100,47 +160,53 @@ std::vector<float> Fbank::compute(const std::vector<float> & pcm) const {
         for (size_t i = pcm.size(); i-- > 1;) y[i] -= p_.preemph * y[i - 1];
     }
 
-    std::vector<float> out(size_t(T * M)), re(static_cast<size_t>(n)), im(static_cast<size_t>(n));
-    for (int64_t t = 0; t < T; ++t) {
-        const float * frame = x.data() + t * int64_t(p_.hop_length);
+    // kLanes frames at a time, value i of each next to those of the others: every loop over the
+    // lanes is vectorized
+    std::vector<float> out(size_t(T * M)), re(size_t(n * kLanes)), im(size_t(n * kLanes));
+    for (int64_t first = 0; first < T; first += kLanes) {
+        const int64_t lanes = std::min(kLanes, T - first);
+        std::fill(re.begin(), re.end(), 0.0f);
+        std::fill(im.begin(), im.end(), 0.0f);
         for (int i = 0; i < n; ++i) {
-            const size_t j = size_t(reversed_[size_t(i)]);
-            re[size_t(i)] = frame[j] * window_[j];
-            im[size_t(i)] = 0.0f;
+            const size_t  j = size_t(reversed_[size_t(i)]);
+            const float * sample = x.data() + first * int64_t(p_.hop_length) + int64_t(j);
+            for (int64_t l = 0; l < lanes; ++l) re[size_t(i * kLanes + l)] = sample[l * int64_t(p_.hop_length)] * window_[j];
         }
         for (int half = 1; half < n; half *= 2) { // radix-2 FFT
             const int step = n / (2 * half);
             for (int i = 0; i < n; i += 2 * half) {
                 for (int k = 0; k < half; ++k) {
-                    const size_t a = size_t(i + k), b = a + size_t(half);
                     const float wr = twiddle_re_[size_t(k * step)], wi = twiddle_im_[size_t(k * step)];
-                    const float br = re[b] * wr - im[b] * wi, bi = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - br;
-                    im[b] = im[a] - bi;
-                    re[a] += br;
-                    im[a] += bi;
+                    butterfly(re.data() + (i + k) * kLanes, im.data() + (i + k) * kLanes, half * kLanes, wr, wi);
                 }
             }
         }
-        for (int k = 0; k < bins; ++k) re[size_t(k)] = re[size_t(k)] * re[size_t(k)] + im[size_t(k)] * im[size_t(k)];
+        for (int64_t i = 0; i < bins * kLanes; ++i) re[size_t(i)] = re[size_t(i)] * re[size_t(i)] + im[size_t(i)] * im[size_t(i)];
         for (int64_t m = 0; m < M; ++m) {
             const float * filter = mel_.data() + m * bins;
-            float sum = 0.0f;
-            for (int k = mel_range_[size_t(m)].first; k < mel_range_[size_t(m)].second; ++k) sum += filter[k] * re[size_t(k)];
-            out[size_t(t * M + m)] = std::log(sum + kLogGuard);
+            float sum[kLanes] = {};
+            for (int k = mel_range_[size_t(m)].first; k < mel_range_[size_t(m)].second; ++k) {
+                for (int64_t l = 0; l < kLanes; ++l) sum[l] += filter[k] * re[size_t(k * kLanes + l)];
+            }
+            for (int64_t l = 0; l < lanes; ++l) out[size_t((first + l) * M + m)] = std::log(sum[l] + kLogGuard);
         }
     }
 
-    for (int64_t m = 0; m < M; ++m) {
-        double mean = 0.0, var = 0.0;
-        for (int64_t t = 0; t < T; ++t) mean += out[size_t(t * M + m)];
-        mean /= double(T);
+    // over the frames of each mel bin
+    std::vector<double> mean(size_t(M), 0.0), var(size_t(M), 0.0);
+    const auto each = [&](const auto & f) {
         for (int64_t t = 0; t < T; ++t) {
-            const double d = out[size_t(t * M + m)] - mean;
-            var += d * d;
+            float * row = out.data() + t * M;
+            for (size_t m = 0; m < size_t(M); ++m) f(row[m], mean[m], var[m]);
         }
-        const float scale = 1.0f / (float(std::sqrt(var / double(T - 1))) + kStdGuard);
-        for (int64_t t = 0; t < T; ++t) out[size_t(t * M + m)] = (out[size_t(t * M + m)] - float(mean)) * scale;
+    };
+    each([](float & v, double & sum, double &) { sum += v; });
+    for (double & v : mean) v /= double(T);
+    each([](float & v, double & mu, double & sum) { sum += (v - mu) * (v - mu); });
+    std::vector<float> scale;
+    for (const double v : var) scale.push_back(1.0f / (float(std::sqrt(v / double(T - 1))) + kStdGuard));
+    for (int64_t t = 0; t < T; ++t) {
+        for (size_t m = 0; m < size_t(M); ++m) out[size_t(t * M) + m] = (out[size_t(t * M) + m] - float(mean[m])) * scale[m];
     }
     return out;
 }
