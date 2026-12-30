@@ -26,14 +26,17 @@ struct StagePayload {
     StagePayload take_front(int64_t n_units); // removes and returns the first n units
 };
 
-// What a client submits: the input of the entry stage, plus request parameters
-// (e.g. "voice", "language") that stages may read.
+// Parameters of a request, by name (e.g. "voice", "language").
+using RequestParams = std::map<std::string, std::string>;
+
+// What a client submits: the input of the entry stage, plus request parameters that the
+// model runners of every stage may read (BatchItem::params).
 struct OmniRequest {
-    StagePayload                       inputs;
-    std::map<std::string, std::string> params;
+    StagePayload  inputs;
+    RequestParams params;
     // also hand the client an item each time more of the input audio is through the
     // pipeline, text or not (StreamItem::audio_done)
-    bool                               report_progress = false;
+    bool          report_progress = false;
 };
 
 enum class RequestState { Pending, Running, Completed, Failed, Aborted };

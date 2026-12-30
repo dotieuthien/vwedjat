@@ -271,6 +271,52 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s,
 
 } // namespace
 
+int32_t language_prompt(const Shared & s, const std::string * language, std::string & why) {
+    why.clear();
+    const auto    automatic = s.prompt_ids.find("auto");
+    const int32_t fallback  = automatic == s.prompt_ids.end() ? -1 : automatic->second;
+    if (!language) return fallback;
+
+    auto lower = [](std::string text) {
+        for (char & c : text) {
+            if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+        }
+        return text;
+    };
+    if (s.prompt_ids.empty()) {
+        why = "the checkpoint has no language prompts: it takes no language";
+        return -1;
+    }
+    // a batch of the encoder is with prompts or without, not both
+    if (fallback < 0) {
+        why = "the checkpoint has no 'auto' prompt for the requests without a language: it takes no language";
+        return -1;
+    }
+    const std::string wanted = lower(*language);
+    const std::string region = wanted + "-";
+    const bool        bare   = wanted.find('-') == std::string::npos;
+    int32_t           shared = -1; // the prompt of the regions of a bare language
+    std::string       regions;     // their names
+    bool              several = false;
+    for (const auto & [name, id] : s.prompt_ids) {
+        const std::string entry = lower(name);
+        if (entry == wanted) return id;
+        if (!bare || entry.compare(0, region.size(), region) != 0) continue;
+        if (shared >= 0 && id != shared) several = true;
+        shared = id;
+        regions += (regions.empty() ? "'" : ", '") + name + "'";
+    }
+    if (shared < 0) {
+        why = "the checkpoint has no language '" + *language + "'";
+        return -1;
+    }
+    if (several) {
+        why = "language '" + *language + "' is one of " + regions + " in this checkpoint: name one";
+        return -1;
+    }
+    return shared;
+}
+
 void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
     s.p = load_params(ml);
     if (device) load_weights(ml, device, s, weights);
@@ -423,10 +469,6 @@ public:
         if (!s.device) return; // loaded without weights: run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device);
         encoder_ = std::make_unique<Encoder>(s, *gr_, params.max_slots, params.max_batch_size);
-
-        // TODO: the language from the request ("language" param) once stages see request params
-        const auto it = s.prompt_ids.find("auto");
-        prompt_ = it == s.prompt_ids.end() ? -1 : it->second;
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -441,6 +483,14 @@ public:
             if (slots_.is_new(item.slot, item.id)) {
                 st = Stream{};
                 st.mel.assign(size_t(s_.p.first_pad()) * s_.p.n_mels, 0.0f);
+                // the language of the request, for all of the stream
+                const std::string * language = item.param("language");
+                std::string         why;
+                st.prompt = language_prompt(s_, language, why);
+                if (!why.empty()) { // Model::check_param refuses it before the request is in
+                    throw std::logic_error("nemotron-3.5-asr-streaming: a request with language '" + *language +
+                                           "' reached the encoder: " + why);
+                }
                 encoder_->reset_slot(item.slot);
             }
             streams[i] = &st;
@@ -464,7 +514,7 @@ public:
                 Stream & st = *streams[i];
                 if (st.mel.size() < size_t(p.chunk_mel()) * p.n_mels) continue;
                 ready.push_back(i);
-                group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, prompt_, st.first});
+                group_.push_back({batch.items[i].slot, st.mel.data(), st.cache_filled, st.prompt, st.first});
             }
             if (ready.empty()) break;
             encoder_->forward(group_, enc_);
@@ -485,6 +535,7 @@ private:
         std::vector<float> mel;              // mel frames not consumed yet, n_mels each
         bool               first = true;     // the next chunk is the stream's first: mel starts with first_pad() zero frames
         int                cache_filled = 0; // encoder frames in the attention cache
+        int                prompt = -1;      // language prompt id, -1 for none
     };
 
     // End of stream: zero mel frames let the last real frames see their full right
@@ -505,7 +556,6 @@ private:
     std::vector<Stream>          streams_;
     std::vector<EncoderInput>    group_; // the encoder batch being built
     std::vector<float>           enc_;   // its encoder output
-    int                          prompt_ = -1;
 };
 
 // Encoder frames in, text out: chunk_enc() frames of every stream per decoding pass.
@@ -600,6 +650,12 @@ public:
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
     ModelCapabilities capabilities() const override { return {true, true, false}; } // transcription, realtime, speech
+
+    std::string check_param(const std::string & name, const std::string & value) const override {
+        std::string why;
+        if (name == "language") language_prompt(s_, &value, why);
+        return why;
+    }
 
     std::string describe() const override {
         const Params & p = s_.p;

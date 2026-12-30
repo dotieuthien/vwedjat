@@ -11,7 +11,8 @@
 // a transcription through the pipeline for each checkpoint given: two streams at once
 // must agree, and with VWEDJAT_TEST_NEMOTRON_TEXT=<expected transcript> match it
 // exactly; streams that share encoder batches do not affect each other. For a checkpoint,
-// with or without a WAV: one encoder graph for several streams against a graph per stream. With both checkpoints: the computed positional encoding and mel filterbank
+// with or without a WAV: one encoder graph for several streams against a graph per stream,
+// and a request's language as the prompt of its stream. With both checkpoints: the computed positional encoding and mel filterbank
 // match the ones the GGUF stores, every weight matches across the formats, and so do
 // the transcripts.
 
@@ -155,6 +156,39 @@ static void test_detokenize() {
 }
 
 // The position scores of a frame land on the keys they are for.
+// The prompt of a request's language: the checkpoint's names, case ignored, and a language
+// without its region where its regions share a prompt.
+static void test_language_prompt() {
+    Shared s;
+    s.prompt_ids = {{"en", 0}, {"en-US", 0}, {"en-GB", 1}, {"zh-CN", 4}, {"zh-ZH", 4}, {"zh-TW", 5},
+                    {"ja-JA", 10}, {"ja-JP", 10}, {"vi-VN", 33}, {"auto", 101}};
+    std::string why;
+    const auto prompt = [&](const char * language) { // -1 and a reason when it is refused
+        const std::string name = language ? language : "";
+        const int32_t id = language_prompt(s, language ? &name : nullptr, why);
+        if (!why.empty()) CHECK(id == -1);
+        return why.empty() ? id : -1;
+    };
+    CHECK(prompt(nullptr) == 101 && prompt("auto") == 101);
+    CHECK(prompt("en") == 0 && prompt("en-US") == 0 && prompt("EN-us") == 0 && prompt("en-GB") == 1);
+    CHECK(prompt("vi") == 33 && prompt("VI") == 33 && prompt("vi-VN") == 33);
+    CHECK(prompt("ja") == 10);                      // two regions, one prompt
+    CHECK(prompt("zh") == -1 && !why.empty());      // two prompts: the message names the regions
+    CHECK(why.find("'zh-CN'") != std::string::npos && why.find("'zh-TW'") != std::string::npos);
+    for (const char * unknown : {"xx", "en-AU", "e", "", "vi-", "-VN"}) {
+        CHECK(prompt(unknown) == -1 && why.find("'" + std::string(unknown) + "'") != std::string::npos);
+    }
+
+    // a checkpoint without "auto" cannot mix requests with and without a language in a batch,
+    // and one without prompts has no language to take
+    s.prompt_ids.erase("auto");
+    CHECK(prompt(nullptr) == -1 && why.empty());
+    CHECK(prompt("en") == -1 && !why.empty());
+    s.prompt_ids.clear();
+    CHECK(prompt(nullptr) == -1 && why.empty());
+    CHECK(prompt("en") == -1 && !why.empty());
+}
+
 static void test_rel_scores() {
     ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     if (!cpu) { init_backends(); cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
@@ -751,6 +785,60 @@ static void test_encoder_first_chunk(const char * model_path, const char * wav, 
     CHECK(one == b);
 }
 
+// A request's language is the prompt of its stream. The model's own encoder runner is given
+// the same chunk for six requests: names of one prompt give the same frames, another
+// language gives others, and no language is "auto".
+static void test_language(const char * model_path, const char * device_name) {
+    LoadOptions opts;
+    opts.device = device_name;
+    const std::unique_ptr<Model> model = load_model(model_path, opts);
+    for (const char * taken : {"auto", "en", "EN-us", "vi", "vi-VN", "ja"}) CHECK(model->check_param("language", taken).empty());
+    for (const char * refused : {"zh", "xx", "en-AU", ""}) CHECK(!model->check_param("language", refused).empty());
+    CHECK(model->check_param("voice", "anyone").empty()); // not a parameter it reads
+
+    Shared s; // the hparams
+    std::unique_ptr<Weights> none;
+    load(*ModelLoader::open(model_path), nullptr, s, none);
+    const Params & p = s.p;
+
+    const char * const languages[] = {nullptr, "auto", "en", "EN-us", "vi", "vi-VN"};
+    const size_t n = sizeof(languages) / sizeof(languages[0]);
+    StageConfig encoder;
+    for (const StageConfig & stage : model->pipeline_config().stages) {
+        if (stage.name == "encoder") encoder = stage;
+    }
+    CHECK(encoder.name == "encoder");
+    encoder.params.max_slots = encoder.params.max_batch_size = int(n);
+    const std::unique_ptr<ModelRunner> runner = model->create_model_runner(encoder);
+
+    StagePayload chunk; // a stream's first chunk: mel frames of no recording
+    chunk.features.resize(size_t(p.first_chunk_mel()) * p.n_mels);
+    for (size_t j = 0; j < chunk.features.size(); ++j) chunk.features[j] = float(-6.0 + 3.0 * std::sin(0.37 * double(j)));
+    std::vector<RequestParams> params(n);
+    ScheduleBatch              batch;
+    for (size_t i = 0; i < n; ++i) {
+        if (languages[i]) params[i]["language"] = languages[i];
+        batch.items.push_back({RequestId(i), int(i), Phase::Prefill, 0, int64_t(chunk.features.size()), &params[i]});
+    }
+    const std::vector<ModelRunnerOutput> out = runner->run_batch(batch, std::vector<StagePayload>(n, chunk));
+    CHECK(out.size() == n);
+    const auto apart = [&](size_t a, size_t b) { // relative
+        const std::vector<float> & x = out[a].data.features, & y = out[b].data.features;
+        CHECK(x.size() == size_t(p.chunk_enc()) * p.joint_dim && y.size() == x.size());
+        double err = 0, norm = 0;
+        for (size_t j = 0; j < x.size(); ++j) {
+            err  += double(x[j] - y[j]) * (x[j] - y[j]);
+            norm += double(x[j]) * x[j];
+        }
+        CHECK(norm > 0);
+        return std::sqrt(err / norm);
+    };
+    const double same = std::max({apart(0, 1), apart(2, 3), apart(4, 5)});
+    const double other = std::min({apart(1, 2), apart(1, 4), apart(2, 4)});
+    std::printf("nemotron (%s): frames of one chunk, names of a language %.1e apart, languages at least %.1e\n", model_path, same, other);
+    CHECK(same < 1e-3 && other > 1e-2);
+}
+
 // words that differ between two texts (edit distance over words)
 static size_t word_distance(const std::string & a, const std::string & b) {
     const auto words = [](const std::string & text) {
@@ -1074,6 +1162,7 @@ static void test_checkpoints() {
     }
     test_encoder_ring(st ? st : gguf, wav, device);
     test_encoder_first_chunk(st ? st : gguf, wav, device);
+    test_language(st ? st : gguf, device);
     if (!wav) {
         std::printf("skipped the transcription (set VWEDJAT_TEST_NEMOTRON_WAV)\n");
         return;
@@ -1088,6 +1177,7 @@ static void test_checkpoints() {
 int main() {
     test_features();
     test_detokenize();
+    test_language_prompt();
     test_rel_scores();
     test_padding_rows();
     test_encoder_window(4);

@@ -139,6 +139,13 @@ struct Shared {
     std::map<std::string, int32_t> prompt_ids; // "en-US" -> prompt id; ids have aliases
 };
 
+// The prompt of a request's language, or of one without a language (null): the "auto"
+// prompt, -1 in a checkpoint without prompts. A language is an entry of the checkpoint
+// ("en-US", "auto"), case ignored; one without a region that has no entry of its own ("vi")
+// is the prompt its regions share ("vi-VN"). `why` says why there is none, and is empty
+// otherwise.
+int32_t language_prompt(const Shared & s, const std::string * language, std::string & why);
+
 // Fills `s` from a checkpoint: the hparams, and with a device the weights on it, the
 // filterbank, the vocab and the prompts. Refuses the variants the code does not
 // implement. `weights` owns the tensors.

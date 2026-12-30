@@ -3,6 +3,8 @@
 #include "pipeline/stage.hpp"
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace vwedjat {
@@ -38,7 +40,7 @@ Coordinator::Metrics::Metrics(const std::string & model)
                                    "Seconds of input audio received and not through the pipeline yet", {{"model", model}})) {}
 
 Coordinator::Coordinator(const Model & model)
-    : sample_rate_(model.sample_rate() > 0 ? double(model.sample_rate()) : 1.0), metrics_(model.arch()) {}
+    : model_(model), sample_rate_(model.sample_rate() > 0 ? double(model.sample_rate()) : 1.0), metrics_(model.arch()) {}
 
 void Coordinator::count_input(RequestInfo & info, const StagePayload & data, bool input_done) {
     metrics_.audio_in.inc(double(data.pcm.size()) / sample_rate_);
@@ -85,6 +87,11 @@ void Coordinator::register_stage(Stage * stage) {
 }
 
 std::string Coordinator::submit(OmniRequest request, bool input_done) {
+    // refused here, the request fails alone: a runner that throws fails its whole batch
+    for (const auto & [name, value] : request.params) {
+        const std::string why = model_.check_param(name, value);
+        if (!why.empty()) throw std::runtime_error(std::string(model_.arch()) + ": parameter '" + name + "': " + why);
+    }
     std::lock_guard<std::mutex> lock(mu_);
     const std::string id = "req-" + std::to_string(next_id_++);
     auto info       = std::make_shared<RequestInfo>();
@@ -96,11 +103,15 @@ std::string Coordinator::submit(OmniRequest request, bool input_done) {
     metrics_.active.inc();
     count_input(*info, request.inputs, input_done);
 
-    // TODO: request.params for stages that read them (voice, language)
+    // the stages hand the parameters on with the request's output
+    std::shared_ptr<const RequestParams> params;
+    if (!request.params.empty()) {
+        params = std::make_shared<const RequestParams>(std::move(request.params));
+    }
     Stage * entry = stages_.front();
-    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs)});
+    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs), params});
     if (input_done) {
-        entry->submit({id, IncomingMessage::Type::StreamDone, {}});
+        entry->submit({id, IncomingMessage::Type::StreamDone, {}, params});
     }
     return id;
 }

@@ -55,7 +55,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"file", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 16-bit PCM or 32-bit float"}}},
                 {"model", {{"type", "string"}, {"description", "A served ASR model (its served name or architecture); other names go to the first one"},
                            {"example", asr_models.empty() ? json("whisper-1") : asr_models[0]}}},
-                {"language", {{"type", "string"}, {"example", "auto"}, {"description", "Not used yet: the model detects the language"}}},
+                {"language", {{"type", "string"}, {"example", "auto"}, {"description", "The language of the audio. Nemotron takes the names of its checkpoint (en-US, vi-VN, auto) or a language without its region (vi), refuses others with 400, and detects the language when none is given"}}},
                 {"response_format", {{"type", "string"}, {"enum", {"json", "text"}}, {"default", "json"}}},
                 {"stream", {{"type", "boolean"}, {"default", false}}},
             }},
