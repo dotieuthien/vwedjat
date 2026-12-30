@@ -379,7 +379,7 @@ static void test_tiny(const fs::path & dir) {
     const auto model = load_model((dir / "tiny").string(), cpu);
     test_pipeline(*model);
 
-    const int64_t lengths[] = {16000, 9000, 40000, 16000, 63999, 5000, 23000, 31000, 12345, 48000, 2000, 27000};
+    const int64_t lengths[] = {16000, 9000, 40000, 16000, 63999, 5000, 23000, 31000, 12345, 48000, 1000, 27000};
     std::vector<std::vector<float>> pcm;
     for (size_t i = 0; i < 12; ++i) pcm.push_back(sound(size_t(lengths[i]), unsigned(i + 1)));
 

@@ -188,25 +188,26 @@ public:
     // tokens read, the prompt included
     int n_past(int slot) const { return int(kv_.length(kv_.kSelf, slot)); }
 
-    // when set: "cross_k.<l>" and "cross_v.<l>" of begin(), [slot order][heads][frames][head_dim]
+    // when set: "cross_k.<l>" and "cross_v.<l>" of begin(), [slot order][frames][heads][head_dim]
     Trace * trace = nullptr;
 
 private:
-    void build(int64_t n, int64_t B);
-
-    struct Graph { // the last one built, run again while the batch keeps its shape
-        int64_t       n = 0, B = 0;
+    struct Graph { // of a step, run again by those of the same shape
+        int64_t       n = 0, B = 0, text = 0, audio = 0; // tokens, items, positions read of the two caches
+        uint64_t      used   = 0;                        // the last call that ran it
         ggml_cgraph * gf     = nullptr;
         ggml_tensor * tokens = nullptr, * pos = nullptr;
         KVReadRows    self, cross;
         KVWriteRows   next;
         ggml_tensor * self_mask = nullptr, * cross_mask = nullptr, * logits = nullptr, * best = nullptr;
     };
+    Graph & graph(int64_t n, int64_t B, int64_t text, int64_t audio);
 
     const Shared &           s_;
     GraphRunner &            gr_;
     CohereDecoderKVCachePool kv_;
-    Graph                    graph_;
+    std::vector<Graph>       graphs_;
+    uint64_t                 calls_ = 0;
 };
 
 // What the decoder reads before the first token of a transcript. language: a code of
