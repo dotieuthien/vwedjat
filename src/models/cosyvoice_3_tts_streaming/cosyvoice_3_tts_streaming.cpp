@@ -3,7 +3,7 @@
 // Pipeline (same stages as sglang-omni's fun_cosyvoice3):
 //   preprocessing [simple]         text -> Frontend -> LLM input (LlmInput)
 //   tts_engine    [omni]           LLM input -> Llm -> speech tokens (autoregressive)
-//   vocoder       [streaming_vocoder]  speech tokens -> Flow (mel) -> HiFT -> PCM
+//   vocoder       [streaming_vocoder]  speech tokens -> Token2Wav: Flow (mel) -> HiFT -> PCM
 //
 // Checkpoints: no upstream export; tools/convert/cosyvoice3_convert.py writes both
 // formats from the PyTorch release. The keys below and the tensor names in llm.cpp,
@@ -92,6 +92,12 @@ const Key kSrcKernels[3] = {{"cosyvoice3.hift.source_resblock_kernel_sizes.0", "
                             {"cosyvoice3.hift.source_resblock_kernel_sizes.1", "hift.source_resblock_kernel_sizes.1"},
                             {"cosyvoice3.hift.source_resblock_kernel_sizes.2", "hift.source_resblock_kernel_sizes.2"}};
 const Key kUpRate3      {"cosyvoice3.hift.upsample_rates.3",  "hift.upsample_rates.3"};
+
+// Text frontend: the tokenizer (frontend.json in the folder format, 150k entries) and the voices
+const Key kTokens      {"cosyvoice3.tokenizer.tokens",        "frontend.json:tokens"};   // by id
+const Key kMerges      {"cosyvoice3.tokenizer.merges",        "frontend.json:merges"};   // "a b", by rank
+const Key kSpecials    {"cosyvoice3.tokenizer.specials",      "frontend.json:specials"}; // matched before BPE
+const Key kSpeakers    {"cosyvoice3.speakers",                "speakers"};               // spk.<name>.* tensors
 
 bool matches(const ModelLoader & ml) {
     return ml.get_str(kArch, "") == "cosyvoice3";
@@ -183,6 +189,10 @@ void check_supported(const ModelLoader & ml, const Params & p) {
                key(kTextVocab) + " = " + std::to_string(p.n_text_vocab));
     }
     if (p.top_k == 0 || p.win_size == 0) refuse(key(kTopK) + " and " + key(kWinSize) + " must be > 0");
+    if (p.chunk_tokens == 0 || p.token_mel_ratio == 0) refuse(key(kChunk) + " and " + key(kTokenMel) + " must be > 0");
+    if (ml.get_str_array(kSpeakers).empty()) {
+        refuse(key(kSpeakers) + " is empty: the runtime has no speaker encoder, the converter must write a voice");
+    }
     if (ml.get_u32(kUpRate3, 0) != 0) refuse("HiFT with more than 3 upsampling stages is not supported");
     for (int i = 0; i < 3; ++i) {
         if (p.upsample_rates[i] == 0) refuse(key(kUpRates[i]) + " must be > 0");
@@ -194,22 +204,25 @@ void check_supported(const ModelLoader & ml, const Params & p) {
 //
 
 // Whole requests: text in, LLM input out.
+// TODO: the request's voice; the default (first) one until request params reach the stages
 class CosyVoice3PreprocessingModelRunner : public ModelRunner {
 public:
-    explicit CosyVoice3PreprocessingModelRunner(const Params & p) : frontend_(p) {}
+    explicit CosyVoice3PreprocessingModelRunner(const Shared & s) : s_(s), frontend_(s) {}
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        if (s_.speakers.empty()) throw std::logic_error("cosyvoice-3-tts-streaming: preprocessing runs without weights");
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             StagePayload tokens;
-            tokens.tokens = frontend_.tokenize(inputs[i].text);
+            tokens.tokens = frontend_.llm_input(inputs[i].text, s_.speakers[0]);
             out.push_back({batch.items[i].id, std::move(tokens), false});
         }
         return out;
     }
 
 private:
-    Frontend frontend_;
+    const Shared & s_;
+    Frontend       frontend_;
 };
 
 // Prefill items: the LLM input into the KV cache of item.slot. Decode items: one speech token each.
@@ -238,7 +251,9 @@ public:
             if (item.phase == Phase::Prefill) {
                 out.push_back({item.id, {}, false});
             } else if (tokens[i] == Llm::kEnd) {
-                out.push_back({item.id, {}, true}); // the vocoder gets the close
+                StagePayload end; // the vocoder's last chunk runs without lookahead
+                end.tokens = {Token2Wav::kEndOfSpeech};
+                out.push_back({item.id, std::move(end), true});
             } else {
                 StagePayload speech;
                 speech.tokens = {tokens[i]};
@@ -254,34 +269,37 @@ private:
     SlotRequests                 slots_;
 };
 
-// Chunks of speech tokens in, PCM out; item.slot holds the Flow / HiFT causal state.
+// Speech tokens in, PCM out; item.slot holds the request's tokens and mel (Token2Wav).
 class CosyVoice3VocoderModelRunner : public ModelRunner {
 public:
-    explicit CosyVoice3VocoderModelRunner(const Params & p) : flow_(p), hift_(p) {}
+    explicit CosyVoice3VocoderModelRunner(const Shared & s) : s_(s) {
+        if (!s.device) return; // loaded without weights: run_batch fails
+        gr_  = std::make_unique<GraphRunner>(s.device);
+        t2w_ = std::make_unique<Token2Wav>(s, *gr_);
+    }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
+        if (!t2w_) throw std::logic_error("cosyvoice-3-tts-streaming: vocoder runs without weights");
         std::vector<ModelRunnerOutput> out;
-        for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: batch the items in one graph
+        for (size_t i = 0; i < batch.items.size(); ++i) { // TODO: batch the items' flow and HiFT
             const auto & item = batch.items[i];
-            if (slots_.is_new(item.slot, item.id)) {
-                flow_.reset_slot(item.slot);
-                hift_.reset_slot(item.slot);
-            }
+            if (slots_.is_new(item.slot, item.id)) t2w_->reset_slot(item.slot, s_.speakers[0]);
             StagePayload audio;
-            audio.pcm = hift_.forward(item.slot, flow_.forward(item.slot, inputs[i].tokens));
+            audio.pcm = t2w_->push(item.slot, inputs[i].tokens);
             out.push_back({item.id, std::move(audio), false});
         }
         return out;
     }
 
 private:
-    Flow         flow_;
-    HiFT         hift_;
-    SlotRequests slots_;
+    const Shared &               s_;
+    std::unique_ptr<GraphRunner> gr_;
+    std::unique_ptr<Token2Wav>   t2w_;
+    SlotRequests                 slots_;
 };
 
 //
-// schedulers: the core ones as they are, for now
+// schedulers
 //
 
 class CosyVoice3PreprocessingSimpleScheduler : public SimpleScheduler {
@@ -296,10 +314,16 @@ public:
     const char * name() const override { return "cosyvoice3_tts_engine_omni_scheduler"; }
 };
 
+// Token2Wav decides when a chunk is complete: its hop grows and the first one depends on the
+// voice's prompt, which the scheduler does not see. Every token goes to it as it comes.
 class CosyVoice3VocoderStreamingVocoderScheduler : public StreamingVocoderScheduler {
 public:
     using StreamingVocoderScheduler::StreamingVocoderScheduler;
     const char * name() const override { return "cosyvoice3_vocoder_streaming_vocoder_scheduler"; }
+
+protected:
+    bool    is_ready(const Request & r) const override { return r.n_pending > 0; }
+    int64_t step_units(const Request & r) const override { return r.n_pending; }
 };
 
 //
@@ -338,9 +362,8 @@ public:
         tts.max_slots     = 16;                 // each holds a KV cache of Llm::kMaxContext positions
         tts.prefill_chunk = 256;                // prompts are short; keeps decode latency flat
 
-        SchedulerParams voc;                    // units: speech tokens in, PCM samples out
-        voc.first_chunk = s_.p.token_rate / 2;  // ~0.5 s of speech before the first audio
-        voc.chunk       = s_.p.token_rate * 2;  // then ~2 s per step
+        SchedulerParams voc;                    // units: speech tokens in, PCM samples out; chunks are Token2Wav's
+        voc.max_slots = tts.max_slots;
 
         return {{
             {"preprocessing", SchedulerKind::Simple,           pre, "tts_engine"},
@@ -357,9 +380,9 @@ public:
     }
 
     std::unique_ptr<ModelRunner> create_model_runner(const StageConfig & stage) const override {
-        if (stage.name == "preprocessing") return std::make_unique<CosyVoice3PreprocessingModelRunner>(s_.p);
+        if (stage.name == "preprocessing") return std::make_unique<CosyVoice3PreprocessingModelRunner>(s_);
         if (stage.name == "tts_engine")    return std::make_unique<CosyVoice3TtsEngineModelRunner>(s_, stage.params);
-        if (stage.name == "vocoder")       return std::make_unique<CosyVoice3VocoderModelRunner>(s_.p);
+        if (stage.name == "vocoder")       return std::make_unique<CosyVoice3VocoderModelRunner>(s_);
         throw std::invalid_argument("cosyvoice-3-tts-streaming has no stage " + stage.name);
     }
 
@@ -368,6 +391,48 @@ private:
     std::unique_ptr<Weights> weights_;  // null when loaded without weights
     size_t                   n_tensors_;
 };
+
+void load_frontend(ModelLoader & ml, Shared & s) {
+    const Params & p = s.p;
+    Vocab & v = s.vocab;
+    v.tokens = ml.get_str_array(kTokens);
+    if (v.tokens.size() > p.n_text_vocab) {
+        throw std::runtime_error("cosyvoice-3-tts-streaming: " + ml.path() + ": " + std::to_string(v.tokens.size()) +
+                                 " tokenizer tokens, the LLM has " + std::to_string(p.n_text_vocab) + " text embeddings");
+    }
+    for (size_t i = 0; i < v.tokens.size(); ++i) v.ids.emplace(v.tokens[i], int32_t(i));
+    const std::vector<std::string> merges = ml.get_str_array(kMerges);
+    for (size_t i = 0; i < merges.size(); ++i) v.merges.emplace(merges[i], int32_t(i));
+    for (const std::string & sp : ml.get_str_array(kSpecials)) {
+        const auto it = v.ids.find(sp);
+        if (it == v.ids.end()) throw std::runtime_error("cosyvoice-3-tts-streaming: special token '" + sp + "' has no id");
+        v.specials.push_back({sp, it->second});
+    }
+    std::stable_sort(v.specials.begin(), v.specials.end(),
+                     [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
+
+    // token ids are stored as floats (exact below 2^24): read_host gives floats
+    auto ids = [&](const std::string & name, uint32_t bound) {
+        std::vector<int32_t> out;
+        for (float f : ml.read_host(name, {-1})) {
+            if (f < 0 || f >= float(bound) || f != float(int32_t(f))) {
+                throw std::runtime_error("cosyvoice-3-tts-streaming: " + ml.path() + ": tensor '" + name + "' holds " +
+                                         std::to_string(f) + ", expected an id below " + std::to_string(bound));
+            }
+            out.push_back(int32_t(f));
+        }
+        return out;
+    };
+    for (const std::string & name : ml.get_str_array(kSpeakers)) {
+        Speaker sp;
+        sp.name          = name;
+        sp.prompt_text   = ids("spk." + name + ".prompt_text", p.n_text_vocab);
+        sp.speech_tokens = ids("spk." + name + ".speech_tokens", p.speech_vocab_size);
+        sp.mel           = ml.read_host("spk." + name + ".mel", {p.n_mel, int64_t(sp.speech_tokens.size()) * p.token_mel_ratio});
+        sp.embedding     = ml.read_host("spk." + name + ".embedding", {p.spk_embed_dim});
+        s.speakers.push_back(std::move(sp));
+    }
+}
 
 } // namespace
 
@@ -378,6 +443,7 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
     s.llm    = LlmWeights::declare(ml, s.p);
     s.flow   = FlowWeights::declare(ml, s.p);
     s.hift   = HiftWeights::declare(ml, s.p);
+    load_frontend(ml, s);
     weights  = ml.load(device);
     s.device = device;
 }

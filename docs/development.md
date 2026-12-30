@@ -148,7 +148,7 @@ Streaming the response to a file upload still uses `Transcription`.
 | Model | Pipeline | Network files |
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
-| Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp`, `token2wav.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -168,11 +168,17 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** FunAudioLLM publishes PyTorch files only. `tools/convert/cosyvoice3_convert.py`
-  writes a model folder (`config.json` + `model.safetensors`) or a GGUF, with the same tensor names;
-  the keys in `cosyvoice_3_tts_streaming.cpp` and the names in `llm.cpp`, `flow.cpp` and `hift.cpp`
-  are what it must write. The speech-token LLM runs; the flow, the vocoder and the frontend
-  (tokenizer, speaker prompts) are not written yet. `tests/test_cosyvoice3.cpp` compares the LLM
-  with the reference on a converted checkpoint (`VWEDJAT_TEST_COSYVOICE3`).
+  writes a model folder (`config.json`, `frontend.json` with the tokenizer, `model.safetensors`) or
+  a GGUF, with the same tensor names; the keys in `cosyvoice_3_tts_streaming.cpp` and the names in
+  `llm.cpp`, `flow.cpp` and `hift.cpp` are what it must write. The runtime has no speech tokenizer
+  or speaker encoder: the converter turns each `--speaker "name|wav|transcript"` into the voice
+  prompt the reference frontend would extract (text tokens, speech tokens, mel, CAM++
+  embedding), and the first voice speaks every request until request parameters reach the
+  stages. The vocoder stage follows the reference's streaming schedule (`Token2Wav`): the flow
+  runs once 25 tokens and 3 of lookahead are there, the hop doubling up to 100, over every
+  token so far. Text normalization is not written yet. `tests/test_cosyvoice3.cpp` compares
+  the tokenizer, the LLM, the flow, HiFT and the streaming loop with the reference on a
+  converted checkpoint (`VWEDJAT_TEST_COSYVOICE3`).
 
 ## Layout
 

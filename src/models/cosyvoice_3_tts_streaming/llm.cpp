@@ -1,3 +1,9 @@
+// Copyright (c) 2024 Alibaba Inc (authors: Xiang Lyu, Zhihao Du)
+//               2025 Alibaba Inc (authors: Xiang Lyu, Yabin Li, Qihua, Shengqiang Li)
+// SPDX-License-Identifier: Apache-2.0
+//
+// Modified for vwedjat.
+//
 // Speech-token LLM: Qwen2 over [sos, prompt text + text, task_id, prompt speech tokens],
 // then one speech token per decode step (CosyVoice3LM.inference).
 //

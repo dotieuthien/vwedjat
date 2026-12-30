@@ -41,6 +41,7 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/llm.cpp
     models/cosyvoice_3_tts_streaming/flow.cpp
     models/cosyvoice_3_tts_streaming/hift.cpp
+    models/cosyvoice_3_tts_streaming/token2wav.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

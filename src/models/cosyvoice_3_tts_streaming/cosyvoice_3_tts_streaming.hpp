@@ -2,10 +2,11 @@
 
 // CosyVoice3 internals, shared by the files of this folder:
 //   cosyvoice_3_tts_streaming.cpp  hparams, weights, pipeline, stage runners (glue)
-//   frontend.cpp    text normalization, tokenizer
+//   frontend.cpp    tokenizer, LLM input
 //   llm.cpp         speech-token LLM (Qwen2), KV cache per slot, sampling
 //   flow.cpp        flow matching: speech tokens -> mel
 //   hift.cpp        HiFi-GAN vocoder: mel -> PCM
+//   token2wav.cpp   the flow and HiFT on the streaming schedule, state per slot
 
 #include <vwedjat/model_runner.hpp>
 
@@ -16,6 +17,8 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
@@ -107,15 +110,70 @@ struct LlmWeights {
     static LlmWeights declare(ModelLoader & ml, const Params & p);
 };
 
-// Declared so that the checkpoint is checked whole; the networks are not written yet.
+struct FlowBlock {
+    ggml_tensor * ada_w = nullptr, * ada_b = nullptr; // AdaLayerNormZero: 6 x {dim} from the time embedding
+    ggml_tensor * wq = nullptr, * bq = nullptr;
+    ggml_tensor * wk = nullptr, * bk = nullptr;
+    ggml_tensor * wv = nullptr, * bv = nullptr;
+    ggml_tensor * wo = nullptr, * bo = nullptr;
+    ggml_tensor * ff1_w = nullptr, * ff1_b = nullptr;
+    ggml_tensor * ff2_w = nullptr, * ff2_b = nullptr;
+};
+
 struct FlowWeights {
-    std::vector<ggml_tensor *> all;
+    ggml_tensor * embed = nullptr;                         // {n_mel, speech_vocab_size}
+    ggml_tensor * la1_w = nullptr, * la1_b = nullptr;      // pre-lookahead convs
+    ggml_tensor * la2_w = nullptr, * la2_b = nullptr;
+    ggml_tensor * spk_w = nullptr, * spk_b = nullptr;      // speaker embedding -> n_mel
+    ggml_tensor * time1_w = nullptr, * time1_b = nullptr;  // timestep MLP
+    ggml_tensor * time2_w = nullptr, * time2_b = nullptr;
+    ggml_tensor * in_w = nullptr, * in_b = nullptr;        // [x, cond, mu, spk] -> dim
+    ggml_tensor * pos1_w = nullptr, * pos1_b = nullptr;    // causal grouped conv position embedding
+    ggml_tensor * pos2_w = nullptr, * pos2_b = nullptr;
+    std::vector<FlowBlock> blocks;
+    ggml_tensor * out_ada_w = nullptr, * out_ada_b = nullptr;
+    ggml_tensor * out_w = nullptr, * out_b = nullptr;
+    std::vector<float> noise;                              // {n_mel, noise_frames}: the ODE's start, by frame
+
     static FlowWeights declare(ModelLoader & ml, const Params & p);
 };
 
+struct HiftResBlock {
+    ggml_tensor * c1w[3] = {}, * c1b[3] = {}, * c2w[3] = {}, * c2b[3] = {}; // dilated, then plain
+    ggml_tensor * a1[3] = {}, * a2[3] = {};                                 // Snake alphas
+};
+
 struct HiftWeights {
-    std::vector<ggml_tensor *> all;
+    std::vector<float> source_w, source_b;                 // harmonics -> source, on the CPU
+    ggml_tensor * conv_pre_w = nullptr, * conv_pre_b = nullptr;
+    ggml_tensor * ups_w[3] = {}, * ups_b[3] = {};
+    ggml_tensor * down_w[3] = {}, * down_b[3] = {};        // source STFT at each upsampling stage's rate
+    int64_t       down[3] = {};
+    HiftResBlock  source_res[3];
+    HiftResBlock  res[9];                                  // 3 per upsampling stage
+    ggml_tensor * conv_post_w = nullptr, * conv_post_b = nullptr;
+    ggml_tensor * f0_w[5] = {}, * f0_b[5] = {};
+    ggml_tensor * f0_cls_w = nullptr, * f0_cls_b = nullptr;
+
     static HiftWeights declare(ModelLoader & ml, const Params & p);
+};
+
+// A voice: what the reference frontend extracts from a prompt recording and its
+// transcript. The converter computes it; the runtime has no speech tokenizer or speaker encoder.
+struct Speaker {
+    std::string          name;
+    std::vector<int32_t> prompt_text;   // text tokens: the instruction, <|endofprompt|>, the transcript
+    std::vector<int32_t> speech_tokens; // of the recording
+    std::vector<float>   mel;           // {n_mel, token_mel_ratio * speech_tokens}
+    std::vector<float>   embedding;     // {spk_embed_dim}, as the speaker encoder gives it
+};
+
+// Text -> tokens: Qwen2's byte-level BPE plus CosyVoice3's added special tokens.
+struct Vocab {
+    std::vector<std::string>                 tokens;   // by id, byte-level encoded
+    std::unordered_map<std::string, int32_t> ids;
+    std::unordered_map<std::string, int32_t> merges;   // "a b" -> rank
+    std::vector<std::pair<std::string, int32_t>> specials; // matched in the text before BPE, longest first
 };
 
 // Everything the runners share; the model owns it and outlives them.
@@ -125,6 +183,8 @@ struct Shared {
     LlmWeights         llm;
     FlowWeights        flow;
     HiftWeights        hift;
+    Vocab              vocab;
+    std::vector<Speaker> speakers;  // the first is the default voice
 };
 
 // Fills `s`: the hparams, and with a device the weights on it. `weights` owns the tensors.
@@ -136,13 +196,19 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
 
 class Frontend {
 public:
-    explicit Frontend(const Params & p);
+    explicit Frontend(const Shared & s) : s_(s) {}
 
+    // Byte-level BPE; special tokens in the text are kept whole.
     std::vector<int32_t> tokenize(const std::string & text) const;
 
+    // The LLM input (LlmInput) for `text` in `speaker`'s voice.
+    std::vector<int32_t> llm_input(const std::string & text, const Speaker & speaker) const;
+
 private:
-    Params p_;
-    // TODO: tokenizer vocab, normalization rules
+    std::vector<int32_t> bpe(const std::string & piece) const;
+
+    const Shared & s_;
+    // TODO: text normalization (numbers, symbols) and splitting long text into sentences
 };
 
 // The LLM's input, as the tts_engine stage receives it: one unit per token.
@@ -215,30 +281,79 @@ private:
     bool                  greedy_ = false;
 };
 
-// Speech tokens -> mel, causal state per slot.
+// Flow matching (CausalMaskedDiffWithDiT): speech tokens -> mel frames, n_timesteps Euler
+// steps of the DiT with classifier-free guidance, the prompt's mel as the condition.
 class Flow {
 public:
-    explicit Flow(const Params & p);
+    Flow(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
 
-    std::vector<float> forward(int slot, const std::vector<int32_t> & tokens);
-    void reset_slot(int slot);
+    // Mel frames {n_mel, n} of `tokens` after the speaker's prompt. finalize = false: the
+    // last pre_lookahead_len tokens are lookahead only, and attention is chunk-causal.
+    std::vector<float> inference(const Speaker & spk, const std::vector<int32_t> & tokens, bool finalize);
 
 private:
-    Params p_;
-    // TODO: the DiT estimator, the ODE solver steps, state per slot
+    const Shared & s_;
+    GraphRunner &  gr_;
 };
 
-// Mel -> PCM, causal state per slot.
+// Mel -> PCM (CausalHiFTGenerator.inference).
 class HiFT {
 public:
-    explicit HiFT(const Params & p);
+    HiFT(const Shared & s, GraphRunner & gr);
 
-    std::vector<float> forward(int slot, const std::vector<float> & mel);
-    void reset_slot(int slot);
+    // PCM of the mel frames {n_mel, T}: decode(mel, f0(mel, T, finalize), finalize).
+    // finalize = false: the last lookahead_frames() frames only look ahead.
+    std::vector<float> inference(const std::vector<float> & mel, int64_t T, bool finalize);
+
+    // F0 of each frame; finalize = false: of all but the last frames, which it looks ahead to.
+    std::vector<float> f0(const std::vector<float> & mel, int64_t T, bool finalize);
+    // PCM of the first f0.size() mel frames, whose F0 is given; finalize = false: but the last
+    // conv_pre_look_right + 1 frames'.
+    std::vector<float> decode(const std::vector<float> & mel, const std::vector<float> & f0, bool finalize);
+
+    int64_t samples_per_frame() const;
+    int64_t lookahead_frames() const;
 
 private:
-    Params p_;
-    // TODO: F0 predictor, source module, upsampling convs, state per slot
+    std::vector<float> source_stft(const std::vector<float> & f0) const;
+
+    const Shared & s_;
+    GraphRunner &  gr_;
+};
+
+// Streaming speech tokens -> PCM per slot, as CosyVoice2Model.tts streams: the flow runs
+// once token_hop tokens and the lookahead are there (the first hop padded so that prompt +
+// hop is whole chunks; the hop doubles up to 4 chunks), over every token so far; HiFT runs
+// over all the mel so far and the samples not given yet come out.
+// TODO: keep the flow's and HiFT's state instead of recomputing from the start (O(n^2)).
+class Token2Wav {
+public:
+    static constexpr int32_t kEndOfSpeech = -1; // closes a slot's token stream
+
+    Token2Wav(const Shared & s, GraphRunner & gr) : s_(s), flow_(s, gr), hift_(s, gr) {}
+
+    void reset_slot(int slot, const Speaker & speaker);
+    // Takes the slot's next tokens (kEndOfSpeech last when the stream ends) and returns the
+    // PCM they complete, possibly none.
+    std::vector<float> push(int slot, const std::vector<int32_t> & tokens);
+
+private:
+    struct Slot {
+        const Speaker *      speaker = nullptr;
+        std::vector<int32_t> tokens;
+        int                  token_offset = 0;
+        int                  hop          = 0;
+        std::vector<float>   mel;          // {n_mel, frames} after the prompt, given to HiFT so far
+        std::vector<float>   f0;           // of the mel frames HiFT saw with their lookahead: never recomputed
+        int64_t              speech_offset = 0;
+        bool                 done = false;
+    };
+    std::vector<float> step(Slot & st, int n_tokens, bool finalize);
+
+    const Shared &    s_;
+    Flow              flow_;
+    HiFT              hift_;
+    std::vector<Slot> slots_;
 };
 
 } // namespace vwedjat::cosyvoice_3_tts_streaming

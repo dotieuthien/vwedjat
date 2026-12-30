@@ -1,14 +1,19 @@
-// CosyVoice3 speech-token LLM. Without a checkpoint: a small random Qwen2 on the CPU, whose
-// tokens must not depend on how a prompt is split into prefill chunks or on the other
-// requests of a batch. With the official weights converted to F32 by
-// tools/convert/cosyvoice3_convert.py --dtype f32 (from
-// https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512):
+// CosyVoice3. Without a checkpoint: the tokenizer on a made-up vocabulary, and a small random
+// Qwen2 on the CPU, whose tokens must not depend on how a prompt is split into prefill
+// chunks or on the other requests of a batch. With the official weights converted to F32 by
+// tools/convert/cosyvoice3_convert.py --dtype f32 --speaker "default|<prompt wav>|<transcript>"
+// (from https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512; the reference voice is the
+// CosyVoice repository's asset/zero_shot_prompt.wav, "希望你以后能够做的比我还好呦。"):
 //   VWEDJAT_TEST_COSYVOICE3=<the folder or .gguf>
 //   VWEDJAT_TEST_COSYVOICE3_DEVICE=<device of `vwedjat devices`> (default: the first GPU; a
-//                                   CPU runs it too, in about a minute)
-// greedy decoding gives the reference's tokens, and teacher-forced steps its argmax and,
-// within a tolerance, its logits. The reference is CosyVoice3LM.inference with argmax
-// in place of sampling, run on the same checkpoint.
+//                                   CPU runs it too, in a few minutes)
+//   - the tokenizer gives the reference's ids
+//   - LLM: greedy decoding gives the reference's tokens, and teacher-forced steps its argmax
+//     and, within a tolerance, its logits (CosyVoice3LM.inference with argmax for sampling)
+//   - flow, HiFT, streaming: the mel and F0 of the reference within a tolerance, and its
+//     streaming chunks with the same energy. HiFT's source adds F0 up into a phase of
+//     thousands of radians, so the slightest change upstream moves the waveform: PCM is
+//     compared by energy, not sample by sample.
 
 #include <vwedjat/vwedjat.hpp>
 
@@ -21,6 +26,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -252,6 +258,56 @@ static void test_small_llm() {
     CHECK(s1.tokens == s2.tokens);
 }
 
+// A made-up byte-level vocabulary: every byte, the merges given, two special tokens.
+static void test_tokenizer() {
+    Shared s;
+    // GPT-2's byte -> character map, as the frontend applies it
+    std::vector<std::string> chars(256);
+    for (int b = 0, extra = 256; b < 256; ++b) {
+        const bool printable = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
+        const int cp = printable ? b : extra++;
+        chars[size_t(b)] = cp < 0x80 ? std::string(1, char(cp))
+                                     : std::string{char(0xC0 | (cp >> 6)), char(0x80 | (cp & 0x3F))};
+    }
+    auto add = [&](const std::string & t) {
+        s.vocab.ids.emplace(t, int32_t(s.vocab.tokens.size()));
+        s.vocab.tokens.push_back(t);
+    };
+    for (const std::string & c : chars) add(c);
+    const std::string sp = chars[' '], nl = chars['\n'];
+    for (const std::string & m : {std::string("a b"), std::string("b c"), sp + " " + sp, nl + " " + nl, std::string("1 2"), std::string("I '")}) {
+        s.vocab.merges.emplace(m, int32_t(s.vocab.merges.size()));
+        const auto cut = m.find(' ');
+        if (!s.vocab.ids.count(m.substr(0, cut) + m.substr(cut + 1))) add(m.substr(0, cut) + m.substr(cut + 1));
+    }
+    add("<|endofprompt|>");
+    add("<|end");
+    s.vocab.specials = {{"<|endofprompt|>", s.vocab.ids["<|endofprompt|>"]}, {"<|end", s.vocab.ids["<|end"]}};
+    const Frontend fe(s);
+    auto id = [&](const std::string & t) { return s.vocab.ids.at(t); };
+    auto ch = [&](char c) { return id(chars[size_t(static_cast<unsigned char>(c))]); };
+
+    // merges by rank: "a b" first
+    CHECK((fe.tokenize("abc") == std::vector<int32_t>{id("ab"), ch('c')}));
+    // special tokens whole, the longest first
+    CHECK((fe.tokenize("a<|endofprompt|>b<|end") == std::vector<int32_t>{ch('a'), id("<|endofprompt|>"), ch('b'), id("<|end")}));
+    // pre-tokenizer pieces, which merges do not cross: "a", " ", " b" (\s+(?!\S) leaves the
+    // last space to the word); "\n\n" whole; digits one by one; the contraction apart
+    CHECK((fe.tokenize("a  b") == std::vector<int32_t>{ch('a'), ch(' '), ch(' '), ch('b')}));
+    CHECK((fe.tokenize("a   ") == std::vector<int32_t>{ch('a'), id(sp + sp), ch(' ')}));
+    CHECK((fe.tokenize("a\n\nb") == std::vector<int32_t>{ch('a'), id(nl + nl), ch('b')}));
+    CHECK((fe.tokenize("123") == std::vector<int32_t>{ch('1'), ch('2'), ch('3')}));
+    CHECK((fe.tokenize("I'm") == std::vector<int32_t>{ch('I'), ch('\''), ch('m')}));
+    // the LLM input: header, sos, prompt text, text, task_id, the prompt's speech tokens
+    s.p = small_params();
+    Speaker voice;
+    voice.prompt_text   = {7, 8};
+    voice.speech_tokens = {3, 4};
+    CHECK((fe.llm_input("ab", voice) ==
+           std::vector<int32_t>{1, LlmInput::speech(s.p, 60), 7, 8, id("ab"), LlmInput::speech(s.p, 62),
+                                LlmInput::speech(s.p, 3), LlmInput::speech(s.p, 4)}));
+}
+
 //
 // official checkpoint
 //
@@ -288,6 +344,84 @@ static const TopLogits kTop[] = {
     {30, {{654, 16.6184f}, {681, 16.5565f}, {708, 16.2111f}, {663, 15.8501f}}},
     {59, {{708, 16.4871f}, {709, 15.9277f}, {2652, 15.4472f}, {2895, 15.2868f}}},
 };
+
+// texts and the ids CosyVoice3Tokenizer gives them
+static const std::pair<const char *, std::vector<int32_t>> kTokenized[] = {
+    {"You are a helpful assistant.<|endofprompt|>希望你以后能够做的比我还好呦。",
+     {2610, 525, 264, 10950, 17847, 13, 151646, 99658, 99317, 56568, 23031, 33447, 26232, 99521, 99190, 9370, 56006,
+      35946, 97706, 52801, 119024, 1773}},
+    {"Xin chào! Hôm nay trời đẹp quá, 25°C.\n\nNew  line   and 'quotes' I'm we've [breath] 1234 x²",
+     {55, 258, 139548, 0, 143958, 308, 352, 130868, 128501, 128459, 11, 220, 17, 20, 30937, 382, 3564, 220, 1555, 256,
+      323, 364, 53282, 6, 358, 2776, 582, 3003, 220, 151647, 220, 16, 17, 18, 19, 856, 29456}},
+    {"  leading spaces, tabs\tand trailing   ", {220, 6388, 12621, 11, 22398, 52477, 27748, 262}},
+};
+
+static void test_checkpoint_frontend(const Shared & s) {
+    const Frontend fe(s);
+    for (const auto & [text, ids] : kTokenized) CHECK(fe.tokenize(text) == ids);
+    // the default voice is the reference prompt: its text tokens are the first text's
+    CHECK(!s.speakers.empty());
+    CHECK(s.speakers[0].prompt_text == kTokenized[0].second);
+    CHECK(s.speakers[0].speech_tokens.size() == 87);
+}
+
+// The reference on kForced in the default voice: the flow's mel (finalize, 120 frames),
+// mean over the bins of every 12th frame; HiFT's F0 of that mel at the same frames; the
+// streaming loop's chunks and the RMS of each 0.2 s of its PCM.
+static const float kMelMeans[] = {-5.6129f, -3.4311f, -5.0678f, -4.1494f, -3.0014f,
+                                  -5.6812f, -4.6579f, -7.5945f, -4.2230f, -5.5810f};
+static const float kF0[] = {192.23f, 315.45f, 207.24f, 381.66f, 249.37f, 0.68f, 291.75f, 1.19f, 200.90f, 229.04f};
+static const size_t kChunks[] = {32640, 24960};
+static const float kSegmentRms[] = {0.11768f, 0.12000f, 0.06119f, 0.04887f, 0.05206f, 0.08172f,
+                                    0.12257f, 0.03815f, 0.05056f, 0.02932f, 0.02535f, 0.02625f};
+
+static void test_checkpoint_vocoder(const Shared & s, GraphRunner & gr) {
+    const Params & p = s.p;
+    Flow flow(s, gr);
+    HiFT hift(s, gr);
+    const std::vector<float> mel = flow.inference(s.speakers[0], kForced, true);
+    const int64_t T = int64_t(mel.size() / p.n_mel);
+    CHECK(T == int64_t(kForced.size() * p.token_mel_ratio));
+    double mel_err = 0, f0_err = 0;
+    const std::vector<float> f0 = hift.f0(mel, T, true);
+    CHECK(int64_t(f0.size()) == T);
+    for (int k = 0; k < 10; ++k) {
+        double mean = 0;
+        for (uint32_t b = 0; b < p.n_mel; ++b) mean += mel[size_t(12 * k) * p.n_mel + b];
+        mel_err = std::max(mel_err, std::fabs(mean / p.n_mel - kMelMeans[k]));
+        // relative, with a floor of 50 Hz: unvoiced frames have an F0 near 0
+        f0_err  = std::max(f0_err, std::fabs(double(f0[size_t(12 * k)]) - kF0[k]) / (kF0[k] + 50.0));
+    }
+    // one sample per frame of F0 and mel against HiFT's PCM: 480 samples a frame
+    CHECK(hift.decode(mel, f0, true).size() == size_t(T * hift.samples_per_frame()));
+
+    // streaming, one token at a time as the LLM gives them
+    Token2Wav t2w(s, gr);
+    t2w.reset_slot(0, s.speakers[0]);
+    std::vector<size_t> chunks;
+    std::vector<float>  pcm;
+    for (size_t i = 0; i <= kForced.size(); ++i) {
+        const std::vector<float> out = t2w.push(0, {i < kForced.size() ? kForced[i] : Token2Wav::kEndOfSpeech});
+        if (out.empty()) continue;
+        chunks.push_back(out.size());
+        pcm.insert(pcm.end(), out.begin(), out.end());
+    }
+    CHECK(chunks == std::vector<size_t>(std::begin(kChunks), std::end(kChunks)));
+    double rms_err = 0;
+    for (size_t k = 0; k < std::size(kSegmentRms); ++k) {
+        double e = 0;
+        for (size_t i = 0; i < 4800; ++i) e += double(pcm[k * 4800 + i]) * pcm[k * 4800 + i];
+        rms_err = std::max(rms_err, std::fabs(std::sqrt(e / 4800) - kSegmentRms[k]) / kSegmentRms[k]);
+    }
+    std::printf("vocoder: mel means within %.3f, F0 within %.1f%%, chunk energy within %.1f%%\n", mel_err, 100 * f0_err,
+                100 * rms_err);
+    // Measured on the CPU: 0.000, 0.0%, 1.4%. On Metal 0.010, 3.5%, 5.2%: its matrix kernels
+    // round both operands to F16, the mel moves by ~0.6% and F0, which follows the mel
+    // closely, by up to 8 Hz.
+    CHECK(mel_err < 0.05);
+    CHECK(f0_err < 0.06);
+    CHECK(rms_err < 0.15);
+}
 
 static const char * checkpoint_device() {
     init_backends();
@@ -357,9 +491,13 @@ static void test_checkpoint() {
     // F32 weights; logits are ~16 with a spread of 3-5. Measured 3.7e-3 on the CPU and 4.8e-3
     // on Metal, the same with an F32 KV cache: summation order, not the cache's F16.
     CHECK(worst < 1e-2);
+
+    test_checkpoint_frontend(s);
+    test_checkpoint_vocoder(s, gr);
 }
 
 int main() {
+    test_tokenizer();
     test_small_llm();
     test_checkpoint();
     std::printf("test_cosyvoice3: ok\n");

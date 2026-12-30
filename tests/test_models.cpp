@@ -364,7 +364,8 @@ int main(int argc, char ** argv) {
                  "resblock_kernel_sizes": [3, 7, 11], "resblock_dilations": [1, 3, 5],
                  "source_resblock_kernel_sizes": [7, 7, 11], "source_resblock_dilations": [1, 3, 5],
                  "nsf_alpha": 0.1, "nsf_sigma": 0.003, "nsf_voiced_threshold": 10.0, "lrelu_slope": 0.1,
-                 "audio_limit": 0.99, "conv_pre_look_right": 4, "f0_cond_channels": 512}
+                 "audio_limit": 0.99, "conv_pre_look_right": 4, "f0_cond_channels": 512},
+        "speakers": ["default"]
     })";
     auto tts = load_model(write_safetensors_dir(dir / "cosyvoice3_st", cosyvoice3_config), header_only);
     CHECK(std::string(tts->arch()) == "cosyvoice-3-tts-streaming");
@@ -382,6 +383,15 @@ int main(int argc, char ** argv) {
     CHECK(!tts->capabilities().supports(Capability::Transcription));
     CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
+    {
+        // the vocoder takes every token as it comes: its runner works out the chunks
+        auto sched = tts->create_scheduler(config.stages[2]);
+        const RequestId id = sched->submit();
+        CHECK(sched->push_input(id, 5));
+        ScheduleBatch batch;
+        CHECK(sched->next_batch(batch));
+        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 5);
+    }
 
     // variants the code does not implement are refused
     auto refused = [&](const std::string & name, const std::string & from, const std::string & to) {
@@ -394,6 +404,7 @@ int main(int argc, char ** argv) {
     };
     CHECK(refused("cosyvoice3_4ups", "\"upsample_rates\": [8, 5, 3]", "\"upsample_rates\": [8, 5, 3, 2]"));
     CHECK(refused("cosyvoice3_rows", "\"n_speech_embd\": 6761", "\"n_speech_embd\": 6562"));
+    CHECK(refused("cosyvoice3_voiceless", "\"speakers\": [\"default\"]", "\"speakers\": []"));
 
     // unknown format
     bool threw = false;
