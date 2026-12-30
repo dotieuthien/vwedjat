@@ -58,14 +58,19 @@ bool contains(const std::vector<SpeechParameter> & list, const std::string & nam
 
 // The parameters for the model, but the voice, the language as the model spells it.
 RequestParams supported_params(const std::string & name, const SpeechSupport & support, const CreateSpeechRequest & body) {
+    RequestParams params;
     for (const auto & param : body.params) {
-        if (contains(support.parameters, param.first)) continue;
+        if (contains(support.parameters, param.first)) {
+            params.insert(param);
+            continue;
+        }
+        // the normal pace, which clients send as a default, is what a model without the parameter has
+        if (param.first == to_string(SpeechParameter::Speed) && number_param(body.params, SpeechParameter::Speed, 0) == 1.0) continue;
         std::vector<std::string> takes;
         for (const SpeechParameter p : support.parameters) takes.push_back(to_string(p));
         throw ProtocolError(name + " does not support '" + param.first + "'" + (takes.empty() ? "" : "; it takes " + joined(takes)),
                             param.first.c_str(), "unsupported_parameter");
     }
-    RequestParams params = body.params;
     if (!body.language.empty()) {
         if (support.languages.empty()) {
             throw ProtocolError(name + " does not support 'language'", "language", "unsupported_parameter");

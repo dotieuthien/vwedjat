@@ -55,6 +55,13 @@ static void test_typed_parameters() {
     CHECK(item.number(SpeechParameter::TopK, 0) == 20.0);
     CHECK(logic_error([&] { item.integer(SpeechParameter::Speed, 1); }).find("speed is '1.5'") != std::string::npos);
     CHECK(!logic_error([&] { item.number(SpeechParameter::Voice, 1); }).empty());
+
+    OmniRequest request; // what Model::check_request reads: the same
+    CHECK(request.integer(SpeechParameter::TopK, 5) == 5);
+    request.params = params;
+    CHECK(request.text(SpeechParameter::Voice) == "lan" && request.integer(SpeechParameter::TopK, 5) == 20);
+    CHECK(request.number(SpeechParameter::Speed, 1) == 1.5);
+    CHECK(!logic_error([&] { request.integer(SpeechParameter::Speed, 1); }).empty());
 }
 
 // contradictions in what a model declares are found when it is loaded
@@ -69,6 +76,15 @@ static void test_check_speech_support() {
     CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Language}}); }).empty());
 }
 
+// the rules of the model "strict", which the server does not know
+static void strict_check(const OmniRequest & request) {
+    const int64_t top_k = request.integer(SpeechParameter::TopK, 1);
+    if (top_k < 1 || top_k > 6561) throw BadRequest("top_k", "'top_k' must be from 1 to 6561");
+    if (request.number(SpeechParameter::Temperature, 1) == 0 && request.number(SpeechParameter::TopP, 1) != 1) {
+        throw BadRequest("", "a 'temperature' of 0 leaves nothing for 'top_p'");
+    }
+}
+
 int main() {
     test_typed_parameters();
     test_check_speech_support();
@@ -78,6 +94,7 @@ int main() {
     models.push_back(serve_speller("voiced", {{"lan", "minh"}, {SpeechParameter::Seed, SpeechParameter::Temperature, SpeechParameter::TopP,
                                                                  SpeechParameter::TopK, SpeechParameter::Speed, SpeechParameter::Instructions},
                                              {"vi", "en-US"}}));
+    models.push_back(serve_speller("strict", {{}, {SpeechParameter::Temperature, SpeechParameter::TopP, SpeechParameter::TopK}}, strict_check));
 
     httplib::Server app;
     create_app(app, models);
@@ -161,6 +178,31 @@ int main() {
         CHECK(r->body.find("secret") == std::string::npos);
     }
 
+    // The model refuses the request: a 400 with its message and the field, before the first
+    // audio; after it a cut stream, or an error event.
+    for (const char * format : {"audio", "sse"}) {
+        for (const bool stream : {false, true}) {
+            CHECK(refused({{"input", "?"}, {"stream", stream}, {"stream_format", format}}, "invalid_request", "input") == "speller does not say '?'");
+        }
+    }
+    refused({{"input", "a?"}}, "invalid_request", "input"); // a complete file has not started yet
+    CHECK(!speak({{"input", "a?"}, {"stream", true}}));
+    {
+        const std::vector<json> got = events(speak({{"input", "a?"}, {"stream_format", "sse"}})->body);
+        CHECK(got.size() == 2 && got[1].at("type") == "error");
+        CHECK(got[1].at("error").at("code") == "invalid_request" && got[1].at("error").at("param") == "input");
+    }
+    // its own rules, before a runner sees the request
+    CHECK(speak({{"model", "strict"}, {"input", "a"}, {"top_k", 6561}})->status == 200);
+    CHECK(params() == (RequestParams{{"top_k", "6561"}}));
+    CHECK(refused({{"model", "strict"}, {"input", "b"}, {"top_k", 6562}}, "invalid_request", "top_k") == "'top_k' must be from 1 to 6561");
+    refused({{"model", "strict"}, {"input", "b"}, {"top_k", -1}, {"stream", true}}, "invalid_request", "top_k");
+    {
+        const auto r = speak({{"model", "strict"}, {"input", "b"}, {"temperature", 0}, {"top_p", 0.5}}); // no one field at fault
+        CHECK(r && r->status == 400 && json::parse(r->body).at("error").at("param").is_null());
+    }
+    CHECK(params() == (RequestParams{{"top_k", "6561"}}));
+
     // the voice and the sampling fields reach the runner
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", "minh"}, {"seed", 9223372036854775807}, {"temperature", 0.7}, {"top_k", 20}})->status == 200);
     CHECK(params() == (RequestParams{{"voice", "minh"}, {"seed", "9223372036854775807"}, {"temperature", "0.7"}, {"top_k", "20"}}));
@@ -189,11 +231,10 @@ int main() {
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1.5}, {"instructions", "whisper"}, {"language", "vi-VN"}})->status == 200);
     CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", "1.5"}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1}, {"language", "EN-us"}})->status == 200);
-    CHECK(params() == (RequestParams{{"voice", "lan"}, {"language", "en-US"}}));
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", "1"}, {"language", "en-US"}})); // told that it was asked for
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "en"}}, "invalid_request", "language"); // of which region?
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "fr"}}, "invalid_request", "language");
     refused({{"model", "plain"}, {"input", "a"}, {"language", "vi"}}, "unsupported_parameter", "language");
-    refused({{"model", "voiced"}, {"input", "a"}, {"speed", 4.5}}, "invalid_request", "speed");
 
     // another sample rate: the same length in time, complete or streamed
     for (bool stream : {false, true}) {
@@ -223,23 +264,21 @@ int main() {
         }
     }
 
-    // values out of range
-    refused({{"model", "voiced"}, {"input", "a"}, {"seed", -1}}, "invalid_request", "seed");
+    // values of another type; the range is the model's to check
     refused({{"model", "voiced"}, {"input", "a"}, {"seed", 9223372036854775808ull}}, "invalid_request", "seed");
     refused({{"model", "voiced"}, {"input", "a"}, {"seed", 1.5}}, "invalid_request", "seed");
-    refused({{"model", "voiced"}, {"input", "a"}, {"temperature", 2.1}}, "invalid_request", "temperature");
     refused({{"model", "voiced"}, {"input", "a"}, {"temperature", "hot"}}, "invalid_request", "temperature");
-    refused({{"model", "voiced"}, {"input", "a"}, {"top_p", 0}}, "invalid_request", "top_p");
-    refused({{"model", "voiced"}, {"input", "a"}, {"top_k", 0}}, "invalid_request", "top_k");
+    refused({{"model", "voiced"}, {"input", "a"}, {"top_k", 2.5}}, "invalid_request", "top_k");
+    CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"seed", -1}, {"temperature", 2.5}, {"top_p", 0}, {"speed", 9}})->status == 200);
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"seed", "-1"}, {"temperature", "2.5"}, {"top_p", "0"}, {"speed", "9"}}));
     refused({{"input", "a"}, {"response_format", "flac"}}, "invalid_request", "response_format");
     refused({{"input", "a"}, {"stream_format", "json"}}, "invalid_request", "stream_format");
     refused({{"input", ""}}, "invalid_request", "input");
+    refused({{"input", " \n\t"}}, "invalid_request", "input");
 
-    // the limit counts characters, not bytes
-    std::string text;
-    for (int i = 0; i < kMaxSpeechInput; ++i) text += "\xc3\xa0"; // à
-    CHECK(CreateSpeechRequest::from_json(json{{"input", text}}.dump()).input == text);
-    refused({{"input", text + "a"}}, "input_too_long", "input");
+    // how long a text may be is the model's to say
+    const std::string text(5000, 'a');
+    CHECK(CreateSpeechRequest::from_json(json{{"input", text}, {"instructions", text}}.dump()).input == text);
 
     // the voices, and what /model_info says of each model
     {

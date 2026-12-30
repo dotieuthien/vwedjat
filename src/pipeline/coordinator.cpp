@@ -191,7 +191,7 @@ void Coordinator::handle_completion(const CompleteMessage & msg) {
                                      it->second->report_progress ? it->second->audio_done : -1});
         it->second->cv.notify_all();
     } else {
-        end(*it->second, msg.request_id, RequestState::Failed, msg.error, msg.error_kind);
+        end(*it->second, msg.request_id, RequestState::Failed, msg.error, msg.error_kind, msg.error_param);
     }
 }
 
@@ -205,10 +205,10 @@ void Coordinator::fail_pending_requests(const std::string & error) {
 }
 
 void Coordinator::end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,
-                      ErrorKind kind) {
+                      ErrorKind kind, const std::string & param) {
     info.state = state;
     count_end(info, state);
-    info.items.push_back({{}, true, error, kind});
+    info.items.push_back({{}, true, error, kind, -1, param});
     info.cv.notify_all();
     for (Stage * stage : stages_) {
         stage->submit({request_id, IncomingMessage::Type::Abort, {}});

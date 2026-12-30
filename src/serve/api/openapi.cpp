@@ -17,9 +17,9 @@ json error_responses() {
     const json retry = {{"Retry-After", {{"description", "Seconds to wait before trying again"},
                                           {"schema", {{"type", "integer"}}}}}};
     return {
-        {"400", {{"description", "invalid_request: a missing or invalid field; invalid_audio: not a WAV file, or a "
+        {"400", {{"description", "invalid_request: a missing or invalid field, or a value the model does not take; invalid_audio: not a WAV file, or a "
                                  "format or sample rate the model does not take; audio_too_long; "
-                                 "input_too_long; voice_not_found; unsupported_parameter: a field the server or the "
+                                 "voice_not_found; unsupported_parameter: a field the server or the "
                                  "model does not have"}, {"content", body}}},
         {"404", {{"description", "model_not_found: no loaded model serves this endpoint"}, {"content", body}}},
         {"500", {{"description", "internal_error: the model failed; the server log has the details"}, {"content", body}}},
@@ -86,24 +86,24 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
             {"type", "object"},
             {"required", {"input"}},
             {"properties", {
-                {"input", {{"type", "string"}, {"minLength", 1}, {"maxLength", kMaxSpeechInput}, {"example", "Xin chào"}}},
+                {"input", {{"type", "string"}, {"minLength", 1}, {"example", "Xin chào"}}},
                 {"model", {{"type", "string"}, {"example", tts_models.empty() ? json("tts-1") : tts_models[0]}}},
                 {"voice", {{"type", "string"}, {"default", "default"}, {"description", "A name from /v1/audio/voices, also as {\"id\": name}"}}},
                 {"response_format", {{"type", "string"}, {"enum", audio_formats()}, {"default", "wav"}}},
                 {"stream", {{"type", "boolean"}, {"default", false}}},
                 {"stream_format", {{"type", "string"}, {"enum", {"audio", "sse"}}, {"default", "audio"}, {"description", "sse implies stream"}}},
-                {"seed", {{"type", "integer"}, {"minimum", 0}, {"description", "Per model, as the fields below"}}},
-                {"temperature", {{"type", "number"}, {"minimum", 0}, {"maximum", 2}}},
-                {"top_p", {{"type", "number"}, {"minimum", 0}, {"exclusiveMinimum", true}, {"maximum", 1}}},
-                {"top_k", {{"type", "integer"}, {"minimum", 1}}},
-                {"repetition_penalty", {{"type", "number"}, {"minimum", 0}, {"exclusiveMinimum", true}, {"maximum", 2}}},
-                {"max_new_tokens", {{"type", "integer"}, {"minimum", 1}}},
-                {"speed", {{"type", "number"}, {"minimum", 0.25}, {"maximum", 4}, {"default", 1}}},
-                {"instructions", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "The style of the delivery"}}},
+                {"seed", {{"type", "integer"}, {"description", "Per model, as the fields below: which it takes, and their range"}}},
+                {"temperature", {{"type", "number"}}},
+                {"top_p", {{"type", "number"}}},
+                {"top_k", {{"type", "integer"}}},
+                {"repetition_penalty", {{"type", "number"}}},
+                {"max_new_tokens", {{"type", "integer"}}},
+                {"speed", {{"type", "number"}, {"description", "1 is the normal pace"}}},
+                {"instructions", {{"type", "string"}, {"description", "The style of the delivery"}}},
                 {"language", {{"type", "string"}, {"description", "BCP 47 (vi, en-US), of those /model_info lists"}}},
                 {"sample_rate", {{"type", "integer"}, {"description", "8000, 16000, 24000, 48000 or the model's"}}},
                 {"ref_audio", {{"type", "string"}, {"description", "A recording of the speaker to sound like, for a model with voice_cloning: a WAV of 1 to 30 s as a data URL (data:audio/wav;base64,...)"}}},
-                {"ref_text", {{"type", "string"}, {"maxLength", kMaxSpeechInput}, {"description", "What ref_audio says"}}},
+                {"ref_text", {{"type", "string"}, {"description", "What ref_audio says"}}},
             }},
         }}}}}}}},
         {"responses", {
@@ -218,7 +218,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"type", {{"type", "string"}, {"enum", {"invalid_request_error", "server_error"}}}},
                 {"param", {{"type", "string"}, {"nullable", true}, {"description", "The field at fault"}}},
                 {"code", {{"type", "string"}, {"description", "What went wrong, for a program: invalid_request, "
-                          "invalid_audio, audio_too_long, input_too_long, voice_not_found, unsupported_parameter, "
+                          "invalid_audio, audio_too_long, voice_not_found, unsupported_parameter, "
                           "model_not_found, not_found, uploads_disabled, voice_exists, too_many_voices, not_implemented, "
                           "internal_error, server_busy, request_aborted"}}}}}}}}},
         }}}}}},

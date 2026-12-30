@@ -185,6 +185,11 @@ void Stage::run_batch(ScheduleBatch & batch) {
 
     try {
         for (ModelRunnerOutput & out : model_runner_->run_batch(batch, inputs)) {
+            if (out.error) { // this request only
+                scheduler_->cancel(out.id);
+                fail(request_of_.at(out.id), out.error->what(), ErrorKind::BadRequest, out.error->param);
+                continue;
+            }
             if (out.finished) {
                 scheduler_->finish(out.id); // applied at commit
             }
@@ -240,8 +245,8 @@ void Stage::route(RequestId id, StagePayload data, bool done, int64_t audio_done
     }
 }
 
-void Stage::fail(const std::string & request_id, const std::string & error, ErrorKind kind) {
-    coordinator_.handle_completion({request_id, name(), false, error, kind});
+void Stage::fail(const std::string & request_id, const std::string & error, ErrorKind kind, const std::string & param) {
+    coordinator_.handle_completion({request_id, name(), false, error, kind, param});
 }
 
 } // namespace vwedjat

@@ -16,51 +16,41 @@ using nlohmann::json;
 
 namespace {
 
-// A number a client may set, when the model lists it (SpeechSupport::parameters).
+// The numbers a client may set, when the model lists them (SpeechSupport::parameters). Their
+// range is the model's to check (Model::check_request).
 struct NumberField {
     SpeechParameter parameter;
     bool            integer;
-    double          min, max;
-    bool            above_min; // min itself is refused
-    const char *    range;     // for the message
 };
 
 const NumberField kNumberFields[] = {
-    {SpeechParameter::Seed,              true,  0.0,  double(std::numeric_limits<int64_t>::max()),          false, "an integer from 0 to 2^63-1"},
-    {SpeechParameter::Temperature,       false, 0.0,  2.0,                                                  false, "a number from 0 to 2"},
-    {SpeechParameter::TopP,              false, 0.0,  1.0,                                                  true,  "a number above 0, up to 1"},
-    {SpeechParameter::TopK,              true,  1.0,  double(std::numeric_limits<int32_t>::max()),          false, "an integer from 1"},
-    {SpeechParameter::RepetitionPenalty, false, 0.0,  2.0,                                                  true,  "a number above 0, up to 2"},
-    {SpeechParameter::MaxNewTokens,      true,  1.0,  double(std::numeric_limits<int32_t>::max()),          false, "an integer from 1"},
-    {SpeechParameter::Speed,             false, 0.25, 4.0,                                                  false, "a number from 0.25 to 4"},
+    {SpeechParameter::Seed,              true},
+    {SpeechParameter::Temperature,       false},
+    {SpeechParameter::TopP,              false},
+    {SpeechParameter::TopK,              true},
+    {SpeechParameter::RepetitionPenalty, false},
+    {SpeechParameter::MaxNewTokens,      true},
+    {SpeechParameter::Speed,             false},
 };
 
 // The value as OmniRequest::params holds it. Throws ProtocolError.
-std::string number_param(const NumberField & f, const json & value) {
-    bool ok = f.integer ? value.is_number_integer() : value.is_number();
-    if (ok) {
-        const double v = value.get<double>();
-        ok = v <= f.max && (f.above_min ? v > f.min : v >= f.min);
+std::string to_param(const NumberField & f, const json & value) {
+    const char * name = to_string(f.parameter);
+    if (!f.integer) {
+        if (!value.is_number()) throw ProtocolError(std::string("'") + name + "' must be a number", name);
+    } else if (!value.is_number_integer() ||
+               (value.is_number_unsigned() && value.get<uint64_t>() > uint64_t(std::numeric_limits<int64_t>::max()))) {
+        throw ProtocolError(std::string("'") + name + "' must be an integer of 64 bits", name);
     }
-    // 2^63 and the integers just below it are the same double
-    if (ok && value.is_number_unsigned()) ok = value.get<uint64_t>() <= uint64_t(std::numeric_limits<int64_t>::max());
-    if (!ok) throw ProtocolError(std::string("'") + to_string(f.parameter) + "' must be " + f.range, to_string(f.parameter));
     return value.dump();
-}
-
-size_t n_characters(const std::string & utf8) {
-    return size_t(std::count_if(utf8.begin(), utf8.end(), [](char c) { return (uint8_t(c) & 0xC0) != 0x80; }));
 }
 
 bool contains(const std::vector<std::string> & list, const std::string & value) {
     return std::find(list.begin(), list.end(), value) != list.end();
 }
 
-void check_length(const char * param, const std::string & text) {
-    const size_t n = n_characters(text);
-    if (n <= size_t(kMaxSpeechInput)) return;
-    throw ProtocolError(std::string("'") + param + "' has " + std::to_string(n) + " characters; the limit is " +
-                            std::to_string(kMaxSpeechInput), param, "input_too_long");
+bool is_blank(const std::string & text) {
+    return text.find_first_not_of(" \t\r\n\f\v") == std::string::npos;
 }
 
 // null: the model has none, and every request names a recording
@@ -114,29 +104,25 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
             req.language = text(key, value);
         } else if (key == "instructions") {
             const std::string instructions = text(key, value);
-            check_length("instructions", instructions);
             if (!instructions.empty()) req.params[key] = instructions;
         } else if (key == "ref_audio") {
             req.ref_audio = text(key, value);
         } else if (key == "ref_text") {
             req.ref_text = text(key, value);
-            check_length("ref_text", req.ref_text);
         } else {
             const auto * field = std::find_if(std::begin(kNumberFields), std::end(kNumberFields),
                                               [&, &name = key](const NumberField & f) { return name == to_string(f.parameter); });
             if (field != std::end(kNumberFields)) {
-                req.params[key] = number_param(*field, value);
-                if (key == "speed" && value.get<double>() == 1.0) req.params.erase(key); // asks for nothing
+                req.params[key] = to_param(*field, value);
             } else {
                 throw ProtocolError("this server does not support the field '" + key + "'", key.c_str(), "unsupported_parameter");
             }
         }
     }
 
-    if (req.input.empty()) {
-        throw ProtocolError("'input' is required", "input");
+    if (is_blank(req.input)) {
+        throw ProtocolError("'input' is required, and not only spaces", "input");
     }
-    check_length("input", req.input);
     if (!contains(audio_formats(), req.response_format)) {
         const bool other_build = req.response_format == "mp3" || req.response_format == "opus";
         throw ProtocolError((other_build ? "this server was built without " + req.response_format + "; " : std::string()) +
@@ -176,15 +162,6 @@ std::string ascii_lower(std::string text) {
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
     }
     return text;
-}
-
-bool is_text(const std::string & text) {
-    try {
-        json(text).dump(); // it refuses what is not UTF-8
-    } catch (const json::exception &) {
-        return false;
-    }
-    return n_characters(text) <= size_t(kMaxSpeechInput);
 }
 
 json voice_list(const std::string & name, const SpeechSupport & support, const std::vector<UploadedVoice> & uploaded) {

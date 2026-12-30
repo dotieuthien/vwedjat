@@ -170,6 +170,12 @@ struct LengthAsrSimpleScheduler : SimpleScheduler {
 
 struct LengthAsr : Model {
     AudioChunking chunking;
+    // the model refuses requests from this one on; 0: none
+    int refuse_from = 0;
+    mutable std::atomic<int> n_checked{0};
+    void check_request(const OmniRequest &) const override {
+        if (++n_checked >= refuse_from && refuse_from > 0) throw BadRequest("file", "too noisy");
+    }
     const char * arch() const override { return "length-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return kRate; }
@@ -188,11 +194,12 @@ struct LengthAsr : Model {
     }
 };
 
-static ServedModel serve_model(const AudioChunking & chunking) {
+static ServedModel serve_model(const AudioChunking & chunking, int refuse_from = 0) {
     ServedModel m;
     m.name  = "length-asr";
     auto model = std::make_unique<LengthAsr>();
     model->chunking = chunking;
+    model->refuse_from = refuse_from;
     m.model  = std::move(model);
     m.runner = std::make_unique<PipelineRunner>(*m.model);
     m.runner->start();
@@ -290,6 +297,22 @@ static void test_server() {
         CHECK(r && r->status == 400);
         std::printf("too long: %s\n", r->body.c_str());
     });
+
+    // the model refuses a chunk, the first or a later one: so is the file, and which part is said
+    for (const int refuse_from : {1, 3}) {
+        std::vector<ServedModel> strict;
+        strict.push_back(serve_model(chunking, refuse_from));
+        with_server(strict, [&](int port) {
+            const httplib::Result r = post(port, tone(17), false);
+            CHECK(r && r->status == 400);
+            const json error = json::parse(r->body)["error"];
+            CHECK(error["param"] == "file" && error["code"] == "invalid_request");
+            const std::string message = error["message"];
+            CHECK(message.rfind("chunk " + std::to_string(refuse_from - 1) + " (", 0) == 0 && message.find("too noisy") != std::string::npos);
+        });
+        strict[0].client.reset();
+        strict[0].runner->stop();
+    }
 
     // a model that did not opt in takes long audio whole
     std::vector<ServedModel> whole;

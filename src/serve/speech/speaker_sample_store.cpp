@@ -19,6 +19,18 @@ namespace fs = std::filesystem;
 
 namespace {
 
+constexpr size_t kMaxVoiceText = 4096; // characters (Unicode code points) kept with a voice
+
+// whether `text` is UTF-8 that is kept with a voice
+bool is_text(const std::string & text) {
+    try {
+        nlohmann::json(text).dump(); // it refuses what is not UTF-8
+    } catch (const nlohmann::json::exception &) {
+        return false;
+    }
+    return size_t(std::count_if(text.begin(), text.end(), [](char c) { return (uint8_t(c) & 0xC0) != 0x80; })) <= kMaxVoiceText;
+}
+
 // also what makes a name safe as part of a file name
 bool valid_name(const std::string & name) {
     return !name.empty() && name.size() <= 64 && std::all_of(name.begin(), name.end(), [](char c) {
@@ -118,7 +130,7 @@ SpeakerSampleStore::UploadResult SpeakerSampleStore::upload(const VoiceUpload & 
     }
     if (upload.consent.empty()) throw ProtocolError("'consent' is required: how the speaker agreed to this use", "consent");
     for (const auto & [param, text] : {std::pair("consent", &upload.consent), std::pair("ref_text", &upload.text)}) {
-        if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to 4096 characters of UTF-8", param);
+        if (!is_text(*text)) throw ProtocolError(std::string("'") + param + "' must be up to " + std::to_string(kMaxVoiceText) + " characters of UTF-8", param);
     }
     const Audio audio = decode_reference(upload.wav, "audio_sample");
 

@@ -55,6 +55,7 @@ struct CompleteMessage {
     bool        success = true;
     std::string error;
     ErrorKind   error_kind = ErrorKind::None;
+    std::string error_param = ""; // BadRequest::param
 };
 
 // Unbounded multi-producer queue with one consumer (a stage thread).

@@ -46,7 +46,9 @@ struct FakePreprocessing : ModelRunner {
 };
 
 // prefill emits nothing; each decode step emits 1 speech token; stops after 5, or after
-// as many as the request's "steps"
+// as many as the request's "steps". Refuses the request at the step "refuse_at".
+std::atomic<size_t> g_refused_among{0}; // requests in the batch of the last refusal
+
 struct FakeTtsEngine : ModelRunner {
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
@@ -54,6 +56,13 @@ struct FakeTtsEngine : ModelRunner {
             const auto & item = batch.items[i];
             CHECK(item.params);
             const std::string * steps = item.param("steps");
+            const std::string * refuse_at = item.param("refuse_at"); // 0: the prefill
+            if (refuse_at && std::stoi(*refuse_at) == (item.phase == Phase::Prefill ? 0 : item.pos + 1)) {
+                g_refused_among = batch.items.size();
+                out.push_back({item.id});
+                out.back().error = BadRequest("input", "'input' is too long");
+                continue;
+            }
             if (item.phase == Phase::Prefill) {
                 CHECK(int64_t(inputs[i].tokens.size()) == item.n_units);
                 out.push_back({item.id, {}, false});
@@ -107,6 +116,10 @@ struct FakeTts : Model {
     uint32_t     sample_rate() const override { return 24000; }
     std::string  describe() const override { return ""; }
     ModelCapabilities capabilities() const override { return {false, false, true}; }
+    void check_request(const OmniRequest & request) const override {
+        const auto steps = request.params.find("steps");
+        if (steps != request.params.end() && steps->second == "0") throw BadRequest("steps", "'steps' must be from 1");
+    }
     PipelineConfig pipeline_config() const override {
         SchedulerParams tts, voc;
         voc.first_chunk = 2;
@@ -444,6 +457,57 @@ int main() {
         StreamItem item = client.recv(id);
         while (!item.done) item = client.recv(id);
         CHECK(item.error == "vocoder: not implemented" && item.error_kind == ErrorKind::NotImplemented);
+    }
+
+    // A runner refuses one request, in its prefill or later: that one ends with the reason and
+    // the field, those of the same batch go on, and its slots are free again.
+    for (const char * refuse_at : {"0", "2"}) {
+        FakeTts model;
+        model.slots = 2;
+        PipelineRunner runner(model);
+        Client client(runner);
+        const auto submit = [&](const char * at) {
+            OmniRequest request;
+            request.inputs.text = "abcd";
+            if (at) request.params["refuse_at"] = at;
+            return client.submit(request);
+        };
+        g_refused_among = 0;
+        const std::string refused = submit(refuse_at), other = submit(nullptr); // before the start: in one batch
+        runner.start();
+        StreamItem item = client.recv(refused);
+        while (!item.done) item = client.recv(refused);
+        CHECK(item.error == "'input' is too long" && item.error_kind == ErrorKind::BadRequest && item.error_param == "input");
+        CHECK(collect(client, other).pcm.size() == 50);
+        CHECK(g_refused_among == 2);
+        for (int i = 0; i < 3; ++i) {
+            const std::string again = submit(refuse_at);
+            while (!client.recv(again).done) {}
+        }
+        CHECK(speech(client, "abcd").size() == 50);
+    }
+
+    // the model refuses a request, or a session, before it is one
+    {
+        FakeTts model;
+        PipelineRunner runner(model);
+        runner.start();
+        Client client(runner);
+        OmniRequest request;
+        request.inputs.text     = "abcd";
+        request.params["steps"] = "0";
+        for (const bool session : {false, true}) {
+            std::string param;
+            try {
+                if (session) client.open_session(request);
+                else         client.submit(request);
+            } catch (const BadRequest & e) {
+                param = e.param;
+            }
+            CHECK(param == "steps");
+        }
+        request.params["steps"] = "1";
+        CHECK(collect(client, client.submit(request)).pcm.size() == 10);
     }
 
     // ASR, streamed in: open_session / append_session / close_session, concurrent sessions

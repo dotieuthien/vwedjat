@@ -5,7 +5,9 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vwedjat {
@@ -30,23 +32,31 @@ struct StagePayload {
 // Parameters of a request, by name (e.g. "voice", "language").
 using RequestParams = std::map<std::string, std::string>;
 
-// The parameters of /v1/audio/speech that a model may take (SpeechSupport). A runner reads
-// them with BatchItem::text(), number() and integer().
+// The parameters of /v1/audio/speech that a model may take (SpeechSupport). A model reads
+// them with text(), number() and integer(), of OmniRequest and of BatchItem. The server
+// passes on any value of the type: which ones make sense is the model's to say
+// (Model::check_request).
 enum class SpeechParameter {
     Voice,             // text: one of SpeechSupport::voices
     Language,          // text: one of SpeechSupport::languages
     Instructions,      // text: the style of the delivery
-    Seed,              // integer, from 0
-    Temperature,       // number, 0 to 2
-    TopP,              // number, above 0, to 1
-    TopK,              // integer, from 1
-    RepetitionPenalty, // number, above 0, to 2
-    MaxNewTokens,      // integer, from 1
-    Speed,             // number, 0.25 to 4; not passed on when it is 1
+    Seed,              // integer
+    Temperature,       // number
+    TopP,              // number
+    TopK,              // integer
+    RepetitionPenalty, // number
+    MaxNewTokens,      // integer
+    Speed,             // number; 1 is the model's normal pace
 };
 
 // the name in the API and in RequestParams: "voice", "top_p"
 const char * to_string(SpeechParameter parameter);
+
+// A parameter in `params`, or `otherwise` when it is not there. Reading one as what it is
+// not (a temperature as an integer) throws std::logic_error.
+std::string text_param(const RequestParams & params, SpeechParameter parameter, const std::string & otherwise = "");
+double      number_param(const RequestParams & params, SpeechParameter parameter, double otherwise);
+int64_t     integer_param(const RequestParams & params, SpeechParameter parameter, int64_t otherwise);
 
 // A recording of the speaker a request is to sound like (voice cloning).
 struct SpeakerReference {
@@ -67,6 +77,21 @@ struct OmniRequest {
     bool          report_progress = false;
     // the voice to speak with (BatchItem::speaker); null: a voice of the model's own
     std::shared_ptr<const SpeakerReference> speaker;
+
+    // the parameters of the speech API, as BatchItem has them
+    std::string text(SpeechParameter parameter, const std::string & otherwise = "") const { return text_param(params, parameter, otherwise); }
+    double      number(SpeechParameter parameter, double otherwise) const { return number_param(params, parameter, otherwise); }
+    int64_t     integer(SpeechParameter parameter, int64_t otherwise) const { return integer_param(params, parameter, otherwise); }
+};
+
+// A request the model cannot serve as it is, for the client to correct (HTTP 400). A model
+// throws it from check_request(), or returns it for one item of a batch
+// (ModelRunnerOutput::error). The client reads the message: say what is wrong and what the
+// model takes, and nothing of the server's.
+struct BadRequest : std::runtime_error {
+    BadRequest(std::string param, const std::string & message) : std::runtime_error(message), param(std::move(param)) {}
+
+    std::string param; // the field at fault, as the API names it ("top_k"); empty: none
 };
 
 enum class RequestState { Pending, Running, Completed, Failed, Aborted };
@@ -77,6 +102,7 @@ const char * to_string(RequestState state);
 enum class ErrorKind {
     None,
     Aborted,        // Client::abort(), or the pipeline stopped
+    BadRequest,     // the model refused it (BadRequest)
     NotImplemented, // the model's code for it is not written yet (NotImplemented)
     Internal,       // any other exception from the model's code
 };
@@ -90,6 +116,7 @@ struct StreamItem {
     // PCM samples of the request's input audio through the whole pipeline so far; -1 unless
     // the request asked for it (OmniRequest::report_progress)
     int64_t      audio_done = -1;
+    std::string  error_param = ""; // BadRequest::param
 };
 
 } // namespace vwedjat

@@ -65,6 +65,14 @@ Terms:
   its own stages), which becomes the next stage's input. Its parameters
   (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
   them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`).
+- **Refusals:** the server checks that a request is well formed and that the model takes its
+  fields (`speech_support()`); whether the values make sense is the model's to say. Each rule is
+  in one place, by what it needs to know. What the request alone tells (a parameter out of range,
+  a recording that is too short) is for `Model::check_request()`, which the `Client` calls before
+  the request enters the pipeline, on every endpoint. What only a stage finds out (a prompt that
+  is too long once it is tokens) is for its runner, which sets `ModelRunnerOutput::error` for that
+  request; the others of the batch go on. Both use `BadRequest`, answered with HTTP 400, its
+  message and the field at fault.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
@@ -73,9 +81,10 @@ Terms:
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
   Coordinator aborts them in every stage, and the other requests keep running. The
-  client's last `StreamItem` carries the message and an `ErrorKind`: `NotImplemented`
+  client's last `StreamItem` carries the message and an `ErrorKind`: `BadRequest` for a
+  request the runner refused, `NotImplemented`
   when the runner threw `NotImplemented`, `Internal` for any other exception, `Aborted`
-  for an abort. The server answers 501, 500 and 503 for them (`serve/api/protocol.hpp` lists
+  for an abort. The server answers 400, 501, 500 and 503 for them (`serve/api/protocol.hpp` lists
   every status and code it answers).
 
 ### Schedulers
@@ -294,6 +303,8 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        `ReferenceEncodeService` of its runner (`core/reference_encoder.hpp`), which does each
        recording once and forgets those of a deleted voice. The fields of `VoiceCloning` say what the
        model needs, so the server refuses the rest before a batch is made.
+       `check_request()` refuses the values it cannot use, such as a `top_k` past its vocabulary;
+       the server checks no range and no length of text itself.
        An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;
@@ -353,8 +364,8 @@ that the file was modified.
 
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
-- Errors: throw `std::runtime_error` for bad input and checkpoints, `NotImplemented` for
-  code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
+- Errors: throw `std::runtime_error` for bad input and checkpoints, `BadRequest` for a request
+  the model refuses, `NotImplemented` for code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
 

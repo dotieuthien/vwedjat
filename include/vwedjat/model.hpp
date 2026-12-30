@@ -92,6 +92,13 @@ public:
 
     // for a model with the speech capability; by default one unnamed voice and no parameters
     virtual SpeechSupport speech_support() const { return {}; }
+
+    // Refuses a request this model cannot serve, by throwing BadRequest: a value out of its
+    // range, fields that do not go together, a recording that is too short. The Client calls it
+    // for every request, on the caller's thread and from several at once, before the request
+    // enters the pipeline. The input of a session (Client::open_session) is still to come,
+    // so `inputs` can be empty. By default nothing is refused.
+    virtual void check_request(const OmniRequest & /*request*/) const {}
 };
 
 struct LoadOptions {

@@ -64,7 +64,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   (`<vwedjat/model_runner.hpp>`, a `std::logic_error`) for code not written yet, and
   `std::logic_error` for a caller that breaks a contract. Messages name the file, the
   tensor or key, and both values. A request that fails on `NotImplemented` gets HTTP 501,
-  on anything else 500; the server keeps the message in its log, not in the answer.
+  on anything else 500; the server keeps the message in its log, not in the answer. A model
+  refuses a request with `BadRequest` (`<vwedjat/proto.hpp>`): HTTP 400, with its message.
 - Unfinished code is `// TODO: <what is missing>`.
 - Measure with the framework, not ad hoc timers: time model steps with `metrics::Span`
   (`<vwedjat/metrics.hpp>`), and report numbers from `vwedjat bench`. New runtime metrics

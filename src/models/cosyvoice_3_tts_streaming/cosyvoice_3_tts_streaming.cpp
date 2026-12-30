@@ -174,6 +174,9 @@ public:
     // TODO: speech_support(), once the runners read the recording: the checkpoint has no voice of
     // its own, so VoiceCloning with speech_reference_required and
     // speech_reference_text_excludes_instructions
+    // TODO: check_request(), with speech_support(): the range of each parameter it lists and the
+    // length of the recording. The engine stage refuses a prompt that does not fit its KV cache
+    // (ModelRunnerOutput::error): only there is the text tokens
 
     std::string describe() const override {
         return "LLM " + std::to_string(p_.n_layer) + " layers, d_model " + std::to_string(p_.n_embd) +

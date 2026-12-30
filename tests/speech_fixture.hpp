@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -34,7 +35,7 @@ inline std::mutex       g_mu;
 inline RequestParams    g_params;
 inline SpeakerReference g_speaker; // empty: none
 
-// Text in, a quarter of a second of audio per letter, one letter a step. A '!' fails.
+// Text in, a quarter of a second of audio per letter, one letter a step. A '!' fails, a '?' is refused.
 struct SpellerRunner : ModelRunner {
     std::map<RequestId, std::string> left; // by request
 
@@ -54,6 +55,11 @@ struct SpellerRunner : ModelRunner {
             const char c = text.front();
             text.erase(0, 1);
             if (c == '!') throw std::runtime_error("speller: cannot open /secret/kernel.bin");
+            if (c == '?') {
+                out.push_back({item.id});
+                out.back().error = BadRequest("input", "speller does not say '?'");
+                continue;
+            }
             StagePayload audio;
             audio.pcm.assign(kRate / 4, 0.5f);
             out.push_back({item.id, audio, text.empty()});
@@ -82,13 +88,19 @@ struct Speller : Model {
         return std::make_unique<SpellerRunner>();
     }
 
+    void check_request(const OmniRequest & request) const override {
+        if (check) check(request);
+    }
+
     SpeechSupport support;
+    std::function<void(const OmniRequest &)> check;
 };
 
-inline ServedModel serve_speller(const char * name, SpeechSupport support) {
+inline ServedModel serve_speller(const char * name, SpeechSupport support, std::function<void(const OmniRequest &)> check = nullptr) {
     ServedModel m;
     auto model     = std::make_unique<Speller>();
     model->support = std::move(support);
+    model->check   = std::move(check);
     m.name   = name;
     m.model  = std::move(model);
     m.runner = std::make_unique<PipelineRunner>(*m.model);

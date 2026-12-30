@@ -18,10 +18,9 @@ struct UploadedVoice;
 
 // An error answered to the client, with OpenAI's error object (error_object()). `code`
 // says what went wrong to a program, `param` which field when one is at fault.
-//   400 invalid_request   a field is missing or invalid
+//   400 invalid_request   a field is missing or invalid, or the model refused its value (BadRequest)
 //   400 invalid_audio     not a WAV file, a format or sample rate the model does not take
 //   400 audio_too_long    past the model's limit
-//   400 input_too_long    a text is past kMaxSpeechInput
 //   400 voice_not_found   the model has no such voice
 //   400 unsupported_parameter  the server, or the model, does not have this field
 //   403 uploads_disabled  the server keeps no voices (--voices-dir)
@@ -45,11 +44,10 @@ struct ProtocolError : std::runtime_error {
     std::string param; // empty: none
 };
 
-constexpr int kMaxSpeechInput = 4096; // characters (Unicode code points), as OpenAI's
-
 // POST /v1/audio/speech, JSON body. No field is ignored: one that asks for something this
 // server or the model does not do is an error, so that a client never gets another voice
-// or another setting than it asked for.
+// or another setting than it asked for. Only the type of a parameter is checked here: its
+// range, and how long a text may be, are the model's to say (Model::check_request).
 struct CreateSpeechRequest {
     std::string model;
     std::string input;
@@ -82,9 +80,6 @@ std::string joined(const std::vector<std::string> & list);
 
 // A-Z to a-z: names of voices and languages match whatever their case
 std::string ascii_lower(std::string text);
-
-// whether `text` is UTF-8 of at most kMaxSpeechInput characters
-bool is_text(const std::string & text);
 
 // GET /v1/audio/voices
 nlohmann::json voice_list(const std::string & name, const SpeechSupport & support,
