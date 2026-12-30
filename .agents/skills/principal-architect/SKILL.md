@@ -9,7 +9,7 @@ Review the design or diff without editing files, committing, pushing or renting 
 
 ## Scope
 
-Start with the user's question. For a proposal, state the constraints and compare options against the same workload. For code, inspect the requested files or PR base and head. Distinguish committed behavior from local changes. Check [AGENTS.md](../../../AGENTS.md) and the relevant sections of [development.md](../../../docs/development.md). When documentation and code differ, identify both and explain the impact.
+Start with the user's question. For a proposal, state the constraints and compare options against the same workload. For code, inspect the requested files or PR base and head. Distinguish committed behavior from local changes. Check [AGENTS.md](../../../AGENTS.md) and the relevant sections of [system design](../../../docs/README.md) and [model integration](../../../docs/model-integration.md). When documentation and code differ, identify both and explain the impact.
 
 ## Engineering principles
 
@@ -21,6 +21,10 @@ Start with the user's question. For a proposal, state the constraints and compar
 - **Evidence for claims.** Separate verified behavior, measured performance and hypotheses. Never turn a single hardware result into a universal default.
 
 ## Architecture and inheritance
+
+Flag any shared core change bundled into a model PR as a merge blocker. Request a separate core PR and check that the model PR links the dependency.
+
+For a new model, review the [integration plan](../vwedjat-codebase/references/adding-a-model.md) against the target branch. Check that each shared change has a concrete consumer and that the advertised operations work end to end.
 
 Trace the actual pipeline before choosing where to implement a feature. Keep one owner for each decision.
 
