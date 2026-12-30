@@ -38,7 +38,8 @@ int launch_server(const ServerArgs & args) {
             m.runner = std::make_unique<PipelineRunner>(*m.model, args.engine);
             m.runner->start();
             m.client = std::make_unique<Client>(*m.runner);
-            m.admission = serve::Admission::create(args.max_running_requests, args.max_queued_requests);
+            m.admission = serve::Admission::for_model(m.runner->config(), m.model->task(), args.max_running_requests,
+                                                      args.max_queued_requests);
             m.chunking = m.runner->config().audio_chunking;
             serve::validate_audio_chunking(m.chunking);
             std::printf("loaded %s (%s) from %s: %s\n", m.name.c_str(), m.model->arch(), path.c_str(),
@@ -52,6 +53,9 @@ int launch_server(const ServerArgs & args) {
             if (max_slots > args.max_running_requests) {
                 std::printf("  warning: a stage has %d slots, but --max-running-requests admits %d requests: "
                             "the other slots stay unused\n", max_slots, args.max_running_requests);
+            }
+            if (m.model->task() == Task::S2S) {
+                std::printf("  live conversations: up to %d at once\n", m.admission->max_running());
             }
             if (m.chunking.enabled) {
                 std::printf("  long audio: chunks of up to %g s, %d at once; up to %s\n", m.chunking.max_audio_clip_s,

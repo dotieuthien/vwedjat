@@ -1,5 +1,6 @@
 #include "serve/admission.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -9,6 +10,14 @@ std::shared_ptr<Admission> Admission::create(int max_running, int max_queued) {
     if (max_running < 1) throw std::invalid_argument("--max-running-requests must be at least 1, got " + std::to_string(max_running));
     if (max_queued < 0) throw std::invalid_argument("--max-queued-requests must be at least 0, got " + std::to_string(max_queued));
     return std::shared_ptr<Admission>(new Admission(max_running, max_queued));
+}
+
+std::shared_ptr<Admission> Admission::for_model(const PipelineConfig & config, Task task, int max_running, int max_queued) {
+    if (task != Task::S2S) return create(max_running, max_queued);
+    create(max_running, max_queued); // the same checks of the arguments
+    int slots = max_running;
+    for (const StageConfig & s : config.stages) slots = std::min(slots, s.params.max_slots);
+    return create(slots, 0);
 }
 
 std::shared_ptr<void> Admission::enter() {

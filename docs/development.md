@@ -137,7 +137,7 @@ Use `Task` to select engine limits. Declare each operation the model serves in
 | `Transcription` | `transcription` | Upload a recording to `/v1/audio/transcriptions` |
 | `RealtimeTranscription` | `realtime` | Transcribe live audio over `/v1/realtime` |
 | `Speech` | `speech` | Synthesize audio at `/v1/audio/speech` |
-| `RealtimeConversation` | `conversation` | Full-duplex audio session (handler pending) |
+| `RealtimeConversation` | `conversation` | Full-duplex audio session over `/v1/realtime` |
 
 Nemotron declares both `{Capability::Transcription, Capability::RealtimeTranscription}`.
 Zipformer waits for a whole utterance and declares only `{Capability::Transcription}`.

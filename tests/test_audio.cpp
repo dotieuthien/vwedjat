@@ -52,5 +52,13 @@ int main() {
     threw = false;
     try { decode_base64("aGV*"); } catch (const std::runtime_error &) { threw = true; }
     CHECK(threw);
+    CHECK(encode_base64("hello world") == "aGVsbG8gd29ybGQ=");
+    CHECK(encode_base64("") == "");
+    const std::string bytes("\x00\xff\x10\x80\x7f", 5);
+    for (size_t n = 0; n <= bytes.size(); ++n) { // every padding length
+        const std::string part = bytes.substr(0, n);
+        CHECK(encode_base64(part).size() % 4 == 0);
+        CHECK(decode_base64(encode_base64(part)) == part);
+    }
     return 0;
 }

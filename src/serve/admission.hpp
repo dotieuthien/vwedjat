@@ -6,6 +6,9 @@
 // refused at once (HTTP 503), so that a client under overload learns it right away
 // instead of waiting without end.
 
+#include <vwedjat/config.hpp>
+#include <vwedjat/model.hpp>
+
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -17,6 +20,11 @@ class Admission : public std::enable_shared_from_this<Admission> {
 public:
     // Throws std::invalid_argument when max_running < 1 or max_queued < 0.
     static std::shared_ptr<Admission> create(int max_running, int max_queued);
+
+    // The admission of a served model. A live conversation (Task::S2S) that waited for
+    // a stage's slot would hear nothing while the user talks, so S2S runs at most as
+    // many as its stages have slots and queues none.
+    static std::shared_ptr<Admission> for_model(const PipelineConfig & config, Task task, int max_running, int max_queued);
 
     // A place among the running requests, given back when the last copy is dropped;
     // null when max_queued requests already wait. Blocks while the request waits.

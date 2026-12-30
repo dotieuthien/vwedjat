@@ -133,6 +133,25 @@ std::string decode_base64(const std::string & text) {
     return out;
 }
 
+std::string encode_base64(const std::string & bytes) {
+    static const char abc[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    uint32_t acc = 0;
+    int bits = 0;
+    for (const char c : bytes) {
+        acc = (acc << 8) | uint32_t(static_cast<unsigned char>(c));
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out += abc[(acc >> bits) & 63];
+        }
+    }
+    if (bits > 0) out += abc[(acc << (6 - bits)) & 63];
+    while (out.size() % 4 != 0) out += '=';
+    return out;
+}
+
 std::string encode_wav(const std::vector<float> & samples, int sample_rate) {
     constexpr auto max_size = std::numeric_limits<uint32_t>::max();
     if (sample_rate <= 0 || samples.size() > (max_size - 36) / 2) {

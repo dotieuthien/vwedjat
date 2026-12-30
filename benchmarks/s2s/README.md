@@ -3,7 +3,11 @@
 Use this client with a **continuous audio** model such as Moshi. It expects the
 server to return PCM even when the agent is silent. A model that stops producing
 samples while listening needs a different playback policy. The client measures
-delivery, not what the agent says. The vwedjat C++ server does not yet serve S2S.
+delivery, not what the agent says.
+
+It cannot measure the vwedjat C++ server yet. That server has the conversation
+endpoint, but no S2S model, and it does not send the `sglang.*` receipts and
+`session.closed` that this client waits for.
 
 ## Try it without a model
 
