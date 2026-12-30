@@ -21,10 +21,13 @@
 //
 // TODO: priorities / deadlines.
 
+#include <vwedjat/proto.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace vwedjat {
@@ -72,6 +75,28 @@ struct BatchItem {
     Phase     phase;
     int64_t   pos;     // first unit of this item within the request
     int64_t   n_units;
+
+    // The request's parameters (OmniRequest::params). The stage sets it before run_batch,
+    // to an empty map for a request without any, and it holds for that call; null in a
+    // batch no stage has run.
+    const RequestParams * params = nullptr;
+
+    // the recording of the speaker the request is to sound like (OmniRequest::speaker), set
+    // as `params` is; null when there is none
+    const SpeakerReference * speaker = nullptr;
+
+    // the request's parameter `key`; null when the request does not give it
+    const std::string * param(const std::string & key) const {
+        if (!params) return nullptr;
+        const auto it = params->find(key);
+        return it == params->end() ? nullptr : &it->second;
+    }
+
+    // A parameter of the speech API, or `otherwise` when the request does not give it
+    // (text_param(), number_param(), integer_param()).
+    std::string text(SpeechParameter parameter, const std::string & otherwise = "") const;
+    double      number(SpeechParameter parameter, double otherwise) const;
+    int64_t     integer(SpeechParameter parameter, int64_t otherwise) const;
 };
 
 struct ScheduleBatch {

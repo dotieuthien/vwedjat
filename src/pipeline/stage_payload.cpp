@@ -1,9 +1,57 @@
 #include <vwedjat/proto.hpp>
 
 #include <algorithm>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace vwedjat {
+namespace {
+
+template <typename T>
+T read_as(const RequestParams & params, SpeechParameter parameter, T otherwise, const char * type) {
+    const auto found = params.find(to_string(parameter));
+    if (found == params.end()) return otherwise;
+    std::istringstream in(found->second);
+    in.imbue(std::locale::classic()); // "0.5" whatever the locale of the process
+    T out{};
+    if (!(in >> out) || in.peek() != std::istringstream::traits_type::eof()) {
+        throw std::logic_error(std::string("parameter ") + to_string(parameter) + " is '" + found->second + "', read as " + type);
+    }
+    return out;
+}
+
+} // namespace
+
+const char * to_string(SpeechParameter parameter) {
+    switch (parameter) {
+        case SpeechParameter::Voice:             return "voice";
+        case SpeechParameter::Language:          return "language";
+        case SpeechParameter::Instructions:      return "instructions";
+        case SpeechParameter::Seed:              return "seed";
+        case SpeechParameter::Temperature:       return "temperature";
+        case SpeechParameter::TopP:              return "top_p";
+        case SpeechParameter::TopK:              return "top_k";
+        case SpeechParameter::RepetitionPenalty: return "repetition_penalty";
+        case SpeechParameter::MaxNewTokens:      return "max_new_tokens";
+        case SpeechParameter::Speed:             return "speed";
+    }
+    return "?";
+}
+
+std::string text_param(const RequestParams & params, SpeechParameter parameter, const std::string & otherwise) {
+    const auto found = params.find(to_string(parameter));
+    return found == params.end() ? otherwise : found->second;
+}
+
+double number_param(const RequestParams & params, SpeechParameter parameter, double otherwise) {
+    return read_as(params, parameter, otherwise, "a number");
+}
+
+int64_t integer_param(const RequestParams & params, SpeechParameter parameter, int64_t otherwise) {
+    return read_as(params, parameter, otherwise, "an integer");
+}
 
 void StagePayload::append(const StagePayload & other) {
     pcm.insert(pcm.end(), other.pcm.begin(), other.pcm.end());

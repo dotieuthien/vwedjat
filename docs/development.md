@@ -18,7 +18,7 @@ connected by ZMQ. vwedjat runs them in one process, one thread per stage, and a 
 hands its output straight to the next stage's inbox (sglang-omni's same-process path).
 
 ```
-HTTP threads (serve/openai_api)
+HTTP threads (serve/api/openai_api)
    │  Client::submit / open_session / append_session / recv
    ▼
 Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts_engine] ──► Stage[vocoder] ──┐
@@ -35,8 +35,9 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The core schedulers: which ready requests run together, and how long to wait for more. Each stage of a model runs the model's own subclass of one (`NemotronAsrSessionScheduler`; `NemotronSessionScheduler` in sglang-omni) |
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
-| `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
-| `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
+| `serve/api/openai_api`, `serve/api/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/speech/speech_service`, `serve/speech/speaker_sample_store` | `SpeechService`, `SpeakerSampleStore` | What the speech endpoints share: a request becomes an `OmniRequest`, checked against the model and with its speaker; the voices clients upload |
+| `serve/transcription/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
 Each stage thread runs this loop:
@@ -61,7 +62,19 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
-  its own stages), which becomes the next stage's input.
+  its own stages), which becomes the next stage's input. Its parameters
+  (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
+  them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`).
+- **Refusals:** the server checks that a request is well formed and that the model takes its
+  fields (`speech_support()`); whether the values make sense is the model's to say. Each rule is
+  in one place, by what it needs to know. What the request alone tells (a parameter out of range,
+  a recording that is too short) is for `Model::check_request()`, which the `Client` calls before
+  the request enters the pipeline, and the server, on every endpoint, before the request waits
+  for a place (`--max-running-requests`): a request that can never succeed gets its 400 even when
+  the server is full, not a 503. What only a stage finds out (a prompt that
+  is too long once it is tokens) is for its runner, which sets `ModelRunnerOutput::error` for that
+  request; the others of the batch go on. Both use `BadRequest`, answered with HTTP 400, its
+  message and the field at fault.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
@@ -70,9 +83,10 @@ Terms:
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
   Coordinator aborts them in every stage, and the other requests keep running. The
-  client's last `StreamItem` carries the message and an `ErrorKind`: `NotImplemented`
+  client's last `StreamItem` carries the message and an `ErrorKind`: `BadRequest` for a
+  request the runner refused, `NotImplemented`
   when the runner threw `NotImplemented`, `Internal` for any other exception, `Aborted`
-  for an abort. The server answers 501, 500 and 503 for them (`serve/protocol.hpp` lists
+  for an abort. The server answers 400, 501, 500 and 503 for them (`serve/api/protocol.hpp` lists
   every status and code it answers).
 
 ### Schedulers
@@ -175,13 +189,18 @@ include/vwedjat/            public API
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
-                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
+                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool,
+                              ReferenceEncodeService (recordings of speakers, encoded once)
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
-  serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
-                              downloads), webui/index.html (the page at GET /, embedded by
-                              cmake/embed.cmake)   (library vwedjat_serve)
+  serve/                      the HTTP server (library vwedjat_serve): launcher, ServedModel, admission,
+                              model_source (Hugging Face downloads)
+    api/                      openai_api (the routes), protocol (request and response schemas), openapi
+    audio/                    WAV, PCM and base64, the encoders of the speech endpoint, the resampler
+    speech/                   SpeechService, SpeakerSampleStore (uploaded voices), voice_file (one on disk)
+    transcription/            transcription_chunking (long uploads)
+    webui/                    index.html (the page at GET /, embedded by cmake/embed.cmake)
   models/
     registry.cpp              list of supported models
     <name>/
@@ -278,7 +297,17 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
-       that decodes audio as it comes). An ASR model that takes whole utterances enables
+       that decodes audio as it comes). A TTS model lists its voices, the
+       parameters its runners read and its languages in `speech_support()`: the server refuses any
+       other, and passes on the default voice when a request names none. Voices and languages that
+       depend on the checkpoint are read from it with the hparams, not written in the code. One with `voice_cloning`
+       reads the speaker's recording from `BatchItem::speaker` and encodes it through a
+       `ReferenceEncodeService` of its runner (`core/reference_encoder.hpp`), which does each
+       recording once and forgets those of a deleted voice. The fields of `VoiceCloning` say what the
+       model needs, so the server refuses the rest before a batch is made.
+       `check_request()` refuses the values it cannot use, such as a `top_k` past its vocabulary;
+       the server checks no range and no length of text itself.
+       An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;
      - `load_<name>()` at the end.
@@ -337,8 +366,8 @@ that the file was modified.
 
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
-- Errors: throw `std::runtime_error` for bad input and checkpoints, `NotImplemented` for
-  code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
+- Errors: throw `std::runtime_error` for bad input and checkpoints, `BadRequest` for a request
+  the model refuses, `NotImplemented` for code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
 

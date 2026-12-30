@@ -6,8 +6,8 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/audio.hpp"
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -122,13 +122,21 @@ static void test_no_model() {
     offline[0].runner->stop();
 }
 
-// A live ASR model: "a" per chunk; a sample above 0.9 makes the model fail.
+// A live ASR model: "a" per chunk; a sample above 0.9 makes the model fail, one below -0.9 is
+// refused.
 struct LiveRunner : ModelRunner {
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
+            bool loud = false;
             for (float x : inputs[i].pcm) {
                 if (x > 0.9f) throw std::runtime_error("live: a sample out of range");
+                loud |= x < -0.9f;
+            }
+            if (loud) {
+                out.push_back({batch.items[i].id});
+                out.back().error = BadRequest("audio", "the audio is too loud");
+                continue;
             }
             StagePayload text;
             text.text = "a";
@@ -144,6 +152,10 @@ struct LiveAsrSessionScheduler : SessionScheduler {
 };
 
 struct LiveAsr : Model {
+    bool closed = false; // takes no session
+    void check_request(const OmniRequest &) const override {
+        if (closed) throw BadRequest("", "no sessions today");
+    }
     const char * arch() const override { return "live-asr"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
@@ -245,6 +257,41 @@ static void test_events() {
             std::string msg;
             CHECK(ws.read(msg) == httplib::ws::Fail); // the server closed the session
         }
+        {
+            httplib::ws::WebSocketClient ws(url);
+            CHECK(ws.connect());
+            CHECK(next_event(ws)["type"] == "transcription_session.created");
+            CHECK(ws.send(append_event(-0.95f)));
+            const json e = next_event(ws);
+            CHECK(e["type"] == "error" && e["error"]["type"] == "invalid_request_error" && e["error"]["code"] == "invalid_request");
+            CHECK(e["error"]["message"] == "the audio is too loud" && e["error"]["param"] == "audio");
+            std::string msg;
+            CHECK(ws.read(msg) == httplib::ws::Fail);
+        }
+    });
+    models[0].client.reset();
+    models[0].runner->stop();
+}
+
+// the model refuses the session: an error event, and no session; also when the server is full
+static void test_refused_session() {
+    std::vector<ServedModel> models(1);
+    auto model = std::make_unique<LiveAsr>();
+    model->closed    = true;
+    models[0].name   = "live";
+    models[0].model  = std::move(model);
+    models[0].runner = std::make_unique<PipelineRunner>(*models[0].model);
+    models[0].runner->start();
+    models[0].client = std::make_unique<Client>(*models[0].runner);
+    models[0].admission = Admission::create(1, 0);
+    const std::shared_ptr<void> running = models[0].admission->enter();
+    with_server(models, [](int port) {
+        httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime");
+        CHECK(ws.connect());
+        const json e = next_event(ws);
+        CHECK(e["type"] == "error" && e["error"]["code"] == "invalid_request" && e["error"]["message"] == "no sessions today");
+        std::string msg;
+        CHECK(ws.read(msg) == httplib::ws::Fail);
     });
     models[0].client.reset();
     models[0].runner->stop();
@@ -312,6 +359,7 @@ static void test_nemotron(const char * model_path, const char * wav_path) {
 int main() {
     test_no_model();
     test_events();
+    test_refused_session();
     const char * model = std::getenv("VWEDJAT_TEST_NEMOTRON");
     const char * wav   = std::getenv("VWEDJAT_TEST_NEMOTRON_WAV");
     if (model && wav) {

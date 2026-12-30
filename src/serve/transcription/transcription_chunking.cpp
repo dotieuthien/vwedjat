@@ -2,9 +2,9 @@
 //
 // Modified for vwedjat.
 
-#include "serve/transcription_chunking.hpp"
+#include "serve/transcription/transcription_chunking.hpp"
 
-#include "serve/protocol.hpp"
+#include "serve/api/protocol.hpp"
 
 #include <algorithm>
 #include <cmath>

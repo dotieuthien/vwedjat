@@ -85,7 +85,7 @@ private:
 
     // with mu_ held: end the request, abort it in every stage
     void end(RequestInfo & info, const std::string & request_id, RequestState state, const std::string & error,
-             ErrorKind kind);
+             ErrorKind kind, const std::string & param = "");
 
     double                                              sample_rate_;
     Metrics                                             metrics_;

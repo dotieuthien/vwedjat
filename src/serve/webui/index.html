@@ -244,7 +244,7 @@
         <textarea id="tts-text" rows="1" placeholder="Type something to say…"></textarea>
         <div class="bar">
           <select class="pill" id="tts-model" title="Model"></select>
-          <input class="pill" id="voice" value="default" title="Voice">
+          <select class="pill" id="voice" title="Voice"></select>
           <div class="spacer"></div>
           <button class="send" id="send" title="Speak" disabled><svg class="i" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
         </div>
@@ -325,6 +325,7 @@ async function loadModels() {
       tab.disabled = state.models[mode].length === 0;
       tab.title = tab.disabled ? "No " + mode.toUpperCase() + " model is served" : "";
     }
+    updateVoices();
     setMode(state.models.asr.length || !state.models.tts.length ? "asr" : "tts");
   } catch {
     $("dot").className = "dot down";
@@ -332,6 +333,21 @@ async function loadModels() {
   }
 }
 fetch("/metrics", { method: "HEAD" }).then((r) => { $("metrics").hidden = !r.ok; }).catch(() => {});
+
+// the voices of the chosen model and those uploaded for it; one without any has only its default
+async function updateVoices() {
+  const model = $("tts-model").value;
+  let voices = [];
+  if (model) {
+    try {
+      const v = await fetch("/v1/audio/voices?model=" + encodeURIComponent(model)).then((r) => r.json());
+      voices = v.voices; // the uploaded ones too
+      if (v.default_voice && !voices.includes(v.default_voice)) voices = [v.default_voice, ...voices];
+    } catch {}
+  }
+  if (model !== $("tts-model").value) return; // another was chosen meanwhile
+  $("voice").replaceChildren(...(voices.length ? voices : ["default"]).map((v) => new Option(v, v)));
+}
 
 function setMode(mode) {
   state.mode = mode;
@@ -785,7 +801,8 @@ function autosize() { const t = $("tts-text"); t.style.height = "auto"; t.style.
 $("tts-text").oninput = () => { autosize(); updateButtons(); };
 $("tts-text").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("send").click(); } };
 addEventListener("keydown", (e) => { if (e.key === "Enter" && state.mode === "asr" && document.activeElement === document.body) $("transcribe").click(); });
-$("asr-model").onchange = $("tts-model").onchange = updateButtons;
+$("asr-model").onchange = updateButtons;
+$("tts-model").onchange = () => { updateVoices(); updateButtons(); };
 addEventListener("resize", redrawWaves);
 
 stageIdle();

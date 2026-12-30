@@ -95,6 +95,27 @@ std::unique_ptr<Scheduler> stage_scheduler(const Model & model, const StageConfi
     return own;
 }
 
+namespace {
+
+const RequestParams & params_of(const BatchItem & item) {
+    static const RequestParams none;
+    return item.params ? *item.params : none;
+}
+
+} // namespace
+
+std::string BatchItem::text(SpeechParameter parameter, const std::string & otherwise) const {
+    return text_param(params_of(*this), parameter, otherwise);
+}
+
+double BatchItem::number(SpeechParameter parameter, double otherwise) const {
+    return number_param(params_of(*this), parameter, otherwise);
+}
+
+int64_t BatchItem::integer(SpeechParameter parameter, int64_t otherwise) const {
+    return integer_param(params_of(*this), parameter, otherwise);
+}
+
 int64_t ScheduleBatch::n_units() const {
     int64_t n = 0;
     for (const auto & item : items) {

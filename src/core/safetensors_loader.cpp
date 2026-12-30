@@ -55,9 +55,7 @@ SafetensorsLoader::SafetensorsLoader(const std::string & path) : path_(path) {
     }
 }
 
-// layout: u64 little-endian header size, JSON header, tensor data
-void SafetensorsLoader::read_header(const std::string & file) {
-    std::ifstream in(file, std::ios::binary);
+SafetensorsHeader read_safetensors_header(std::istream & in, const std::string & file) {
     unsigned char size_bytes[8] = {};
     if (!in.read(reinterpret_cast<char *>(size_bytes), 8)) {
         throw std::runtime_error("cannot read safetensors file: " + file);
@@ -73,8 +71,13 @@ void SafetensorsLoader::read_header(const std::string & file) {
     if (!in.read(header.data(), std::streamsize(header_size))) {
         throw std::runtime_error("truncated safetensors header: " + file);
     }
+    return {json::parse(header), 8 + header_size};
+}
 
-    const json tensors = json::parse(header);
+void SafetensorsLoader::read_header(const std::string & file) {
+    std::ifstream in(file, std::ios::binary);
+    const SafetensorsHeader header = read_safetensors_header(in, file);
+    const json & tensors = header.tensors;
     for (const auto & [name, desc] : tensors.items()) {
         if (name == "__metadata__") {
             continue;
@@ -91,7 +94,7 @@ void SafetensorsLoader::read_header(const std::string & file) {
         info.shape  = desc.at("shape").get<std::vector<int64_t>>();
         std::reverse(info.shape.begin(), info.shape.end());
         info.file   = file;
-        info.offset = 8 + header_size + begin;
+        info.offset = header.data_start + begin;
         info.size   = end - begin;
         tensors_.push_back(std::move(info));
     }
