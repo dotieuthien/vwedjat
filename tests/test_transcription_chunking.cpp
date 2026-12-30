@@ -298,10 +298,14 @@ static void test_server() {
         std::printf("too long: %s\n", r->body.c_str());
     });
 
-    // the model refuses a chunk, the first or a later one: so is the file, and which part is said
+    // The model refuses a chunk, the first or a later one: so is the file, and which part is said,
+    // before any is transcribed and also when the server is full.
     for (const int refuse_from : {1, 3}) {
         std::vector<ServedModel> strict;
         strict.push_back(serve_model(chunking, refuse_from));
+        strict[0].admission = Admission::create(1, 0);
+        const std::shared_ptr<void> running = strict[0].admission->enter();
+        g_requests = 0;
         with_server(strict, [&](int port) {
             const httplib::Result r = post(port, tone(17), false);
             CHECK(r && r->status == 400);
@@ -309,6 +313,8 @@ static void test_server() {
             CHECK(error["param"] == "file" && error["code"] == "invalid_request");
             const std::string message = error["message"];
             CHECK(message.rfind("chunk " + std::to_string(refuse_from - 1) + " (", 0) == 0 && message.find("too noisy") != std::string::npos);
+            CHECK(g_requests == 0);
+            CHECK(post(port, tone(1.5), false)->status == 400); // nor a short file
         });
         strict[0].client.reset();
         strict[0].runner->stop();

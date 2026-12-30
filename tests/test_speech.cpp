@@ -202,6 +202,14 @@ int main() {
         CHECK(r && r->status == 400 && json::parse(r->body).at("error").at("param").is_null());
     }
     CHECK(params() == (RequestParams{{"top_k", "6561"}}));
+    {
+        // also when the server is full: a 503 would have the client send it again
+        models[2].admission = Admission::create(1, 0);
+        const std::shared_ptr<void> running = models[2].admission->enter();
+        refused({{"model", "strict"}, {"input", "b"}, {"top_k", 0}}, "invalid_request", "top_k");
+        const auto r = speak({{"model", "strict"}, {"input", "b"}});
+        CHECK(r && r->status == 503);
+    }
 
     // the voice and the sampling fields reach the runner
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", "minh"}, {"seed", 9223372036854775807}, {"temperature", 0.7}, {"top_k", 20}})->status == 200);

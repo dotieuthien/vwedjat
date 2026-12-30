@@ -273,7 +273,7 @@ static void test_events() {
     models[0].runner->stop();
 }
 
-// the model refuses the session: an error event, and no session
+// the model refuses the session: an error event, and no session; also when the server is full
 static void test_refused_session() {
     std::vector<ServedModel> models(1);
     auto model = std::make_unique<LiveAsr>();
@@ -283,6 +283,8 @@ static void test_refused_session() {
     models[0].runner = std::make_unique<PipelineRunner>(*models[0].model);
     models[0].runner->start();
     models[0].client = std::make_unique<Client>(*models[0].runner);
+    models[0].admission = Admission::create(1, 0);
+    const std::shared_ptr<void> running = models[0].admission->enter();
     with_server(models, [](int port) {
         httplib::ws::WebSocketClient ws("ws://127.0.0.1:" + std::to_string(port) + "/v1/realtime");
         CHECK(ws.connect());

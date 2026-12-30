@@ -69,7 +69,9 @@ Terms:
   fields (`speech_support()`); whether the values make sense is the model's to say. Each rule is
   in one place, by what it needs to know. What the request alone tells (a parameter out of range,
   a recording that is too short) is for `Model::check_request()`, which the `Client` calls before
-  the request enters the pipeline, on every endpoint. What only a stage finds out (a prompt that
+  the request enters the pipeline, and the server, on every endpoint, before the request waits
+  for a place (`--max-running-requests`): a request that can never succeed gets its 400 even when
+  the server is full, not a 503. What only a stage finds out (a prompt that
   is too long once it is tokens) is for its runner, which sets `ModelRunnerOutput::error` for that
   request; the others of the batch go on. Both use `BadRequest`, answered with HTTP 400, its
   message and the field at fault.
