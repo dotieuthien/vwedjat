@@ -60,7 +60,7 @@ vwedjat serve --model cohere-gguf/cohere-transcribe-2.0-Q8_0.gguf \
           <tr><th scope="row">256</th><td>1556 ms</td><td>1416 ms</td><td>15.4 GiB</td><td>1692 ms</td><td>1680 ms</td><td>13.3 GiB</td></tr>
         </tbody>
       </table></div>
-      <p>For a one-second P95 target, start at 128 files. The BF16 build had the CUDA patch below, the Q8_0 build did not, so the columns do not compare the two formats. These are bursts and say nothing about continuous traffic. The test admitted 4,096 requests.</p>
+      <p>For a one-second P95 target, start at 128 files. The BF16 build had the CUDA patch below, the Q8_0 build did not, so the columns do not compare the two formats. These are bursts and say nothing about continuous traffic. The test admitted 4,096 requests. <a href="../../../blog/cohere-transcribe-2/">See the full burst tests</a>.</p>
       <h2 id="cuda-patch">The CUDA patch</h2>
       <p>Release packages and builds from source with the <code>cuda-release</code> preset patch the ggml 1.2.0 that they fetch:</p>
       <ul>

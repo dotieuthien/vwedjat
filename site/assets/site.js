@@ -36,6 +36,8 @@ const GITHUB = "https://github.com/dotieuthien/vwedjat";
 
 // The posts, newest first: the blog menu on each post. Add a post here and as a card on blog/.
 const POSTS = [
+  { title: "Optimizing Cohere Transcribe 2.0 in vwedjat",
+    path: "blog/cohere-transcribe-2/", date: "Draft" },
   { title: "Optimizing Streaming Nemotron ASR in vwedjat",
     path: "blog/nemotron-asr-streaming/", date: "Dec 26, 2026" },
   { title: "Optimizing Offline Zipformer ASR in vwedjat",
@@ -66,6 +68,9 @@ const STRINGS = {
   "why.2.title": "Fast", "why.2.text": "ggml graphs on CPU, CUDA and Metal.",
   "why.3.title": "High throughput", "why.3.text": "Many streams batched on one GPU.",
   "blog.kicker": "From the blog", "blog.title": "Latest", "blog.all": "All posts →",
+  "post.cohere.title": "Optimizing Cohere Transcribe 2.0 in vwedjat",
+  "post.cohere.text": "On one RTX 4090, vwedjat returned 95% of transcripts within a second for bursts of 144 ten-second clips or 160 clips of mixed lengths. We show how batching and GPU memory use affected the results.",
+  "post.cohere.meta": "Draft · 7 min read",
   "post.nemotron.title": "Optimizing Streaming Nemotron ASR in vwedjat",
   "post.nemotron.text": "Follow a voice from its first audio packet to the final transcript, then see how one RTX 4090 handled 1,024 live streams for 60 seconds and where listeners still had to wait.",
   "post.nemotron.meta": "Dec 26, 2026 · 9 min read",
