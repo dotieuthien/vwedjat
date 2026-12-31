@@ -232,6 +232,55 @@ static void test_safetensors(const std::string & dir, ggml_backend_dev_t cpu) {
     });
 }
 
+// A checkpoint with integer tensors, as PyTorch buffers of flags and token ids are saved:
+// i8 [3] = {-1, 0, 127}, i16 [2] = {-300, 300}, i32 [2] = {-70000, 70000},
+// i64 [2] = {-2^40, 1026}, pad I64 [] = 7 (a 0-dimensional tensor), f F32 [1] = 1.
+static std::string write_int_safetensors(const fs::path & dir) {
+    fs::create_directories(dir);
+    std::ofstream(dir / "config.json") << "{}";
+    std::string data;
+    auto put = [&](const auto & v) { data.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
+    for (int8_t v : {int8_t(-1), int8_t(0), int8_t(127)}) put(v);
+    for (int16_t v : {int16_t(-300), int16_t(300)}) put(v);
+    for (int32_t v : {-70000, 70000}) put(v);
+    for (int64_t v : {-(int64_t(1) << 40), int64_t(1026)}) put(v);
+    put(int64_t(7));
+    put(1.0f);
+    const std::string header = R"({"i8":{"dtype":"I8","shape":[3],"data_offsets":[0,3]},)"
+                               R"("i16":{"dtype":"I16","shape":[2],"data_offsets":[3,7]},)"
+                               R"("i32":{"dtype":"I32","shape":[2],"data_offsets":[7,15]},)"
+                               R"("i64":{"dtype":"I64","shape":[2],"data_offsets":[15,31]},)"
+                               R"("pad":{"dtype":"I64","shape":[],"data_offsets":[31,39]},)"
+                               R"("f":{"dtype":"F32","shape":[1],"data_offsets":[39,43]}})";
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    const uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    out << header << data;
+    return dir.string();
+}
+
+// Integer tensors are read on the host as they are, whatever their width.
+static void test_host_ints(const std::string & dir, ggml_backend_dev_t cpu) {
+    {
+        const auto ml = ModelLoader::open(dir);
+        CHECK((ml->read_host_int("i8", {3}) == std::vector<int64_t>{-1, 0, 127}));
+        CHECK((ml->read_host_int("i16", {2}) == std::vector<int64_t>{-300, 300}));
+        CHECK((ml->read_host_int("i32", {2}) == std::vector<int64_t>{-70000, 70000}));
+        CHECK((ml->read_host_int("i64", {2}) == std::vector<int64_t>{-(int64_t(1) << 40), 1026}));
+        CHECK((ml->read_host_int("pad", {1}) == std::vector<int64_t>{7}));
+        ml->require("f", {1});
+        CHECK(ml->load(cpu)->count() == 1); // the integer tensors are used: none is left over
+    }
+    CHECK_THROWS("is not an integer type", ModelLoader::open(dir)->read_host_int("f", {1}));
+    CHECK_THROWS("missing tensor 'nope'", ModelLoader::open(dir)->read_host_int("nope", {1}));
+    CHECK_THROWS("expected shape [3], file has [2]", ModelLoader::open(dir)->read_host_int("i64", {3}));
+    CHECK_THROWS("declared twice", {
+        const auto ml = ModelLoader::open(dir);
+        ml->read_host_int("pad", {1});
+        ml->read_host_int("pad", {1});
+    });
+}
+
 // One set of names for both formats: rename(), size-1 dimensions, computed tensors,
 // maps and keys in other JSON files.
 static void test_one_schema(const std::string & hf_dir, const std::string & gguf, ggml_backend_dev_t cpu) {
@@ -321,6 +370,7 @@ int main(int argc, char ** argv) {
     test_gguf(gguf, cpu);
     test_gguf_errors(gguf, cpu);
     test_safetensors(write_safetensors(dir / "weights_st"), cpu);
+    test_host_ints(write_int_safetensors(dir / "weights_int"), cpu);
     test_one_schema(write_hf_style(dir / "weights_hf"), gguf, cpu);
     test_devices();
 

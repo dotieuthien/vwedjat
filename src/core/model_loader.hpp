@@ -141,6 +141,10 @@ public:
     // converted to float. Counts as used.
     std::vector<float> read_host(const std::string & name, const std::vector<int64_t> & shape);
 
+    // A small integer tensor needed on the CPU (flags, token ids), read now as it is:
+    // I8, I16, I32 or I64, the only ones a float could not hold. Counts as used.
+    std::vector<int64_t> read_host_int(const std::string & name, const std::vector<int64_t> & shape);
+
     // A tensor the model computes instead of reading, e.g. a positional encoding a
     // checkpoint may not store. F32, `data` in ggml order; it goes in the same buffer
     // as the file tensors. A file tensor of the same name must be ignored.
@@ -167,7 +171,8 @@ private:
 
     // weight declaration; set up on the first declare, once the subclass has read the header
     void               prepare();
-    const TensorInfo & check(const std::string & name, const std::vector<int64_t> & shape);
+    // integer: the tensor is read as integers (read_host_int), so its type need not be one ggml loads
+    const TensorInfo & check(const std::string & name, const std::vector<int64_t> & shape, bool integer = false);
     std::string        where(const std::string & name) const; // "<file>: tensor '<name>'"
     ggml_tensor *      new_tensor(const std::string & name, ggml_type type, const std::vector<int64_t> & shape);
 

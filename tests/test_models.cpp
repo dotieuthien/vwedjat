@@ -2,9 +2,12 @@
 
 #include <vwedjat/schedulers.hpp>
 #include <vwedjat/model.hpp>
+#include <vwedjat/model_runner.hpp>
 #include <vwedjat/pipeline.hpp>
 
 #include <gguf.h>
+
+#include "tokenizer_fixture.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -15,6 +18,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace vwedjat;
@@ -192,9 +196,309 @@ static void check_nemotron(const Model & m) {
     PipelineRunner runner(m);                         // every stage gets a model runner
 }
 
+// A safetensors file that is a header alone: the tensors' names and shapes (outermost
+// first), no data. Enough for what a model decides before it reads a weight.
+using HeaderTensors = std::vector<std::pair<std::string, std::vector<int64_t>>>;
+// F32, but for the tensors of `halves`: those are of that 16-bit type.
+static void write_safetensors_header(const fs::path & file, const HeaderTensors & tensors, const std::vector<std::string> & halves = {},
+                                     const std::string & half_type = "BF16") {
+    std::string header = "{";
+    uint64_t offset = 0;
+    for (const auto & [name, shape] : tensors) {
+        const bool half = std::find(halves.begin(), halves.end(), name) != halves.end();
+        uint64_t size = half ? 2 : 4;
+        std::string dims;
+        for (const int64_t d : shape) {
+            size *= uint64_t(d);
+            dims += (dims.empty() ? "" : ",") + std::to_string(d);
+        }
+        header += std::string(offset ? "," : "") + "\"" + name + R"(":{"dtype":")" + (half ? half_type : "F32") + R"(","shape":[)" + dims +
+                  R"(],"data_offsets":[)" +
+                  std::to_string(offset) + "," + std::to_string(offset + size) + "]}";
+        offset += size;
+    }
+    header += "}";
+    std::ofstream out(file, std::ios::binary);
+    const uint64_t n = header.size();
+    for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
+    out << header;
+}
+
+// The tensors VoiceChat reads sizes from before it declares any: a Mamba-2, an MLP and an
+// attention layer, `vocab` tokens (269 as the test tokenizer has), the voice's latent.
+static HeaderTensors voicechat_tensors(int64_t mamba_inner = 4, int64_t vocab = 269, bool voice = true) {
+    const std::string llm = "stt_model.llm.layers.";
+    HeaderTensors tensors = {
+        {"stt_model.embed_tokens.weight", {vocab, 4480}},
+        {llm + "0.norm.weight", {4480}},
+        {llm + "0.mixer.in_proj.weight", {30, 4480}},
+        {llm + "0.mixer.A_log", {2}},
+        {llm + "0.mixer.norm.weight", {mamba_inner}},
+        {llm + "0.mixer.conv1d.weight", {mamba_inner + 16, 1, 4}},
+        {llm + "1.norm.weight", {4480}},
+        {llm + "1.mixer.up_proj.weight", {16, 4480}},
+        {llm + "2.norm.weight", {4480}},
+        {llm + "2.mixer.q_proj.weight", {256, 4480}},
+        {llm + "2.mixer.k_proj.weight", {128, 4480}},
+        {"tts_model.tts_model.embed_subword.embed_tokens.weight", {5, 1152}},
+    };
+    if (voice) tensors.push_back({"tts_model.audio_prompt_latents.Aria", {1, 3, 1152}});
+    return tensors;
+}
+
+// The NemotronLabs VoiceChat folder: NeMo's config.json with the published values, after
+// `from` in it became `to`, and a model.safetensors that is the header of voicechat_tensors().
+static std::string write_voicechat_dir(const fs::path & dir, const std::string & from = "", const std::string & to = "") {
+    std::string config = R"({
+        "model": {
+            "inference_speaker_name": "Aria",
+            "stt": {"model": {
+                "pretrained_llm": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+                "use_function_head": true, "predict_user_text": false, "use_separate_asr_head": false,
+                "duplex_text_channel_weight": 1.0, "duplex_user_channel_weight": 1.0, "duplex_function_channel_weight": 2.0,
+                "pad_token": "<SPECIAL_12>", "bos_token": "<s>", "eos_token": "</s>",
+                "perception": {
+                    "target": "nemo.collections.speechlm2.modules.perception.AudioPerceptionModule",
+                    "modality_adapter": {"_target_": "nemo.collections.speechlm2.modules.perception.IdentityConnector",
+                                         "d_model": 1024},
+                    "output_dim": 4480,
+                    "preprocessor": {"sample_rate": 16000, "features": 128, "n_fft": 512, "window_size": 0.025,
+                                     "window_stride": 0.01, "normalize": "NA", "window": "hann", "log": true,
+                                     "frame_splicing": 1, "dither": 1e-05},
+                    "encoder": {"n_layers": 24, "d_model": 1024, "n_heads": 8, "conv_kernel_size": 9,
+                                "subsampling_factor": 8, "subsampling_conv_channels": 256, "pos_emb_max_len": 5000,
+                                "xscaling": false, "ff_expansion_factor": 4, "att_context_size": [70, 0],
+                                "self_attention_model": "rel_pos", "att_context_style": "chunked_limited",
+                                "causal_downsampling": true, "conv_context_size": "causal",
+                                "conv_norm_type": "layer_norm", "subsampling": "dw_striding", "use_bias": false,
+                                "feat_in": 128, "reduction": null, "reduction_factor": 1}
+                }
+            }},
+            "speech_generation": {"model": {
+                "inference_guidance_scale": 0.2, "inference_top_p_or_k": 0.95, "inference_noise_scale": 0.001,
+                "tts_config": {
+                    "backbone_type": "gemma3_text",
+                    "backbone_config": {"hidden_size": 1152, "num_hidden_layers": 28, "num_attention_heads": 16,
+                                        "head_dim": 72, "intermediate_size": 4608, "sliding_window": 7500},
+                    "cas_config": {"backbone_type": "t5gemma", "backbone_config": {"encoder": {
+                        "num_hidden_layers": 1, "hidden_size": 1152, "num_attention_heads": 16, "head_dim": 72,
+                        "intermediate_size": 4608}}},
+                    "num_quantizers": 31, "codebook_size": 1024, "latent_size": 512, "exponent": 3.0,
+                    "use_gated_fusion_for_text_audio": true, "use_bos_eos_emb": true, "use_subword_flag_emb": true,
+                    "mog_head_config": {"num_layers": 3, "num_predictions": 1024, "low_rank": 64, "min_log_std": -4.0,
+                                        "eps": 1e-06, "intermediate_size": 4608}
+                },
+                "codec_config": {"base_hidden_size": 384, "channel_mult": [1, 2, 4], "rates": [7, 7, 9], "kernel_size": 7,
+                                 "num_blocks": 3, "n_fft": 16, "wav_to_token_ratio": 1764, "hop_length": 4,
+                                 "num_quantizers": 31}
+            }}
+        },
+        "data": {"target_sample_rate": 22050},
+        "_rnnt_merge_info": {
+            "rnnt_vocab_size": 1024,
+            "decoder_config": {"prednet": {"pred_hidden": 640, "pred_rnn_layers": 2}},
+            "joint_config": {"jointnet": {"joint_hidden": 640, "activation": "relu", "encoder_hidden": 1024}}
+        }
+    })";
+    if (!from.empty()) {
+        const size_t at = config.find(from);
+        CHECK(at != std::string::npos && config.find(from, at + 1) == std::string::npos); // the edit names one place
+        config.replace(at, from.size(), to);
+    }
+    write_safetensors_dir(dir, config);
+    write_safetensors_header(dir / "model.safetensors", voicechat_tensors());
+    return dir.string();
+}
+
+static void test_voicechat(const fs::path & dir, const LoadOptions & header_only) {
+    const auto m = load_model(write_voicechat_dir(dir / "voicechat"), header_only);
+    CHECK(std::string(m->arch()) == "nemotronlabs-voicechat-s2s-streaming");
+    CHECK(m->task() == Task::S2S && m->sample_rate() == 16000);
+    CHECK(to_strings(m->capabilities()) == std::vector<std::string>{"conversation"});
+    const PipelineConfig config = m->pipeline_config();
+    CHECK(config.stages.size() == 4);
+    const char *  names[]  = {"perception", "thinker", "talker", "code2wav"};
+    const int64_t chunks[] = {1280, 1024, 1, 1 + 31}; // one 80 ms frame in each stage's units
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(config.stages[i].name == names[i] && config.stages[i].next == (i < 3 ? names[i + 1] : ""));
+        CHECK(config.stages[i].scheduler == SchedulerKind::Session);
+        CHECK(config.stages[i].params.chunk == chunks[i] && config.stages[i].params.max_slots == 4);
+        // the size of a frame does not bound how many conversations share a batch
+        CHECK(config.stages[i].params.max_batch_units >= chunks[i] * config.stages[i].params.max_batch_size);
+    }
+    CHECK(scheduler_names(*m) == (std::vector<std::string>{
+        "voicechat_perception_session_scheduler", "voicechat_thinker_session_scheduler",
+        "voicechat_talker_session_scheduler", "voicechat_code2wav_session_scheduler"}));
+    // loaded from the header alone, every stage says so instead of running
+    for (const StageConfig & stage : config.stages) {
+        std::string refused;
+        try {
+            m->create_model_runner(stage)->run_batch({}, {});
+        } catch (const std::runtime_error & e) {
+            refused = e.what();
+        }
+        CHECK(refused.find("loaded without weights") != std::string::npos);
+    }
+    CHECK(m->describe().find("6144 frames at most") != std::string::npos && m->describe().find("4 slots") != std::string::npos);
+    CHECK(m->describe().find("Aria") != std::string::npos);
+    PipelineRunner runner(*m);
+
+    // a variant the code does not implement is refused when the checkpoint is opened, with its key
+    auto refused = [&](const char * key, const std::string & from, const std::string & to) {
+        const std::string path = write_voicechat_dir(dir / "voicechat_refused", from, to);
+        std::string what;
+        try { load_model(path, header_only); } catch (const std::runtime_error & e) { what = e.what(); }
+        if (what.find(key) == std::string::npos || what.find("voicechat_refused") == std::string::npos) {
+            std::fprintf(stderr, "%s -> %s: \"%s\", expected a refusal naming %s and the folder\n", from.c_str(), to.c_str(),
+                         what.c_str(), key);
+            std::exit(1);
+        }
+    };
+    refused("pretrained_llm", R"("nvidia/NVIDIA-Nemotron-Nano-9B-v2")", R"("meta/other")");
+    refused("predict_user_text", R"("predict_user_text": false)", R"("predict_user_text": true)");
+    refused("use_function_head", R"("use_function_head": true)", R"("use_function_head": false)");
+    refused("use_separate_asr_head", R"("use_separate_asr_head": false)", R"("use_separate_asr_head": true)");
+    refused("fuse_method", R"("use_function_head": true)", R"("use_function_head": true, "fuse_method": "gated_simple")");
+    refused("use_channel_embeds", R"("use_function_head": true)", R"("use_function_head": true, "use_channel_embeds": true)");
+    {
+        // the weight of a channel is read: one that is not a number is the loader's refusal, which names the key
+        const std::string path = write_voicechat_dir(dir / "voicechat_refused", R"("duplex_function_channel_weight": 2.0)",
+                                                     R"("duplex_function_channel_weight": "twice")");
+        std::string what;
+        try { load_model(path, header_only); } catch (const std::runtime_error & e) { what = e.what(); }
+        CHECK(what.find("duplex_function_channel_weight") != std::string::npos);
+    }
+    {
+        // The type of the attention caches is the folder's (tools/convert/voicechat_to_bf16.py
+        // writes it): BF16 halves what a slot takes, and a type the caches do not have is refused.
+        const char * data = R"("data": {"target_sample_rate": 22050})";
+        auto kv_mib = [](const std::string & described) {
+            const size_t at = described.find("K/V ");
+            CHECK(at != std::string::npos);
+            return std::stoul(described.substr(at + 4));
+        };
+        const auto half = load_model(
+            write_voicechat_dir(dir / "voicechat_bf16", data, std::string(data) + R"(, "vwedjat": {"kv_cache_type": "bf16"})"), header_only);
+        const unsigned long f32 = kv_mib(m->describe()), bf16 = kv_mib(half->describe());
+        CHECK(f32 > 1000 && bf16 * 2 >= f32 - 1 && bf16 * 2 <= f32 + 1);
+        refused("vwedjat.kv_cache_type = f16", data, std::string(data) + R"(, "vwedjat": {"kv_cache_type": "f16"})");
+    }
+    refused("use_bias", R"("use_bias": false)", R"("use_bias": true)");
+    refused("normalize", R"("normalize": "NA")", R"("normalize": "per_feature")");
+    refused("att_context_style", R"("chunked_limited")", R"("regular")");
+    refused("codec_config.num_quantizers", R"("num_quantizers": 31})", R"("num_quantizers": 8})");
+    refused("codec_config.n_fft", R"("n_fft": 16, "wav_to_token_ratio")", R"("n_fft": 17, "wav_to_token_ratio")");
+    refused("att_context_size", R"("att_context_size": [70, 0])", R"("att_context_size": [70, 2])"); // 70 is not whole chunks of 3
+    refused("jointnet.activation", R"("activation": "relu")", R"("activation": "tanh")");
+    refused("cas_config", R"("backbone_type": "t5gemma")", R"("backbone_type": "bert")");
+    // the speech generator's attention as written: Gemma's defaults, which the published file leaves out
+    const std::string window = R"("sliding_window": 7500)";
+    refused("backbone_config.rope_theta", window, window + R"(, "rope_theta": 10000.0)");
+    refused("backbone_config.rope_local_base_freq", window, window + R"(, "rope_local_base_freq": 1000.0)");
+    refused("backbone_config.query_pre_attn_scalar", window, window + R"(, "query_pre_attn_scalar": 72)");
+    refused("backbone_config.rms_norm_eps", window, window + R"(, "rms_norm_eps": 1e-05)");
+    refused("backbone_config.hidden_activation", window, window + R"(, "hidden_activation": "gelu")");
+    refused("backbone_config.sliding_window_pattern", window, window + R"(, "sliding_window_pattern": 0)");
+    const std::string sub_layers = R"("num_hidden_layers": 1, "hidden_size": 1152)";
+    refused("encoder.rope_theta", sub_layers, sub_layers + R"(, "rope_theta": 1000000.0)");
+    refused("encoder.query_pre_attn_scalar", sub_layers, sub_layers + R"(, "query_pre_attn_scalar": 72)");
+    refused("encoder.rms_norm_eps", sub_layers, sub_layers + R"(, "rms_norm_eps": 1e-05)");
+    refused("encoder.hidden_activation", sub_layers, sub_layers + R"(, "hidden_activation": "gelu")");
+    // a token's flags are added to its projected embedding: the subword encoder is as wide as the backbone
+    refused("encoder.hidden_size", sub_layers, R"("num_hidden_layers": 1, "hidden_size": 576)");
+    refused("use_gated_fusion_for_text_audio", R"("use_gated_fusion_for_text_audio": true)", R"("use_gated_fusion_for_text_audio": false)");
+    refused("subsampling", R"("subsampling": "dw_striding")", R"("subsampling": "striding")");
+    refused("modality_adapter", R"(perception.IdentityConnector")", R"(perception.ConformerMultiLayerFeatureExtractor")");
+    refused("reduction_factor", R"("reduction": null, "reduction_factor": 1)", R"("reduction": "striding", "reduction_factor": 2)");
+    refused("log_zero_guard_type", R"("dither": 1e-05})", R"("dither": 1e-05, "log_zero_guard_type": "clamp"})");
+    // how a frame's mixture component is drawn: an integer there is a number of components to keep
+    const std::string top_p = R"("inference_top_p_or_k": 0.95)";
+    refused("inference_top_p_or_k", top_p, R"("inference_top_p_or_k": 1)");
+    refused("inference_top_p_or_k", top_p, R"("inference_top_p_or_k": 20)");
+    refused("inference_top_p_or_k", top_p, R"("inference_top_p_or_k": 0.0)");
+    refused("inference_force_speech_silence_on_eos", top_p, top_p + R"(, "inference_force_speech_silence_on_eos": false)");
+    // and what only the tensors show, without their data
+    refused("tts_model.audio_prompt_latents.Bob", R"("inference_speaker_name": "Aria")", R"("inference_speaker_name": "Bob")");
+}
+
+// What VoiceChat refuses from the tensors' names and shapes: when the checkpoint is opened,
+// as `vwedjat inspect` opens it, and before a weight is read. The tokenizer beside the
+// checkpoint is read with the weights.
+static void test_voicechat_tensors(const fs::path & dir) {
+    const LoadOptions cpu{"CPU", true}, header_only{"CPU", false};
+    const std::string llm = "stt_model.llm.layers.";
+    const fs::path folder = dir / "voicechat_tensors";
+    auto message_of = [&](const HeaderTensors & tensors, const tokenizer_fixture::Variant * tokenizer, const LoadOptions & opts) {
+        fs::remove_all(folder);
+        write_voicechat_dir(folder);
+        write_safetensors_header(folder / "model.safetensors", tensors);
+        if (tokenizer) tokenizer_fixture::write_tokenizer(folder / "tokenizer.json", *tokenizer);
+        std::string message;
+        try { load_model(folder.string(), opts); } catch (const std::runtime_error & e) { message = e.what(); }
+        return message;
+    };
+    auto expect = [&](const char * what, const std::string & message, const std::vector<std::string> & needles) {
+        for (const std::string & needle : needles) {
+            if (message.find(needle) != std::string::npos) continue;
+            std::fprintf(stderr, "%s: \"%s\", expected a refusal with \"%s\"\n", what, message.c_str(), needle.c_str());
+            std::exit(1);
+        }
+    };
+    // from the header alone, and the same with the weights asked for
+    auto refused = [&](const char * what, const HeaderTensors & tensors, const std::string & needle) {
+        expect(what, message_of(tensors, nullptr, header_only), {needle, "voicechat_tensors"});
+        expect(what, message_of(tensors, nullptr, cpu), {needle, "voicechat_tensors"});
+    };
+    // with the weights asked for, beside this tokenizer.json (none when null)
+    auto refused_with = [&](const char * what, const HeaderTensors & tensors, const tokenizer_fixture::Variant * tokenizer,
+                            const std::vector<std::string> & needles) {
+        std::vector<std::string> all = needles;
+        all.push_back("voicechat_tensors");
+        expect(what, message_of(tensors, tokenizer, cpu), all);
+    };
+
+    refused("no LLM", {{"w", {2, 2}}}, "stt_model.llm.layers.0.norm.weight");
+    refused("a layer of two kinds",
+            {{llm + "0.norm.weight", {4480}}, {llm + "0.mixer.in_proj.weight", {30, 4480}}, {llm + "0.mixer.up_proj.weight", {16, 4480}}},
+            "stt_model.llm.layers.0.mixer is none or several");
+    refused("a layer of no kind", {{llm + "0.norm.weight", {4480}}, {llm + "0.mixer.up_proj.weight", {16, 4480}}, {llm + "1.norm.weight", {4480}}},
+            "stt_model.llm.layers.1.mixer is none or several");
+    refused("no voice", voicechat_tensors(4, 269, false), "no tensor tts_model.audio_prompt_latents.Aria");
+    refused("Mamba-2 sizes", voicechat_tensors(5), "do not split into 2 heads"); // 5 inner channels are not 2 heads
+
+    // A 16-bit tensor is BF16 and one of those the graphs take in BF16 (bf16_weight()): any
+    // other is refused when the file is opened, before a graph could meet it.
+    auto types = [&](const std::vector<std::string> & halves, const char * type) {
+        fs::remove_all(folder);
+        write_voicechat_dir(folder);
+        write_safetensors_header(folder / "model.safetensors", voicechat_tensors(), halves, type);
+        std::string message;
+        try { load_model(folder.string(), header_only); } catch (const std::runtime_error & e) { message = e.what(); }
+        return message;
+    };
+    CHECK(types({"stt_model.embed_tokens.weight", llm + "0.mixer.in_proj.weight"}, "BF16").empty());
+    expect("a BF16 norm", types({llm + "0.norm.weight"}, "BF16"),
+           {"tensor stt_model.llm.layers.0.norm.weight is BF16, expected F32", "voicechat_tensors"});
+    CHECK(types({llm + "0.norm.weight"}, "BF16").find("or BF16") == std::string::npos);
+    expect("an F16 matrix", types({llm + "0.mixer.in_proj.weight"}, "F16"),
+           {"tensor stt_model.llm.layers.0.mixer.in_proj.weight is F16, expected F32 or BF16", "voicechat_tensors"});
+
+    const tokenizer_fixture::Variant plain;
+    refused_with("no tokenizer", voicechat_tensors(), nullptr, {"missing tokenizer.json", "nvidia/NVIDIA-Nemotron-Nano-9B-v2"});
+    refused_with("a tokenizer of another size", voicechat_tensors(4, 270), &plain,
+                 {"has 269 tokens, the LLM's embedding table 270", "nvidia/NVIDIA-Nemotron-Nano-9B-v2"});
+    refused_with("a tokenizer without the model's tokens", voicechat_tensors(), &plain, {"has no special token <SPECIAL_12>"});
+    // The ids are the checkpoint's: its embedding rows and token tables are at them. A file
+    // with the right names at other ids is not the base LLM's tokenizer.
+    tokenizer_fixture::Variant moved;
+    moved.more_special = {"<SPECIAL_12>", "<SPECIAL_20>", "<SPECIAL_21>", "<SPECIAL_22>"}; // ids 269 to 272
+    refused_with("the model's tokens at other ids", voicechat_tensors(4, 273), &moved,
+                 {"<SPECIAL_12> at id 269", "at id 12", "nvidia/NVIDIA-Nemotron-Nano-9B-v2"});
+}
+
+// A third task beside ASR and TTS: its own name, capability and engine flags.
 int main(int argc, char ** argv) {
     const fs::path dir = argc > 1 ? argv[1] : ".";
-
     // Both live modes share a URL but must never select one another's models.
     constexpr ModelCapabilities conversation{Capability::RealtimeConversation};
     static_assert(!conversation.supports(Capability::RealtimeTranscription));
@@ -210,6 +514,10 @@ int main(int argc, char ** argv) {
 
     // Nemotron, GGUF
     check_nemotron(*load_model(write_nemotron_gguf(dir), header_only));
+
+    // NemotronLabs VoiceChat, NeMo's safetensors folder; the models below must still be told from it
+    test_voicechat(dir, header_only);
+    test_voicechat_tensors(dir);
 
     // Nemotron, safetensors with transformers' config.json and processor_config.json
     const std::string nemotron_st = write_safetensors_dir(dir / "nemotron_st", R"({
