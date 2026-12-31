@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <deque>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -27,6 +28,7 @@ struct IncomingMessage {
     std::string  request_id;
     Type         type;
     StagePayload data;
+    std::map<std::string, std::string> params = {}; // NewRequest: OmniRequest::params
 };
 
 // From the terminal stage to the Coordinator: a chunk of output.

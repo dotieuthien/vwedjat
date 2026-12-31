@@ -27,7 +27,7 @@ struct StagePayload {
 };
 
 // What a client submits: the input of the entry stage, plus request parameters
-// (e.g. "voice", "language") that stages may read.
+// (e.g. "voice", "language") that the entry stage's runner gets (ModelRunner::admit).
 struct OmniRequest {
     StagePayload                       inputs;
     std::map<std::string, std::string> params;

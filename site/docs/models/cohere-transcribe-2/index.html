@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Cohere Transcribe 2 · vwedjat</title>
-  <meta name="description" content="Cohere Transcribe 2 support is coming soon to vwedjat.">
+  <title>Cohere Transcribe 2.0 · vwedjat</title>
+  <meta name="description" content="Start Cohere Transcribe 2.0 for offline speech recognition in 14 languages, from safetensors or GGUF, and size file bursts.">
   <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -20,8 +20,80 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <a href="../">All models</a>
-      <h1>Cohere Transcribe 2</h1>
-      <p class="lead">Speech recognition · Coming soon</p>
+      <h1>Cohere Transcribe 2.0</h1>
+      <p class="lead">Transcribe complete recordings in 14 languages, with punctuation. Count the files that arrive together, not connected microphones.</p>
+      <h2>Start the server</h2>
+      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
+      <h3 id="safetensors">Safetensors, BF16</h3>
+      <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0 \
+  --device CUDA0 --port 8080</code></pre>
+      <p>This is the <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0">published checkpoint</a>. For a Mac, use <code>--device MTL0</code> and fewer <a href="#configuration">slots</a>.</p>
+      <h3 id="gguf">GGUF, Q8_0</h3>
+      <p>llama.cpp's converter writes two files: the decoder, and the encoder in <code>mmproj-&lt;the same name&gt;</code>. Download <a href="https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF">both</a> into one folder and pass the decoder's.</p>
+      <pre><code class="language-bash">hf download ggml-org/cohere-transcribe-2.0-GGUF \
+  cohere-transcribe-2.0-Q8_0.gguf mmproj-cohere-transcribe-2.0-Q8_0.gguf \
+  --local-dir cohere-gguf
+vwedjat serve --model cohere-gguf/cohere-transcribe-2.0-Q8_0.gguf \
+  --device CUDA0 --port 8080</code></pre>
+      <p>Give a local path: <code>--model ggml-org/cohere-transcribe-2.0-GGUF</code> downloads only the decoder and then reports that its encoder is missing. F32, F16 and BF16 files load too.</p>
+      <h2 id="configuration">Configuration</h2>
+      <p>A request holds a decoder slot from the moment it is encoded until its transcript is complete.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Option</th><th>Default</th><th>Effect</th></tr></thead>
+        <tbody>
+          <tr><td><code>--asr.engine.max_slots</code></td><td>256 decoder slots</td><td>Each slot takes 24 MiB of device memory when the server starts, about 6 GiB for 256. With 32 slots it is under 1 GiB. The option sets the encoder's limit too, which is 1,024 otherwise.</td></tr>
+          <tr><td><code>--asr.engine.max_batch_size</code></td><td>256</td><td>Requests in one batch of a stage. The encoder splits its batch into groups of up to 32.</td></tr>
+          <tr><td><code>--max-running-requests</code></td><td>256</td><td>Requests admitted at once. Others wait for a free slot.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Recordings longer than 35 seconds are cut at quiet points, and the parts run as separate requests.</p>
+      <h2 id="sizing">CUDA burst size</h2>
+      <p>Five bursts per level, twice, on one RTX 4090 with an AMD EPYC 7551. P95 covers the full request. Peak VRAM is the higher reading across the two workloads.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Files at once</th><th>BF16, 10 s clips P95</th><th>BF16, mixed lengths P95</th><th>BF16 peak VRAM</th><th>Q8_0, 10 s clips P95</th><th>Q8_0, mixed lengths P95</th><th>Q8_0 peak VRAM</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16</th><td>193 ms</td><td>248 ms</td><td>14.7 GiB</td><td>186 ms</td><td>271 ms</td><td>12.4 GiB</td></tr>
+          <tr><th scope="row">64</th><td>462 ms</td><td>496 ms</td><td>14.9 GiB</td><td>517 ms</td><td>575 ms</td><td>12.8 GiB</td></tr>
+          <tr><th scope="row">128</th><td>852 ms</td><td>788 ms</td><td>15.1 GiB</td><td>934 ms</td><td>944 ms</td><td>13.0 GiB</td></tr>
+          <tr><th scope="row">144</th><td>944 ms</td><td>896 ms</td><td>15.1 GiB</td><td>1034 ms</td><td>1134 ms</td><td>13.1 GiB</td></tr>
+          <tr><th scope="row">160</th><td>1029 ms</td><td>977 ms</td><td>15.2 GiB</td><td>1142 ms</td><td>1191 ms</td><td>13.1 GiB</td></tr>
+          <tr><th scope="row">256</th><td>1556 ms</td><td>1416 ms</td><td>15.4 GiB</td><td>1692 ms</td><td>1680 ms</td><td>13.3 GiB</td></tr>
+        </tbody>
+      </table></div>
+      <p>For a one-second P95 target, start at 128 files. The BF16 build had the CUDA patch below, the Q8_0 build did not, so the columns do not compare the two formats. These are bursts and say nothing about continuous traffic. The test admitted 4,096 requests. <a href="../../../blog/cohere-transcribe-2/">See the full burst tests</a>.</p>
+      <h2 id="cuda-patch">The CUDA patch</h2>
+      <p>Release packages and builds from source with the <code>cuda-release</code> preset patch the ggml 1.2.0 that they fetch:</p>
+      <ul>
+        <li>Flash attention stops at the end of each sequence of a batch, and supports heads of 160 values (Ampere or newer).</li>
+        <li>A feed-forward and a convolution module of the encoder run as one group each. This needs BF16 weights and a GPU that multiplies BF16.</li>
+        <li>The encoder can ask whether the GPU has finished, without waiting.</li>
+      </ul>
+      <p>Only this model uses these operations. Without the patch, with another ggml, on an older GPU or with quantized weights, the same model code runs on what ggml has: slower, with the transcript difference below. CPU and Metal never use it. Build with <code>-DVWEDJAT_GGML_CUDA_PATCH=OFF</code> to leave it out.</p>
+      <h2 id="accuracy">Accuracy</h2>
+      <p>The checkpoint includes 28 recordings and the transcripts of the original implementation in 32-bit precision. A match is every character.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Setup</th><th>Matches</th></tr></thead>
+        <tbody>
+          <tr><td>BF16, CUDA with the patch, language given, alone and in batches of 8</td><td>28 of 28</td></tr>
+          <tr><td>BF16, Metal, the same</td><td>28 of 28</td></tr>
+          <tr><td>BF16, CUDA without the patch, the same</td><td>27 of 28 alone, 28 of 28 in batches: one Japanese transcript lacks a comma</td></tr>
+          <tr><td>BF16 and Q8_0, Metal, over HTTP with <code>language</code></td><td>28 of 28</td></tr>
+          <tr><td>The same without <code>language</code></td><td>26 of 28: an Arabic transcript has two commas more, and a Japanese one has a wrong character and lacks a comma</td></tr>
+        </tbody>
+      </table></div>
+      <h2 id="limitations">Known limitations</h2>
+      <ul>
+        <li>The transcript arrives whole. With <code>stream=true</code> the server sends one <code>transcript.text.delta</code> and then <code>transcript.text.done</code>. There is no realtime endpoint for this model.</li>
+        <li>A <code>language</code> the model does not have is not an error: the model detects the language instead.</li>
+        <li>Word timestamps and the model's clean transcript style are not available.</li>
+      </ul>
+      <h2 id="check">Check the server</h2>
+      <p>Keep the server running. In another terminal, check that the model is loaded, then send a WAV file.</p>
+      <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models
+curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F response_format=text</code></pre>
+      <p>Send <code>language</code> when you know it, as a code such as <code>ja</code> or <code>ja-JP</code>: the transcript is more accurate. Without it the model detects the language.</p>
+      <p>To measure simultaneous uploads, run the <a href="../../benchmarking/#files">burst test</a>.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

@@ -120,6 +120,10 @@ cmake --preset cpu-release &amp;&amp; cmake --build --preset cpu-release</code><
       <pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build --preset cuda-release
 ctest --preset cuda-release</code></pre>
+      <p>A CUDA build patches the ggml 1.2.0 that it fetches, with kernels that
+        <a href="../models/cohere-transcribe-2/#cuda-patch">Cohere Transcribe</a> uses. Add
+        <code>-DVWEDJAT_GGML_CUDA_PATCH=OFF</code> to build ggml as it is. Another ggml version, or a checkout given
+        with <code>-DVWEDJAT_GGML_SOURCE_DIR</code>, is never patched.</p>
       <p>Binaries go to <code>build/&lt;preset&gt;/bin/</code>. Check which devices the build sees:</p>
       <pre><code class="language-bash">build/cuda-release/bin/vwedjat devices  # CPU, CUDA0, MTL0, ...</code></pre>
 

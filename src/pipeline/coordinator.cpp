@@ -96,9 +96,8 @@ std::string Coordinator::submit(OmniRequest request, bool input_done) {
     metrics_.active.inc();
     count_input(*info, request.inputs, input_done);
 
-    // TODO: request.params for stages that read them (voice, language)
     Stage * entry = stages_.front();
-    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs)});
+    entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs), std::move(request.params)});
     if (input_done) {
         entry->submit({id, IncomingMessage::Type::StreamDone, {}});
     }

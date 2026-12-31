@@ -126,6 +126,10 @@ bool Stage::process_input_requests(std::vector<IncomingMessage> & messages) {
             waiting_queue_.push_back({rid, {}});
             w = waiting_queue_.end() - 1;
         }
+        if (msg.type == IncomingMessage::Type::NewRequest) {
+            w->second.is_new = true;
+            w->second.params = std::move(msg.params);
+        }
         w->second.data.append(std::move(msg.data));
         w->second.done = w->second.done || done;
     }
@@ -143,6 +147,7 @@ bool Stage::admit_waiting() {
         id_of_[rid]      = id;
         request_of_[id]  = rid;
         input_[id]       = std::move(w.data);
+        if (w.is_new) model_runner_->admit(scheduler_->find(id)->slot, w.params);
         scheduler_->push_input(id, input_[id].n_units(), w.done);
         waiting_queue_.pop_front();
         admitted = true;

@@ -6,7 +6,9 @@
 #include <vwedjat/proto.hpp>
 #include <vwedjat/scheduler.hpp>
 
+#include <map>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace vwedjat {
@@ -48,6 +50,12 @@ private:
 class ModelRunner {
 public:
     virtual ~ModelRunner() = default;
+
+    // Entry stage only: a new request takes `slot`, with what the client asked for
+    // (OmniRequest::params, often empty). Called on the stage's thread before the request is in
+    // a batch. A model that needs a parameter in a later stage sends it there itself. An
+    // unknown key or value is not an error; must not throw.
+    virtual void admit(int /*slot*/, const std::map<std::string, std::string> & /*params*/) {}
 
     // inputs[i] holds the batch.items[i].n_units input units (empty for Decode items).
     // An item.id that item.slot did not hold before is a new request: reset that slot's

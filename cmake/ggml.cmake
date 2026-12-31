@@ -33,10 +33,21 @@ elseif (EXISTS "${PROJECT_SOURCE_DIR}/ggml/CMakeLists.txt")
 else()
     message(STATUS "vwedjat: fetching ggml ${VWEDJAT_GGML_GIT_TAG}")
     include(FetchContent)
+    # Only the copy fetched here is patched, never a checkout of the user's; for another
+    # version of ggml the patch has to be written again.
+    set(ggml_patch "")
+    if (GGML_CUDA AND VWEDJAT_GGML_GIT_TAG STREQUAL "v1.2.0")
+        set(ggml_patch PATCH_COMMAND ${CMAKE_COMMAND}
+            -DPATCH=${PROJECT_SOURCE_DIR}/cmake/patches/ggml-cuda-v1.2.0.patch -DAPPLY=${VWEDJAT_GGML_CUDA_PATCH}
+            -P ${PROJECT_SOURCE_DIR}/cmake/apply_patch.cmake)
+    elseif (GGML_CUDA AND VWEDJAT_GGML_CUDA_PATCH)
+        message(STATUS "vwedjat: no CUDA patch for ggml ${VWEDJAT_GGML_GIT_TAG}")
+    endif()
     FetchContent_Declare(ggml
         GIT_REPOSITORY https://github.com/ggml-org/ggml.git
         GIT_TAG        ${VWEDJAT_GGML_GIT_TAG}
         GIT_SHALLOW    TRUE
+        ${ggml_patch}
         EXCLUDE_FROM_ALL)
     FetchContent_MakeAvailable(ggml)
 endif()

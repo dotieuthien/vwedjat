@@ -34,7 +34,7 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 |---|---|---|
 | [Nemotron 3.5 ASR Streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) | Streaming ASR · multilingual | [Available](https://dotieuthien.github.io/vwedjat/docs/models/nemotron/) |
 | [Zipformer](https://huggingface.co/dotieuthien/zipformer-en) | Offline ASR · English | [Available](https://dotieuthien.github.io/vwedjat/docs/models/zipformer/) |
-| Cohere Transcribe 2 | ASR | Planned |
+| [Cohere Transcribe 2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) | Offline ASR · 14 languages | [Available](https://dotieuthien.github.io/vwedjat/docs/models/cohere-transcribe-2/) |
 | CosyVoice3 | Text to speech | In development |
 | ZeroTTS | Text to speech | Planned |
 | Moshi | Full-duplex speech | Planned |
@@ -55,6 +55,12 @@ See [installation](https://dotieuthien.github.io/vwedjat/docs/installation/) for
 
 ```sh
 ./vwedjat serve --model dotieuthien/zipformer-en
+```
+
+**Or transcribe recordings in 14 languages with Cohere Transcribe**
+
+```sh
+./vwedjat serve --model CohereLabs/cohere-transcribe-2.0
 ```
 
 Open [localhost:8080](http://localhost:8080) to try the model. To transcribe a 16 kHz mono WAV
