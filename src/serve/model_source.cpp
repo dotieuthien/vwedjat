@@ -168,6 +168,16 @@ HfPlan plan_hf_download(const std::vector<HfFile> & repo_files, const ModelSourc
     }
     plan.files = matches;
     plan.load  = matches.front().path;
+    // Some GGUF models keep their encoder in mmproj-<filename> beside the
+    // decoder. Never guess a companion from another directory or quantization.
+    const std::string name = base_name(plan.load);
+    const std::string encoder = plan.load.substr(0, plan.load.size() - name.size()) + "mmproj-" + name;
+    for (const auto & f : repo_files) {
+        if (f.path == encoder) {
+            plan.files.push_back(f);
+            break;
+        }
+    }
     return plan;
 }
 

@@ -50,7 +50,7 @@ python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
 
       <h2 id="live">Streaming ASR</h2>
       <p><strong>Server</strong> · Start <a href="../models/nemotron/">Nemotron</a> with metrics so the client can check how much audio the model processed.</p>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
   --port 8080 --enable-metrics</code></pre>
       <p><strong>Client</strong> · Start with one microphone, then try 16 and 64. Each stream sends 100 ms packets at speaking speed, even while it waits for text.</p>
       <pre><code class="language-bash">python -m benchmarks --mode realtime --concurrency 1,16,64 \
@@ -132,7 +132,7 @@ python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
       <pre><code class="language-bash">python -m benchmarks --mode closed --concurrency 1,8,32</code></pre>
       <pre><code class="language-bash">python -m benchmarks --mode suite --quick</code></pre>
       <p>To time the model locally without an HTTP server, replace <code>speech.wav</code> with your own file. See <a href="../monitoring/#tracing">tracing</a> to inspect individual stages.</p>
-      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
   --streams 8 --realtime speech.wav</code></pre>
       </details>
       <p>For CPU, RAM, VRAM and GPU power, see <a href="../monitoring/#resources">measure resource use</a>. Run <code>python -m benchmarks --help</code> for all thresholds and options.</p>

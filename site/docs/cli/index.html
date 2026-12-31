@@ -33,11 +33,13 @@ vwedjat devices                          # CPU, CUDA0, MTL0, ...</code></pre>
         (<code>$HF_HUB_CACHE</code>, else <code>~/.cache/huggingface/hub</code>), the same one vLLM and the Python
         tools use. When the repo has more than one choice, pick it; the error lists what the repo has.</p>
       <pre><code class="language-bash">--model dotieuthien/zipformer-en                                    # one choice: nothing to add
---model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf  # repo has GGUF and safetensors
---model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0                # the GGUF file with this quantization
+--model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf  # the GGUF file with this quantization
+--model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors
+--model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf  # decoder and matching encoder
+--model CohereLabs/cohere-transcribe-2.0 --load-format safetensors
 --model models/nemotron.q8_0.gguf                                   # a local file</code></pre>
       <p>The <code>:QUANT</code> tag picks a GGUF file of the repo, as in vLLM and llama.cpp. It matches a whole
-        token of the file name, case ignored, so <code>:F16</code> does not pick <code>BF16</code>.</p>
+        token of the file name, case ignored, so <code>:F16</code> does not pick <code>BF16</code>. If the selected file has a matching <code>mmproj-&lt;filename&gt;</code> in the same folder, vwedjat downloads it too. See the <a href="../models/nemotron/">Nemotron</a> and <a href="../models/cohere-transcribe-2/">Cohere</a> guides for full commands.</p>
 
       <h2>Options of every command that loads a model</h2>
       <div class="table-scroll"><table>
@@ -80,7 +82,7 @@ vwedjat devices                          # CPU, CUDA0, MTL0, ...</code></pre>
       <p><code>--max-running-requests</code> admits requests into a model's pipeline; the stages run as many of
         them at once as they have slots (<code>--asr.engine.max_slots</code>), and the others wait there for one.
         The two are set apart: to run 1024 sessions at once, raise both.</p>
-      <pre><code>vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --max-running-requests 1024 \
+      <pre><code>vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf --max-running-requests 1024 \
     --asr.engine.max_slots 1024 --asr.engine.max_batch_size 64</code></pre>
 
       <h2>bench</h2>

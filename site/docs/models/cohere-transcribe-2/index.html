@@ -22,20 +22,31 @@
       <a href="../">All models</a>
       <h1>Cohere Transcribe 2.0</h1>
       <p class="lead">Transcribe complete recordings in 14 languages, with punctuation. Count the files that arrive together, not connected microphones.</p>
-      <h2>Start the server</h2>
-      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
-      <h3 id="safetensors">Safetensors, BF16</h3>
-      <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0 \
-  --device CUDA0 --port 8080</code></pre>
-      <p>This is the <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0">published checkpoint</a>. For a Mac, use <code>--device MTL0</code> and fewer <a href="#configuration">slots</a>.</p>
-      <h3 id="gguf">GGUF, Q8_0</h3>
-      <p>llama.cpp's converter writes two files: the decoder, and the encoder in <code>mmproj-&lt;the same name&gt;</code>. Download <a href="https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF">both</a> into one folder and pass the decoder's.</p>
-      <pre><code class="language-bash">hf download ggml-org/cohere-transcribe-2.0-GGUF \
-  cohere-transcribe-2.0-Q8_0.gguf mmproj-cohere-transcribe-2.0-Q8_0.gguf \
-  --local-dir cohere-gguf
-vwedjat serve --model cohere-gguf/cohere-transcribe-2.0-Q8_0.gguf \
-  --device CUDA0 --port 8080</code></pre>
-      <p>Give a local path: <code>--model ggml-org/cohere-transcribe-2.0-GGUF</code> downloads only the decoder and then reports that its encoder is missing. F32, F16 and BF16 files load too.</p>
+      <h2 id="start">Start the server</h2>
+      <p>Choose one command. The first run downloads the weights to the Hugging Face cache. Later runs reuse the files. Both formats serve the same API on <a href="http://localhost:8080/">localhost:8080</a>.</p>
+      <p><code>--model</code> picks the repository, <code>:Q8_0</code> the quantization and <code>--load-format</code> the format of the weights. <code>--device</code> is optional.</p>
+      <h3 id="gguf">GGUF (Q8_0)</h3>
+      <p>Use vwedjat v0.0.3 or later. The <a href="https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF">GGUF repository</a> contains several versions. The <code>:Q8_0</code> tag selects the 8-bit decoder and its matching audio encoder. vwedjat downloads both files.</p>
+      <pre><code class="language-bash">vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf</code></pre>
+      <p>For 16-bit weights in this format, replace <code>:Q8_0</code> with <code>:BF16</code>. The repository’s <code>Q4_K_M</code> file has no matching encoder and does not load. Local files made by llama.cpp’s converter also work in F32 and F16.</p>
+      <h3 id="safetensors">Safetensors (BF16)</h3>
+      <p>For the original 16-bit weights, use <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0">Cohere’s repository</a>.</p>
+      <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors</code></pre>
+      <h3 id="device">Choose a device</h3>
+      <p>By default, vwedjat uses the first GPU it finds and falls back to the CPU. Run <code>vwedjat devices</code> to see the names available in <a href="../../installation/">your build</a>. Append one option to either command.</p>
+      <ul>
+        <li id="cuda">NVIDIA GPU — <code>--device CUDA0</code></li>
+        <li id="metal">Apple silicon — <code>--device MTL0</code></li>
+        <li id="cpu">CPU — <code>--device CPU</code></li>
+      </ul>
+      <p>On a machine with limited memory, append <code>--asr.engine.max_slots 32</code> to reduce the memory reserved at startup. See <a href="#configuration">slot sizes</a> below.</p>
+      <h3 id="local">Use files already on disk</h3>
+      <p>Pass the GGUF file or the folder containing <code>config.json</code> and the safetensors weights. Omit <code>--load-format</code> for local paths.</p>
+      <p>Keep <code>mmproj-cohere-transcribe-2.0-Q8_0.gguf</code> beside <code>cohere-transcribe-2.0-Q8_0.gguf</code>. Pass the decoder file to <code>--model</code>.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/cohere-transcribe-2.0-Q8_0.gguf
+# Or use the safetensors folder
+vwedjat serve --model models/cohere-transcribe-2.0/</code></pre>
+      <p>Once the server starts, <a href="#check">send a WAV file</a> to check the result.</p>
       <h2 id="configuration">Configuration</h2>
       <p>A request holds a decoder slot from the moment it is encoded until its transcript is complete.</p>
       <div class="table-scroll"><table>

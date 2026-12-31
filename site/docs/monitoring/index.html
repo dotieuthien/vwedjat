@@ -24,7 +24,7 @@
 
       <h2 id="setup">See live metrics</h2>
       <p>If you already started a server with <code>--enable-metrics</code> in the <a href="../benchmarking/">benchmark guide</a>, keep it running. Otherwise start one server.</p>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
   --port 8080 --enable-metrics</code></pre>
       <p>In another terminal, check the number of available slots per stage.</p>
       <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/metrics | grep &quot;^vwedjat_stage_max_slots&quot;</code></pre>
@@ -121,7 +121,7 @@ pgrep -fl vwedjat</code></pre>
 
       <h2 id="tracing">Trace a single recording</h2>
       <p>When you know which stage to investigate, run the model locally with a short WAV file. Replace <code>speech.wav</code> with your recording.</p>
-      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
+      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
   --trace out.json speech.wav</code></pre>
       <p>Open <code>out.json</code> in <a href="https://ui.perfetto.dev">Perfetto</a>. Zoom into a long batch and inspect the steps inside it. The trace covers measured model rounds in the local process. Network delays and other clients on the running server are outside this trace.</p>
       <nav class="pager" data-docs-pager></nav>

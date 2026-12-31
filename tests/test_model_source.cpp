@@ -93,7 +93,23 @@ int main() {
     CHECK(plan_hf_download(many, {"u/m:f16", ""}).load == "Model-F16.gguf");
     CHECK(plan_hf_download(many, {"u/m:bf16", ""}).load == "Model-BF16.gguf");
     CHECK(plan_hf_download(many, {"u/m:Q4_K_M", ""}).load == "Model-Q4_K_M.gguf");
+    CHECK(plan_hf_download(many, {"u/m:Q8_0", ""}).files.size() == 1);
     CHECK(contains(error_of(many, {"u/m:q4_k", ""}), "no GGUF file for :q4_k")); // not a prefix of q4_k_m
+
+    // Cohere stores the encoder next to the decoder. Match the directory and the
+    // full name, even when another quant or a different directory comes first.
+    const std::string cohere = "ggml-org/cohere-transcribe-2.0-GGUF";
+    const std::string q8 = "cohere-transcribe-2.0-Q8_0.gguf";
+    const std::vector<HfFile> pair = {
+        {"mmproj-" + q8, 20}, {"sub/mmproj-cohere-transcribe-2.0-BF16.gguf", 30},
+        {"sub/cohere-transcribe-2.0-BF16.gguf", 3}, {"sub/mmproj-" + q8, 21}, {"sub/" + q8, 2},
+    };
+    CHECK(contains(error_of(pair, {cohere, ""}), ":QUANT"));
+    p = plan_hf_download(pair, {cohere + ":q8_0", ""});
+    CHECK(p.load == "sub/" + q8 && p.files.size() == 2);
+    CHECK(p.files[0].path == p.load && p.files[1].path == "sub/mmproj-" + q8 && p.files[1].size == 21);
+    p = plan_hf_download({{"mmproj-" + q8, 20}, {q8, 2}}, {cohere, "gguf"});
+    CHECK(p.load == q8 && p.files.size() == 2 && p.files[1].path == "mmproj-" + q8);
 
     // one quant in two files: refused, never the first one
     const std::vector<HfFile> twice = {{"a/M-Q8_0.gguf", 8}, {"b/M-Q8_0.gguf", 8}};

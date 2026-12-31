@@ -26,7 +26,7 @@
         <h1>Optimizing Cohere Transcribe 2.0 in vwedjat</h1>
         <div class="byline">
           <div><span>Author</span>vwedjat</div>
-          <div><span>Published</span>Draft</div>
+          <div><span>Published</span>Dec 31, 2026</div>
           <div><span>Reading time</span>7 min</div>
         </div>
       </header>
@@ -39,6 +39,14 @@
 <div class="table-scroll"><table><thead><tr><th>BF16 on one RTX 4090</th><th class="num">10 s clips</th><th class="num">Mixed lengths</th></tr></thead><tbody><tr><td>P95 ≤ 1 s</td><td class="num"><strong>144</strong></td><td class="num"><strong>160</strong></td></tr><tr><td>P95 ≤ 500 ms</td><td class="num"><strong>64</strong></td><td class="num"><strong>64</strong></td></tr></tbody></table></div>
 <p>Each recording gets one complete transcript. The mixed set ranges from 1.3 to 35 seconds, so a request can represent very different amounts of work.</p>
 
+<h3 id="try">Try it yourself</h3>
+<p>With <a href="../../docs/installation/">vwedjat v0.0.3</a>, choose one command. The first run downloads the weights. For GGUF, the server gets the audio encoder and decoder together.</p>
+<pre><code class="language-bash"># Safetensors (BF16)
+vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors
+
+# Or use GGUF (Q8_0)
+vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf</code></pre>
+<p>Open <a href="http://localhost:8080/">localhost:8080</a> and upload a recording. The <a href="../../docs/models/cohere-transcribe-2/">model guide</a> covers devices, memory limits and language selection.</p>
 <h2 id="challenge">2. The Serving Challenge</h2>
 <p>Cohere Transcribe 2.0 has two billion parameters and transcribes speech in 14 languages, including punctuation. We run it in vwedjat, a C++ server built on ggml <a class="cite" href="#ref-2">[2]</a>.</p>
 <p>Alone, a ten-second recording takes 58 ms, and the server transcribes 173 seconds of audio per second. At 58 ms per recording, processing 144 of them one by one would leave the last request waiting over eight seconds. To meet the <a href="../zipformer-asr-offline/">same one-second target we used for Zipformer</a>, we had to process recordings together.</p>
@@ -172,7 +180,7 @@
 <p>Build and start vwedjat in one terminal. Use a build with Cohere support and the CUDA patch enabled.</p>
 <pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build --preset cuda-release
-build/cuda-release/bin/vwedjat serve --model CohereLabs/cohere-transcribe-2.0 \
+build/cuda-release/bin/vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors \
     --served-model-name cohere --device CUDA0 --port 8090 --max-running-requests 4096 --max-queued-requests 4096 --enable-metrics</code></pre>
 <p>In another terminal, follow the <a href="../../docs/benchmarking/">benchmark setup guide</a> to install the client dependencies. Run this sweep twice to check the thresholds above.</p>
 <pre><code class="language-bash">python -m benchmarks --base-url http://127.0.0.1:8090 --model cohere \

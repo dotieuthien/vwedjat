@@ -86,7 +86,7 @@ sha256sum -c SHA256SUMS --ignore-missing    # on a Mac: shasum -a 256 -c SHA256S
       <h3>First run</h3>
       <pre><code class="language-bash">export PATH="$PWD:$PATH"     # or call ./vwedjat from the folder
 vwedjat --version
-vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0</code></pre>
+vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf</code></pre>
       <p>Models are downloaded once, to the Hugging Face cache (<code>~/.cache/huggingface/hub</code>). See the
         <a href="../models/">model guides</a> for launch commands and configuration options.</p>
 

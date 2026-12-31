@@ -45,22 +45,34 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 (CPU or CUDA). Extract the package and open a terminal in its directory.
 See [installation](https://dotieuthien.github.io/vwedjat/docs/installation/) for build instructions and CUDA dependencies.
 
+Choose one command. The first run downloads the files from Hugging Face and caches them.
+`--model` picks the repository, `:Q8_0` the quantization and `--load-format` the format of the weights.
+For local files and device options, see the model guides above.
+
 **Stream speech with Nemotron**
 
 ```sh
-./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf
+# GGUF (Q8_0)
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf
+
+# Or use safetensors (FP32)
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors
 ```
 
-**Or transcribe recordings with Zipformer**
+**Transcribe recordings with Zipformer**
 
 ```sh
 ./vwedjat serve --model dotieuthien/zipformer-en
 ```
 
-**Or transcribe recordings in 14 languages with Cohere Transcribe**
+**Transcribe recordings in 14 languages with Cohere Transcribe 2.0**
 
 ```sh
-./vwedjat serve --model CohereLabs/cohere-transcribe-2.0
+# GGUF (Q8_0). vwedjat downloads the decoder and its matching mmproj encoder.
+./vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf
+
+# Or use safetensors (BF16)
+./vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors
 ```
 
 Open [localhost:8080](http://localhost:8080) to try the model. To transcribe a 16 kHz mono WAV
@@ -69,6 +81,8 @@ file from another terminal, run the following command.
 ```sh
 curl -fsS http://localhost:8080/v1/audio/transcriptions -F file=@speech.wav
 ```
+
+For Cohere, add `-F language=en` to the curl command for English, or omit it for automatic language detection.
 
 ## Documentation
 
