@@ -312,17 +312,26 @@ public:
     // finalize = false: the last lookahead_frames() frames only look ahead.
     std::vector<float> inference(const std::vector<float> & mel, int64_t T, bool finalize);
 
-    // F0 of each frame; finalize = false: of all but the last frames, which it looks ahead to.
-    std::vector<float> f0(const std::vector<float> & mel, int64_t T, bool finalize);
-    // PCM of the first f0.size() mel frames, whose F0 is given; finalize = false: but the last
-    // conv_pre_look_right + 1 frames'.
-    std::vector<float> decode(const std::vector<float> & mel, const std::vector<float> & f0, bool finalize);
+    // F0 of each frame from frame `from` on; finalize = false: of all but the last frames,
+    // which it looks ahead to. The predictor is causal past its lookahead, so it runs over
+    // the frames from `from` and the few before them only.
+    std::vector<float> f0(const std::vector<float> & mel, int64_t T, bool finalize, int64_t from = 0);
+    // PCM of the first f0.size() mel frames, whose F0 is given, from sample `from` on;
+    // finalize = false: but the last conv_pre_look_right + 1 frames'. The network runs over
+    // the frames from `from` and the context_frames() before them; the source's phase is
+    // added up from frame 0, so the samples are those of a call over every frame.
+    std::vector<float> decode(const std::vector<float> & mel, const std::vector<float> & f0, bool finalize,
+                              int64_t from = 0);
 
     int64_t samples_per_frame() const;
     int64_t lookahead_frames() const;
+    // Frames before a sample that decode reads: the longest causal path from the PCM back
+    // through the convolutions to the mel or the source, and the STFT's and iSTFT's windows.
+    int64_t context_frames() const;
 
 private:
-    std::vector<float> source_stft(const std::vector<float> & f0) const;
+    // STFT of the source, its frames from those of mel frame `from` on: {frames, n_fft + 2}.
+    std::vector<float> source_stft(const std::vector<float> & f0, int64_t from) const;
 
     const Shared & s_;
     GraphRunner &  gr_;
@@ -332,8 +341,9 @@ private:
 // once token_hop tokens and the lookahead are there (the first hop padded so that prompt +
 // hop is whole chunks; the hop doubles up to 4 chunks, and grows by the chunks that wait
 // when tokens come faster than the flow runs), over every token so far; HiFT runs
-// over all the mel so far and the samples not given yet come out.
-// TODO: keep the flow's and HiFT's state instead of recomputing from the start (O(n^2)).
+// over the new mel and the context its convolutions read, and the samples not given yet
+// come out.
+// TODO: keep the flow's state instead of recomputing it from the start (O(n^2)).
 class Token2Wav {
 public:
     static constexpr int32_t kEndOfSpeech = -1; // closes a slot's token stream

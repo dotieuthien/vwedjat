@@ -58,7 +58,7 @@ std::vector<float> Token2Wav::push(int slot, const std::vector<int32_t> & tokens
 }
 
 // The flow over the first n_tokens tokens, its frames from token_offset on appended to the
-// mel; HiFT over the whole mel; the samples past those given.
+// mel; HiFT over the mel past the samples given and its context; those new samples.
 std::vector<float> Token2Wav::step(Slot & st, int n_tokens, bool finalize) {
     const Params & p = s_.p;
     const std::vector<int32_t> tokens(st.tokens.begin(), st.tokens.begin() + n_tokens);
@@ -71,14 +71,11 @@ std::vector<float> Token2Wav::step(Slot & st, int n_tokens, bool finalize) {
     // reference recomputes F0 in double precision to the same end)
     const int64_t frames = int64_t(st.mel.size() / p.n_mel);
     if (frames <= (finalize ? 0 : hift_.lookahead_frames())) return {};
-    std::vector<float> f0 = hift_.f0(st.mel, frames, finalize);
-    std::copy(st.f0.begin(), st.f0.begin() + std::ptrdiff_t(std::min(st.f0.size(), f0.size())), f0.begin());
-    st.f0 = f0;
-    const std::vector<float> pcm = hift_.decode(st.mel, f0, finalize);
-    if (int64_t(pcm.size()) <= st.speech_offset) return {};
-    std::vector<float> out(pcm.begin() + st.speech_offset, pcm.end());
-    st.speech_offset = int64_t(pcm.size());
-    return out;
+    const std::vector<float> f0 = hift_.f0(st.mel, frames, finalize, int64_t(st.f0.size()));
+    st.f0.insert(st.f0.end(), f0.begin(), f0.end());
+    std::vector<float> pcm = hift_.decode(st.mel, st.f0, finalize, st.speech_offset);
+    st.speech_offset += int64_t(pcm.size());
+    return pcm;
 }
 
 } // namespace vwedjat::cosyvoice_3_tts_streaming

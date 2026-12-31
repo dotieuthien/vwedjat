@@ -164,13 +164,44 @@ int64_t HiFT::lookahead_frames() const {
     return (kF0FirstKernel - 1) + int64_t(s_.p.conv_pre_look_right) + 1;
 }
 
-std::vector<float> HiFT::f0(const std::vector<float> & mel, int64_t T, bool finalize) {
+int64_t HiFT::context_frames() const {
+    const Params & p = s_.p;
+    const HiftWeights & w = s_.hift;
+    const double up = double(samples_per_frame());
+    const double source_rate = up / p.hop_len; // source STFT frames a mel frame
+    double dilations = 0;
+    for (int d : kDilations) dilations += d;
+    // a resblock: a dilated and a plain conv per dilation, k - 1 steps back each
+    auto res = [&](uint32_t k) { return double(k - 1) * (dilations + 3); };
+
+    // back from the PCM, a stage at a time: the stage's resblocks, then either the source
+    // branch, which ends there, or the upsampling into the stage before
+    double rate = up / p.hop_len, path = (kConvPostKernel - 1) / rate, longest = 0;
+    for (int i = 2; i >= 0; --i) {
+        uint32_t widest = 0;
+        for (uint32_t k : p.resblock_kernel_sizes) widest = std::max(widest, k);
+        path += res(widest) / rate;
+        const int64_t d = w.down[i], down_back = d == 1 ? w.down_w[i]->ne[0] - 1 : d - 1;
+        longest = std::max(longest, path + res(p.source_kernel_sizes[i]) / rate + double(down_back) / source_rate);
+        path += double(p.upsample_kernel_sizes[i] - 1 + (i == 2 ? 1 : 0)) / rate; // + the reflect pad
+        rate /= p.upsample_rates[i];
+    }
+    longest = std::max(longest, path); // conv_pre looks right only
+    // the source STFT's half window, the iSTFT's overlap
+    longest += double(p.n_fft / 2 + p.n_fft) / up;
+    return int64_t(std::ceil(longest)) + 1;
+}
+
+std::vector<float> HiFT::f0(const std::vector<float> & mel, int64_t T, bool finalize, int64_t from) {
     const Params & p = s_.p;
     const HiftWeights & w = s_.hift;
     const int64_t look = kF0FirstKernel - 1, n_out = finalize ? T : T - look;
+    if (n_out <= from) return {};
+    // the causal convs after the first read (kernel - 1) frames back each
+    const int64_t w0 = std::max<int64_t>(0, from - 4 * (kF0Kernel - 1)), Tw = T - w0;
 
     ggml_context * ctx = gr_.begin(0, 256);
-    ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_mel, T);
+    ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, p.n_mel, Tw);
     ggml_set_input(m);
     ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, m)); // {T, n_mel}
     // the first conv looks ahead: zeros past the end, or the real frames when more come
@@ -183,23 +214,27 @@ std::vector<float> HiFT::f0(const std::vector<float> & mel, int64_t T, bool fina
     ggml_set_output(out);
     ggml_cgraph * gf = gr_.graph(out);
     gr_.alloc(gf);
-    ggml_backend_tensor_set(m, mel.data(), 0, ggml_nbytes(m));
+    ggml_backend_tensor_set(m, mel.data() + w0 * p.n_mel, 0, ggml_nbytes(m));
     gr_.compute(gf);
-    std::vector<float> f(static_cast<size_t>(n_out));
-    ggml_backend_tensor_get(out, f.data(), 0, ggml_nbytes(out));
+    std::vector<float> f(static_cast<size_t>(n_out - from));
+    ggml_backend_tensor_get(out, f.data(), size_t(from - w0) * sizeof(float), f.size() * sizeof(float));
     return f;
 }
 
 // SourceModuleHnNSF with SineGen2 as the causal model runs it: the phase advances once a
 // frame (linear downsampling of a per-frame constant, cumulative sum, nearest upsampling),
-// harmonics merged by l_linear + tanh. Then the STFT of that source, {frames, n_fft + 2}.
-std::vector<float> HiFT::source_stft(const std::vector<float> & f0) const {
+// harmonics merged by l_linear + tanh. Then the STFT of that source.
+std::vector<float> HiFT::source_stft(const std::vector<float> & f0, int64_t from) const {
     const Params & p = s_.p;
     const HiftWeights & w = s_.hift;
     const int64_t up = samples_per_frame(), T = int64_t(f0.size()), N = T * up;
     const int nh = int(p.nb_harmonics) + 1;
+    const int nfft = int(p.n_fft), hop = int(p.hop_len), nb = nfft / 2 + 1, pad = nfft / 2;
+    // the samples the STFT frames from mel frame `from` on read; the phase before them is added
+    // up all the same
+    const int64_t n0 = std::max<int64_t>(0, from * up - pad), t0 = n0 / up;
 
-    std::vector<float> s(static_cast<size_t>(N));
+    std::vector<float> s(static_cast<size_t>(N - n0)); // s[i] is sample n0 + i
     std::vector<double> cum(static_cast<size_t>(nh), 0.0); // torch's CPU cumsum accumulates in double
     std::vector<float> sines(static_cast<size_t>(nh));
     for (int64_t t = 0; t < T; ++t) {
@@ -211,32 +246,33 @@ std::vector<float> HiFT::source_stft(const std::vector<float> & f0) const {
             const float phase = float(cum[size_t(h)]) * 2.0f * float(kPi) * float(up);
             sines[size_t(h)]  = std::sin(phase) * kSineAmp;
         }
+        if (t < t0) continue;
         const bool  voiced    = f0[size_t(t)] > kVoicedF0;
         const float noise_amp = voiced ? kNoiseStd : kSineAmp / 3.0f;
         for (int64_t k = 0; k < up; ++k) {
             const int64_t n = t * up + k;
+            if (n < n0) continue;
             float acc = w.source_b[0];
             for (int h = 0; h < nh; ++h) {
                 const float sw = (voiced ? sines[size_t(h)] : 0.0f) + noise_amp * source_noise(uint64_t(n) * uint64_t(nh) + uint64_t(h));
                 acc += w.source_w[size_t(h)] * sw;
             }
-            s[size_t(n)] = std::tanh(acc);
+            s[size_t(n - n0)] = std::tanh(acc);
         }
     }
 
     // torch.stft(center=True, pad_mode='reflect'), periodic Hann window
-    const int nfft = int(p.n_fft), hop = int(p.hop_len), nb = nfft / 2 + 1, pad = nfft / 2;
     const std::vector<float> win = hann(nfft);
-    const int64_t F = N / hop + 1;
+    const int64_t first = from * up / hop, F = N / hop + 1 - first;
     auto at = [&](int64_t i) { // reflect padding
         if (i < 0) i = -i;
         if (i >= N) i = 2 * (N - 1) - i;
-        return s[size_t(i)];
+        return s[size_t(i - n0)];
     };
     std::vector<float> out(size_t(F) * size_t(2 * nb)); // {F, 2 nb}: real bins, then imaginary
     for (int64_t f = 0; f < F; ++f) {
         double frame[64];
-        for (int k = 0; k < nfft; ++k) frame[k] = double(at(f * hop + k - pad)) * win[size_t(k)];
+        for (int k = 0; k < nfft; ++k) frame[k] = double(at((first + f) * hop + k - pad)) * win[size_t(k)];
         for (int b = 0; b < nb; ++b) {
             double re = 0, im = 0;
             for (int k = 0; k < nfft; ++k) {
@@ -256,14 +292,17 @@ std::vector<float> HiFT::inference(const std::vector<float> & mel, int64_t T, bo
     return decode(mel, f0(mel, T, finalize), finalize);
 }
 
-std::vector<float> HiFT::decode(const std::vector<float> & mel, const std::vector<float> & f, bool finalize) {
+std::vector<float> HiFT::decode(const std::vector<float> & mel, const std::vector<float> & f, bool finalize,
+                                int64_t from) {
     metrics::Span span("hift");
     const Params & p = s_.p;
     const HiftWeights & w = s_.hift;
     const int64_t pre_look = p.conv_pre_look_right, up = samples_per_frame();
-    const int64_t Tf = int64_t(f.size());                    // frames with F0: mel past it is the F0's lookahead
-    if (Tf <= (finalize ? 0 : pre_look + 1)) return {};
-    const std::vector<float> stft = source_stft(f);
+    const int64_t T = int64_t(f.size());                     // frames with F0: mel past it is the F0's lookahead
+    if (T <= (finalize ? 0 : pre_look + 1)) return {};
+    const int64_t w0 = std::max<int64_t>(0, from / up - context_frames()); // the first frame the network sees
+    const int64_t Tf = T - w0;
+    const std::vector<float> stft = source_stft(f, w0);
     const int64_t Fs = Tf * up / p.hop_len + 1;              // source STFT frames
     const int64_t Tx = finalize ? Tf : Tf - pre_look;        // frames conv_pre gives
     const int64_t Fx = Tx * up / p.hop_len + 1;              // source STFT frames used
@@ -304,7 +343,7 @@ std::vector<float> HiFT::decode(const std::vector<float> & mel, const std::vecto
     ggml_set_output(out);
     ggml_cgraph * gf = gr_.graph(out);
     gr_.alloc(gf);
-    ggml_backend_tensor_set(m, mel.data(), 0, ggml_nbytes(m)); // the first Tf frames
+    ggml_backend_tensor_set(m, mel.data() + w0 * p.n_mel, 0, ggml_nbytes(m)); // frames w0 to T
     ggml_backend_tensor_set(sx, stft.data(), 0, ggml_nbytes(sx));
     gr_.compute(gf);
     std::vector<float> spec(static_cast<size_t>(2 * nb * Fx));
@@ -335,11 +374,13 @@ std::vector<float> HiFT::decode(const std::vector<float> & mel, const std::vecto
             env[n] += double(win[size_t(k)]) * win[size_t(k)];
         }
     }
-    const int64_t pad = nfft / 2, n_out = full - 2 * pad - (finalize ? 0 : up);
-    std::vector<float> pcm(static_cast<size_t>(std::max<int64_t>(n_out, 0)));
-    for (int64_t n = 0; n < n_out; ++n) {
+    // y[i] is sample w0 * up + i - pad of the whole PCM; the samples before `from` are only
+    // the context, partly summed near y's start
+    const int64_t pad = nfft / 2, n_out = full - 2 * pad - (finalize ? 0 : up), skip = from - w0 * up;
+    std::vector<float> pcm(static_cast<size_t>(std::max<int64_t>(n_out - skip, 0)));
+    for (int64_t n = skip; n < n_out; ++n) {
         const double v = y[size_t(n + pad)] / env[size_t(n + pad)];
-        pcm[size_t(n)] = float(std::clamp(v, double(-kAudioLimit), double(kAudioLimit)));
+        pcm[size_t(n - skip)] = float(std::clamp(v, double(-kAudioLimit), double(kAudioLimit)));
     }
     return pcm;
 }

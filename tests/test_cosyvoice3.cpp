@@ -393,7 +393,29 @@ static void test_checkpoint_vocoder(const Shared & s, GraphRunner & gr) {
         f0_err  = std::max(f0_err, std::fabs(double(f0[size_t(12 * k)]) - kF0[k]) / (kF0[k] + 50.0));
     }
     // one sample per frame of F0 and mel against HiFT's PCM: 480 samples a frame
-    CHECK(hift.decode(mel, f0, true).size() == size_t(T * hift.samples_per_frame()));
+    const std::vector<float> whole = hift.decode(mel, f0, true);
+    CHECK(whole.size() == size_t(T * hift.samples_per_frame()));
+    // From a frame or a sample on, over that and its context only: the same F0 and samples
+    double window_err = 0;
+    for (int64_t from : {int64_t(40), int64_t(97)}) {
+        const std::vector<float> tail = hift.f0(mel, T, true, from);
+        CHECK(int64_t(tail.size()) == T - from);
+        for (size_t i = 0; i < tail.size(); ++i) {
+            window_err = std::max(window_err, std::fabs(double(tail[i]) - f0[size_t(from) + i]) / (f0[size_t(from) + i] + 50.0));
+        }
+        const int64_t sample = from * hift.samples_per_frame() + 123;
+        const std::vector<float> pcm = hift.decode(mel, f0, true, sample);
+        CHECK(pcm.size() == whole.size() - size_t(sample));
+        for (size_t i = 0; i < pcm.size(); ++i) window_err = std::max(window_err, std::fabs(double(pcm[i]) - whole[size_t(sample) + i]));
+    }
+    std::printf("HiFT over %lld frames of context: within %.2e of a call over every frame\n",
+                (long long)hift.context_frames(), window_err);
+    // Measured 0 on the CPU and Metal, F32 and F16 weights; 6.1e-3 on CUDA (an L4, F16 weights),
+    // whose matrix products may take other kernels for the shorter call. The farthest frames
+    // of the context weigh little: 27 frames instead of 30 move the CPU's samples by 1.5e-7,
+    // just past the bound, and 29 by nothing.
+    const bool cuda = std::string(ggml_backend_dev_name(s.device)).rfind("CUDA", 0) == 0;
+    CHECK(window_err < (cuda ? 2e-2 : 1e-7));
 
     // streaming, one token at a time as the LLM gives them
     Token2Wav t2w(s, gr);
