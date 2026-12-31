@@ -40,6 +40,7 @@ add_library(vwedjat STATIC
     models/cohere_transcribe_2/fbank.cpp
     models/cohere_transcribe_2/encoder.cpp
     models/cohere_transcribe_2/decoder.cpp
+    models/cohere_transcribe_2/slots.cpp
     models/cohere_transcribe_2/tokenizer.cpp
 
     models/cosyvoice_3_tts_streaming/cosyvoice_3_tts_streaming.cpp

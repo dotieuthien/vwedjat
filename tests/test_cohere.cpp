@@ -23,6 +23,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +37,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace vwedjat;
@@ -192,7 +194,7 @@ static std::vector<float> sound(size_t n, unsigned seed) {
 
 // Against the feature extractor of Transformers 5.27.1 on the same samples: half digital
 // silence, where the features are those of the dither.
-static void test_fbank() {
+static void test_fbank(const fs::path & tiny) {
     ct::Params p;
     p.n_mels     = 128;
     p.n_fft      = 512;
@@ -200,25 +202,45 @@ static void test_fbank() {
     p.hop_length = 160;
     p.preemph    = 0.97f;
     p.dither     = 1e-5f;
-    const ct::Fbank fbank(p);
+    auto ml = ModelLoader::open(tiny.string()); // only to put the two matrices on the device
+    const ct::FbankWeights w = ct::FbankWeights::declare(*ml, p);
+    ml->ignore_prefix("");
+    const auto weights = ml->load(find_device("CPU"));
+    GraphRunner gr(weights->device());
+    const auto features = [&](const std::vector<const std::vector<float> *> & pcm) {
+        std::vector<int64_t> n;
+        for (const auto * x : pcm) n.push_back(p.mel_frames(int64_t(x->size())));
+        ggml_context * ctx = gr.begin();
+        ct::GraphInputs in;
+        ggml_tensor * out = ct::log_mel(ctx, p, w, in, pcm, n);
+        ggml_set_output(out);
+        ggml_cgraph * gf = gr.graph(out);
+        gr.alloc(gf);
+        in.upload();
+        gr.compute(gf);
+        std::vector<float> f(size_t(ggml_nelements(out)));
+        ggml_backend_tensor_get(out, f.data(), 0, ggml_nbytes(out));
+        return f;
+    };
     std::vector<float> x(1610, 0.0f); // not a multiple of 16: the noise of the end is drawn twice
     for (int i = 800; i < 1610; ++i) x[size_t(i)] = float((i * 37) % 64 - 32) / 128.0f;
-    const std::vector<float> f = fbank.compute(x);
+    const std::vector<float> f = features({&x});
     CHECK(f.size() == 10 * 128); // whole hops only
     const struct { int t; float v[4]; } want[] = {{0, {-0.98618f, -1.03309f, -1.07742f, -1.13211f}},
                                                   {4, {-0.786804f, -0.5508f, -0.306029f, 0.120634f}},
                                                   {9, {0.855647f, 0.979688f, 0.940984f, 0.861518f}}};
     const int bins[4] = {0, 31, 64, 127};
-    for (const auto & w : want) {
+    for (const auto & at : want) {
         for (int k = 0; k < 4; ++k) {
-            const float got = f[size_t(w.t * 128 + bins[k])];
-            if (std::fabs(got - w.v[k]) > 1e-4f) std::fprintf(stderr, "frame %d bin %d: %f, expected %f\n", w.t, bins[k], double(got), double(w.v[k]));
-            CHECK(std::fabs(got - w.v[k]) <= 1e-4f);
+            const float got = f[size_t(at.t * 128 + bins[k])];
+            if (std::fabs(got - at.v[k]) > 2e-4f) std::fprintf(stderr, "frame %d bin %d: %f, expected %f\n", at.t, bins[k], double(got), double(at.v[k]));
+            CHECK(std::fabs(got - at.v[k]) <= 2e-4f);
         }
     }
-    CHECK(fbank.compute({}).empty());
-    CHECK(fbank.compute(std::vector<float>(319)).empty()); // one frame has no variance
-    CHECK(fbank.compute(std::vector<float>(320)).size() == 2 * 128);
+    // next to a longer one: the same, and zeros past its end
+    const std::vector<float> longer = sound(3300, 5), both = features({&x, &longer});
+    CHECK(both.size() == 2 * 20 * 128);
+    for (size_t i = 0; i < 20 * 128; ++i) CHECK(std::fabs(both[i] - (i < f.size() ? f[i] : 0.0f)) <= 1e-5f);
 }
 
 static void test_text() {
@@ -240,6 +262,56 @@ static void test_text() {
     CHECK(d.add(s, 1) == "Xin" && d.add(s, 4).empty() && d.add(s, 5).empty()); // held until the character is whole
     CHECK(d.add(s, 6).empty() && d.add(s, 8) == "\xE1\xBB\x87,");
     CHECK(throws([&] { d.add(s, 9); }, "outside the vocabulary"));
+}
+
+// Who owns a slot, when requests end, are cancelled between the stages, or all vanish at once
+static void test_slots() {
+    ct::SlotLedger slots(3);
+    CHECK(slots.available() == 3);
+    const auto a = slots.reserve(2);
+    CHECK(a[0].slot == 0 && a[1].slot == 1 && slots.available() == 1);
+    CHECK(throws([&] { slots.reserve(2); }, "1 are free"));
+    slots.submitted(a[0].id, 7);
+    slots.submitted(a[1].id, 8);
+    { // the first was cancelled on its way: the claim of the second gives it back
+        const auto lease = slots.claim(a[1].id);
+        CHECK(lease.part == 8 && lease.slot == 1 && slots.available() == 2);
+        CHECK(throws([&] { slots.claim(a[0].id); }, "out of order"));
+        CHECK(throws([&] { slots.claim(a[1].id); }, "or twice"));
+        slots.release(lease);
+    }
+    CHECK(slots.available() == 3);
+
+    slots.drop(slots.reserve(2)); // an encoder that fails
+    CHECK(slots.available() == 3);
+
+    { // no slot is free and nobody comes to claim one: a ticket gives back the unclaimed, and only those
+        const auto c = slots.reserve(3);
+        const auto claimed = slots.claim(c[0].id);
+        CHECK(slots.available() == 0);
+        const auto lost = slots.ticket(); // cancelled too: it holds nothing
+        auto t = slots.ticket();
+        CHECK(t.slot < 0 && t.id > lost.id);
+        t = slots.claim(t.id);
+        CHECK(slots.available() == 1); // two are free, one is for the ticket
+        CHECK(slots.seat(t) && t.slot == 1 && slots.available() == 1);
+        slots.release(t);
+        slots.release(claimed);
+        CHECK(slots.available() == 3);
+    }
+    { // all slots are in use: a ticket waits, and the next free one is not the encoder's
+        const auto c = slots.reserve(3);
+        auto t = slots.ticket();
+        std::vector<ct::SlotLedger::Lease> claimed;
+        for (const auto & l : c) claimed.push_back(slots.claim(l.id));
+        t = slots.claim(t.id);
+        CHECK(!slots.seat(t) && slots.available() == 0);
+        slots.release(claimed[2]);
+        CHECK(slots.available() == 0 && throws([&] { slots.reserve(1); }, "0 are free"));
+        CHECK(slots.seat(t) && t.slot == 2);
+        slots.release(claimed[0]);
+        CHECK(slots.available() == 1);
+    }
 }
 
 //
@@ -264,6 +336,7 @@ static std::string transcript(Client & client, const std::string & id, std::stri
         text += item.data.text;
         if (!item.error.empty()) {
             if (error) *error = item.error;
+            else std::fprintf(stderr, "request failed: %s\n", item.error.c_str());
             return text;
         }
         if (item.done) return text;
@@ -279,26 +352,50 @@ static std::string submit(Client & client, const std::vector<float> & pcm) {
     return id;
 }
 
-// The decoder stage by hand, as Stage runs it: which requests a step takes is then known.
-class DecoderStage {
+// The two stages by hand, as Stage runs them: which requests a step takes is then known.
+class Stages {
 public:
-    DecoderStage(const Model & model, int max_slots, int max_batch) {
-        StageConfig stage = model.pipeline_config().stages[1];
-        stage.params.max_slots      = max_slots;
-        stage.params.max_batch_size = max_batch;
-        scheduler_ = stage_scheduler(model, stage);
-        runner_    = model.create_model_runner(stage);
-        max_batch_ = max_batch;
+    Stages(const Model & model, int max_slots, int max_batch) : max_batch_(max_batch) {
+        std::vector<StageConfig> stages = model.pipeline_config().stages;
+        stages[1].params.max_slots      = max_slots;
+        stages[1].params.max_batch_size = max_batch;
+        encoder_   = model.create_model_runner(stages[0]);
+        gate_      = stage_scheduler(model, stages[0]);
+        runner_    = model.create_model_runner(stages[1]);
+        scheduler_ = stage_scheduler(model, stages[1]);
     }
-    // -> the request, or -1 when every slot is taken
-    RequestId add(const std::vector<float> & enc, bool close = true) {
+    // whether the encoder's scheduler lets a request through
+    bool open() {
+        const RequestId id = gate_->submit();
+        CHECK(gate_->push_input(id, 16000, true));
+        ScheduleBatch batch;
+        const bool ran = gate_->next_batch(batch);
+        gate_->commit(batch);
+        gate_->cancel(id);
+        return ran;
+    }
+    std::vector<StagePayload> encode(const std::vector<std::vector<float>> & pcm) {
+        ScheduleBatch batch;
+        std::vector<StagePayload> in;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            batch.items.push_back({RequestId(i), int(i), Phase::Prefill, 0, int64_t(pcm[i].size())});
+            in.emplace_back();
+            in.back().pcm = pcm[i];
+        }
+        std::vector<StagePayload> out;
+        for (ModelRunnerOutput & o : encoder_->run_batch(batch, in)) out.push_back(std::move(o.data));
+        return out;
+    }
+    RequestId add(StagePayload encoded, bool close = true) {
         const RequestId id = scheduler_->submit();
-        if (id < 0) return id;
-        input_[id].features = enc;
-        slot_of[id]         = scheduler_->find(id)->slot;
-        CHECK(scheduler_->push_input(id, int64_t(enc.size()), close));
+        CHECK(id >= 0);
+        const int64_t n = encoded.n_units();
+        input_[id]  = std::move(encoded);
+        slot_of[id] = scheduler_->find(id)->slot;
+        CHECK(scheduler_->push_input(id, n, close));
         return id;
     }
+    RequestId add(const std::vector<float> & pcm) { return add(std::move(encode({pcm})[0])); }
     void close(RequestId id) { CHECK(scheduler_->push_input(id, 0, true)); }
     void cancel(RequestId id) { CHECK(scheduler_->cancel(id)); }
     // one batch; false when nothing is ready
@@ -312,7 +409,7 @@ public:
             const bool prefill = item.phase == Phase::Prefill;
             (prefill ? prefills : decodes)++;
             inputs.push_back(prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
-            if (prefill) CHECK(input_[item.id].empty()); // all the frames at once
+            if (prefill) CHECK(input_[item.id].empty()); // the lease at once
         }
         const std::vector<ModelRunnerOutput> out = runner_->run_batch(batch, inputs);
         CHECK(out.size() == batch.items.size());
@@ -334,10 +431,10 @@ public:
     std::set<RequestId>              done;
 
 private:
-    std::unique_ptr<Scheduler>        scheduler_;
-    std::unique_ptr<ModelRunner>      runner_;
+    int                               max_batch_;
+    std::unique_ptr<ModelRunner>      encoder_, runner_;
+    std::unique_ptr<Scheduler>        gate_, scheduler_;
     std::map<RequestId, StagePayload> input_;
-    int                               max_batch_ = 0;
 };
 
 // What the model declares, and how its encoder groups requests
@@ -354,8 +451,8 @@ static void test_pipeline(const Model & model) {
     stage.params.max_batch_size  = 4;
     stage.params.max_batch_units = 100000;
     const auto sched = stage_scheduler(model, stage);
-    // 0: the oldest; 4 and 1: the closest in length; 2: longer than the model takes
-    for (int64_t n : {30000, 20000, 64001, 1000, 32000}) CHECK(sched->push_input(sched->submit(), n, true));
+    // in arrival order; 3 is longer than the model takes
+    for (int64_t n : {30000, 20000, 32000, 64001, 1000, 32000}) CHECK(sched->push_input(sched->submit(), n, true));
     const auto next = [&] {
         std::vector<RequestId> ids;
         ScheduleBatch batch;
@@ -366,9 +463,9 @@ static void test_pipeline(const Model & model) {
         return ids;
     };
     using Ids = std::vector<RequestId>;
-    CHECK(next() == (Ids{0, 4, 1})); // 3 x 32000 fit the padded budget, 4 do not
-    CHECK(next() == (Ids{2}));       // alone: it will fail
-    CHECK(next() == (Ids{3}));
+    CHECK(next() == (Ids{0, 1, 2})); // 3 x 32000 fit the padded budget
+    CHECK(next() == (Ids{3}));       // alone: it will fail
+    CHECK(next() == (Ids{4, 5}));
     CHECK(next().empty());
 }
 
@@ -391,35 +488,60 @@ static void test_tiny(const fs::path & dir) {
     CHECK(ct::prompt(s, "") == (std::vector<int32_t>{kStart, 7, 4, 5, 6, 8}));
     CHECK(ct::prompt(s, "en").back() == 9 && ct::prompt(s, "vi").back() == 10);
     CHECK(throws([&] { ct::prompt(s, "fr"); }, "language 'fr' is not supported; the model takes en, vi"));
-    std::vector<std::vector<float>> enc(pcm.size());
-    {
-        const ct::Fbank fbank(s.p);
-        GraphRunner gr(s.device);
-        ct::Encoder encoder(s, gr);
-        std::vector<std::vector<float>> feats, out;
-        for (size_t i = 0; i < pcm.size(); ++i) {
-            feats.push_back(fbank.compute(pcm[i]));
-            encoder.forward({feats[i]}, out);
-            enc[i] = out[0];
-            CHECK(int64_t(enc[i].size()) == ct::Params::encoder_frames(lengths[i] / 160) * 32);
+    // utterance i in slot i, or the slots given; -> the projected frames of each
+    const auto encode = [&](ct::Encoder & encoder, const ct::EncodedFrames & to, const std::vector<size_t> & which, std::vector<int> slots) {
+        std::vector<const std::vector<float> *> in;
+        for (const size_t i : which) in.push_back(&pcm[i]);
+        ct::Trace trace;
+        encoder.trace = &trace;
+        encoder.wait(encoder.submit(in, slots, to));
+        const std::vector<float> & all = trace.at("projected");
+        std::vector<std::vector<float>> out;
+        size_t at = 0;
+        for (const size_t i : which) {
+            const size_t n = size_t(ct::Params::encoder_frames(lengths[i] / 160)) * 32;
+            CHECK(at + n <= all.size());
+            out.emplace_back(all.begin() + int64_t(at), all.begin() + int64_t(at + n));
+            at += n;
         }
-        feats.push_back({}); // too short to have features: no frames, and no harm to the rest
-        encoder.forward(feats, out);
-        CHECK(out.size() == 13 && out[12].empty());
+        CHECK(at == all.size());
+        return out;
+    };
+    const auto frames = [&](size_t i) { return ct::Params::encoder_frames(lengths[i] / 160); };
+    {
+        const ct::EncodedFrames to(s.p, s.device, 12);
+        ct::Encoder encoder(s);
+        std::vector<size_t> all;
+        std::vector<int>    slots;
+        std::vector<std::vector<float>> enc;
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            enc.push_back(encode(encoder, to, {i}, {int(i)})[0]);
+            all.push_back(i);
+            slots.push_back(int(i));
+        }
+        const std::vector<std::vector<float>> out = encode(encoder, to, all, slots);
         double worst = 0;
         for (size_t i = 0; i < pcm.size(); ++i) {
-            CHECK(out[i].size() == enc[i].size());
             for (size_t j = 0; j < enc[i].size(); ++j) worst = std::max(worst, double(std::fabs(out[i][j] - enc[i][j])));
         }
         std::printf("tiny encoder: 12 requests in a batch are within %.1e of alone\n", worst);
         CHECK(worst < 1e-4);
+        CHECK(throws([&] { encoder.submit({&pcm[0]}, {0, 1}, to); }, "1 utterances and 2 slots"));
+        const std::vector<float> short_one(319); // one frame has no variance
+        CHECK(throws([&] { encoder.submit({&short_one}, {0}, to); }, "has no features"));
     }
     {
         // the K/V cache: a prompt at once gives the logits of its tokens one by one, also in
         // a slot that held a longer request, and next to one at another position
         GraphRunner gr(s.device);
-        ct::Decoder decoder(s, gr, 3);
-        const auto frames = [&](size_t i) { return int(enc[i].size() / 32); };
+        ct::CohereDecoderKVCachePool kv(s.p, s.device, 3);
+        const ct::EncodedFrames to(s.p, s.device, 3);
+        ct::Encoder encoder(s);
+        ct::Decoder decoder(s, gr, kv);
+        const auto begin = [&](int slot, size_t i) {
+            encode(encoder, to, {i}, {slot});
+            decoder.begin({{slot, frames(i)}}, to);
+        };
         const auto near = [](const float * a, const float * b) {
             for (int v = 0; v < kVocab; ++v) {
                 if (std::fabs(a[v] - b[v]) > 1e-3f) return false;
@@ -427,30 +549,45 @@ static void test_tiny(const fs::path & dir) {
             return true;
         };
         std::vector<float> whole, step, both;
-        decoder.begin({{2, enc[4].data(), frames(4)}});
+        begin(2, 4);
         decoder.forward({2}, {{40, 7, 20, 21, 22, 23, 24, 25, 26}}, &step);
-        decoder.begin({{2, enc[1].data(), frames(1)}, {0, enc[2].data(), frames(2)}});
+        begin(2, 1);
+        begin(0, 2);
         CHECK(decoder.n_past(2) == 0);
         decoder.forward({2}, {{40, 30, 31, 32}}, &whole);
-        decoder.begin({{1, enc[1].data(), frames(1)}});
+        begin(1, 1);
         for (int32_t t : {40, 30, 31}) decoder.forward({1}, {{t}}, &step);
         const std::vector<int32_t> best = decoder.forward({0, 1}, {{40}, {32}}, &both);
         for (size_t b = 0; b < 2; ++b) CHECK(best[b] == int32_t(std::max_element(&both[b * kVocab], &both[b * kVocab] + kVocab) - &both[b * kVocab]));
         CHECK(decoder.n_past(1) == 4 && decoder.n_past(0) == 1);
         CHECK(near(whole.data(), both.data() + kVocab));
-        decoder.begin({{2, enc[2].data(), frames(2)}});
+        begin(2, 2);
         decoder.forward({2}, {{40}}, &step);
         CHECK(near(step.data(), both.data()));
-        // only the request's own frames are attended to: one frame, or five times the same
-        std::vector<float> same;
-        for (int k = 0; k < 5; ++k) same.insert(same.end(), enc[0].begin(), enc[0].begin() + 32);
-        decoder.begin({{0, same.data(), 1}, {1, same.data(), 5}});
-        decoder.forward({0, 1}, {{40, 20}, {40, 20}}, &both);
-        CHECK(near(both.data(), both.data() + kVocab));
+        // a slot full of NaN, past what a request writes too: nothing of it reaches the next one
+        for (const int group : {kv.kSelf, kv.kCross}) {
+            for (int l = 0; l < 2; ++l) {
+                for (ggml_tensor * t : {kv.state(group, l).k, kv.state(group, l).v}) {
+                    const std::vector<ggml_fp16_t> bad(t->nb[3] / 2, ggml_fp32_to_fp16(NAN));
+                    ggml_backend_tensor_set(t, bad.data(), 2 * t->nb[3], t->nb[3]);
+                }
+            }
+        }
+        begin(2, 2);
+        for (int group : {kv.kSelf, kv.kCross}) {
+            ggml_tensor * t = kv.state(group, 1).v;
+            std::vector<ggml_fp16_t> now(t->nb[3] / 2);
+            ggml_backend_tensor_get(t, now.data(), 2 * t->nb[3], t->nb[3]);
+            for (const ggml_fp16_t v : now) CHECK(std::isfinite(ggml_fp16_to_fp32(v)));
+        }
+        decoder.forward({2}, {{40}}, &step);
+        for (int v = 0; v < kVocab; ++v) CHECK(std::isfinite(step[size_t(v)]));
+        CHECK(near(step.data(), both.data()));
         CHECK(throws([&] { decoder.forward({1, 1}, {{1}, {1}}, &step); }, "in the batch twice"));
-        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(128, 1)}, &step); }, "cannot take"));
-        const std::vector<float> too_long(size_t(s.p.max_encoder_frames() + 1) * 32);
-        CHECK(throws([&] { decoder.begin({{0, too_long.data(), int(too_long.size() / 32)}}); }, "encoder frames"));
+        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(size_t(kv.capacity(kv.kSelf)), 1)}, &step); }, "cannot take"));
+        decoder.end(0);
+        CHECK(throws([&] { decoder.forward({0}, {{40}}, &step); }, "has no source"));
+        CHECK(throws([&] { decoder.begin({{0, s.p.max_encoder_frames() + 1}}, to); }, "encoder frames"));
     }
 
     // each request alone, through the whole pipeline
@@ -497,9 +634,42 @@ static void test_tiny(const fs::path & dir) {
         for (size_t i = 0; i < ids.size(); ++i) CHECK(transcript(client, ids[i]) == alone[i]);
     }
 
+    // Two pipelines on one model, each with its own slots; requests given up at every stage of
+    // their way, all of them at the end; then the rest as if nothing had been there.
+    {
+        TaskEngineArgs args;
+        args.asr.max_slots = 3;
+        PipelineRunner one(*model, args), two(*model, args);
+        one.start();
+        two.start();
+        Client c1(one), c2(two);
+        for (int round = 0; round < 6; ++round) {
+            std::vector<std::string> gone, kept;
+            for (size_t i = 0; i < pcm.size(); ++i) (round < 4 && i % 2 ? kept : gone).push_back(submit(c1, pcm[i]));
+            const std::string other = submit(c2, pcm[size_t(round)]);
+            std::this_thread::sleep_for(std::chrono::milliseconds(round * 7));
+            for (const std::string & id : gone) c1.abort(id);
+            for (size_t k = 0; k < kept.size(); ++k) CHECK(transcript(c1, kept[k]) == alone[2 * k + 1]);
+            CHECK(transcript(c2, other) == alone[size_t(round)]);
+        }
+        for (size_t i = 0; i < pcm.size(); ++i) CHECK(transcript(c1, submit(c1, pcm[i])) == alone[i]);
+    }
+
+    // a pipeline that stops with requests in every stage
+    for (int k = 0; k < 4; ++k) {
+        TaskEngineArgs args;
+        args.asr.max_slots = 2;
+        PipelineRunner runner(*model, args);
+        runner.start();
+        Client client(runner);
+        for (const std::vector<float> & p : pcm) submit(client, p);
+        std::this_thread::sleep_for(std::chrono::milliseconds(k * 15));
+        runner.stop();
+    }
+
     // requests that join while others decode
     {
-        DecoderStage stage(*model, /*max_slots=*/ 4, /*max_batch=*/ 3);
+        Stages stage(*model, /*max_slots=*/ 4, /*max_batch=*/ 3);
         std::deque<size_t> waiting;
         std::map<RequestId, size_t> which;
         for (size_t i = 0; i < pcm.size(); ++i) waiting.push_back(i);
@@ -507,13 +677,11 @@ static void test_tiny(const fs::path & dir) {
         int mixed = 0, steps = 0;
         size_t most = 0;
         for (;; ++steps) {
-            if (steps % 2 == 0 && !waiting.empty()) { // one more every other step
-                const RequestId id = stage.add(enc[waiting.front()]);
-                if (id >= 0) {
-                    which[id] = waiting.front();
-                    slots.insert(stage.slot_of[id]);
-                    waiting.pop_front();
-                }
+            if (steps % 2 == 0 && !waiting.empty() && stage.n_active() < 4) { // one more every other step
+                const RequestId id = stage.add(pcm[waiting.front()]);
+                which[id] = waiting.front();
+                slots.insert(stage.slot_of[id]);
+                waiting.pop_front();
             }
             most = std::max(most, size_t(stage.n_active()));
             const bool ran = stage.step();
@@ -528,26 +696,69 @@ static void test_tiny(const fs::path & dir) {
 
     // a cancelled request frees its slot, and leaves nothing to the next one there
     {
-        DecoderStage stage(*model, 1, 1);
-        const RequestId first = stage.add(enc[4]);
+        Stages stage(*model, 2, 2);
+        const RequestId first = stage.add(pcm[4]), other = stage.add(pcm[0]);
         for (int k = 0; k < 4; ++k) CHECK(stage.step());
-        CHECK(stage.add(enc[1]) < 0);
+        CHECK(!stage.open()); // the encoder waits for a slot
         stage.cancel(first);
-        const RequestId second = stage.add(enc[1]);
-        CHECK(second >= 0 && stage.slot_of[second] == stage.slot_of[first]);
+        CHECK(stage.step() && stage.open()); // a step without it
+        const RequestId second = stage.add(pcm[1]);
+        CHECK(stage.slot_of[second] == stage.slot_of[first]);
         while (stage.step()) {}
-        CHECK(stage.text[second] == alone[1] && stage.n_active() == 0);
+        CHECK(stage.text[second] == alone[1] && stage.text[other] == alone[0] && stage.n_active() == 0);
     }
 
-    // The frames come before the message that closes the input: the request waits for it, and
+    // cancelled between the stages: the next request that arrives gives its slot back
+    {
+        Stages stage(*model, 2, 2);
+        std::vector<StagePayload> encoded = stage.encode({pcm[4], pcm[1]});
+        CHECK(!stage.open());
+        const RequestId id = stage.add(std::move(encoded[1]));
+        CHECK(stage.step() && stage.open());
+        while (stage.step()) {}
+        CHECK(stage.text[id] == alone[1]);
+    }
+
+    // all cancelled at once: no step ever comes to notice, the next request brings a ticket
+    {
+        Stages stage(*model, 2, 2);
+        std::vector<StagePayload> encoded = stage.encode({pcm[4], pcm[2]});
+        const RequestId running = stage.add(std::move(encoded[0]));
+        CHECK(stage.step() && stage.step());
+        stage.cancel(running);
+        CHECK(!stage.step() && !stage.open());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        CHECK(stage.open() && !stage.open());
+        const RequestId next = stage.add(pcm[1]);
+        while (stage.step()) {}
+        CHECK(stage.text[next] == alone[1] && stage.open());
+    }
+
+    // a decoder that only stood still for as long: nobody loses a slot, the ticket waits its turn
+    {
+        Stages stage(*model, 2, 3);
+        std::vector<RequestId> ids;
+        for (StagePayload & p : stage.encode({pcm[4], pcm[2]})) ids.push_back(stage.add(std::move(p)));
+        CHECK(stage.step() && !stage.open());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+        CHECK(stage.open());
+        std::vector<StagePayload> third = stage.encode({pcm[1]});
+        CHECK(!third[0].features.empty());
+        while (stage.done.empty()) CHECK(stage.step()); // the stage holds two requests
+        ids.push_back(stage.add(std::move(third[0])));
+        while (stage.step()) {}
+        CHECK(stage.text[ids[0]] == alone[4] && stage.text[ids[1]] == alone[2] && stage.text[ids[2]] == alone[1]);
+    }
+
+    // The lease comes before the message that closes the input: the request waits for it, and
     // ends once. One without frames ends without text.
     {
-        DecoderStage stage(*model, 2, 2);
-        const RequestId id = stage.add(enc[0], /*close=*/ false);
+        Stages stage(*model, 2, 2);
+        const RequestId id = stage.add(std::move(stage.encode({pcm[0]})[0]), /*close=*/ false);
         CHECK(stage.step() && stage.prefills == 1);
         CHECK(!stage.step() && stage.n_active() == 1);
         stage.close(id);
-        const RequestId none = stage.add({});
+        const RequestId none = stage.add(std::vector<float>(100));
         while (stage.step()) {}
         CHECK(stage.text[id] == alone[0] && stage.text[none].empty() && stage.done.size() == 2);
     }
@@ -593,25 +804,26 @@ static void test_real(const std::string & path, const std::string & device) {
         ct::Shared s;
         std::unique_ptr<Weights> weights;
         ct::load(*ml, dev, s, weights);
-        const ct::Fbank fbank(s.p);
-        GraphRunner enc_graphs(dev), dec_graphs(dev);
-        ct::Encoder encoder(s, enc_graphs);
-        ct::Decoder decoder(s, dec_graphs, 8);
+        GraphRunner graphs(dev);
+        ct::CohereDecoderKVCachePool kv(s.p, dev, 8);
+        const ct::EncodedFrames to(s.p, dev, 8);
+        ct::Encoder encoder(s);
+        ct::Decoder decoder(s, graphs, kv);
         for (const size_t batch : {size_t(1), size_t(8)}) {
             for (size_t first = 0; first < pcm.size(); first += batch) {
                 const size_t n = std::min(batch, pcm.size() - first);
-                std::vector<std::vector<float>> feats, enc;
-                for (size_t k = 0; k < n; ++k) feats.push_back(fbank.compute(pcm[first + k]));
-                encoder.forward(feats, enc);
-                std::vector<ct::Decoder::Source> sources;
+                std::vector<const std::vector<float> *> in;
                 std::vector<int> slots;
                 std::vector<std::vector<int32_t>> tokens;
                 for (size_t k = 0; k < n; ++k) {
-                    sources.push_back({int(k), enc[k].data(), int(enc[k].size() / s.p.dec_embd)});
+                    in.push_back(&pcm[first + k]);
                     slots.push_back(int(k));
                     tokens.push_back(ct::prompt(s, langs[first + k]));
                 }
-                decoder.begin(sources);
+                encoder.wait(encoder.submit(in, slots, to));
+                std::vector<ct::Decoder::Source> sources;
+                for (size_t k = 0; k < n; ++k) sources.push_back({int(k), ct::Params::encoder_frames(s.p.mel_frames(int64_t(in[k]->size())))});
+                decoder.begin(sources, to);
                 Texts text(n);
                 std::vector<ct::Detokenizer> detok(n);
                 while (!slots.empty()) {
@@ -657,9 +869,11 @@ static void test_real(const std::string & path, const std::string & device) {
 #endif
 
 int main(int argc, char ** argv) {
-    test_fbank();
+    const fs::path dir = fs::path(argc > 1 ? argv[1] : ".") / "cohere";
     test_text();
-    test_tiny(fs::path(argc > 1 ? argv[1] : ".") / "cohere");
+    test_slots();
+    test_tiny(dir);
+    test_fbank(dir / "tiny");
     const char * path = std::getenv("VWEDJAT_TEST_COHERE");
     const char * name = std::getenv("VWEDJAT_TEST_DEVICE");
     const std::string device = name ? name : "";

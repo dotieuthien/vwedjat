@@ -73,16 +73,6 @@ std::vector<KVGroupConfig> histories(const Params & p) {
 
 } // namespace
 
-ggml_tensor * LayerRows::get(ggml_tensor * t, uint32_t layer) {
-    views_.push_back(ggml_view_1d(ctx_, t, t->ne[0], size_t(layer) * t->nb[1]));
-    return views_.back();
-}
-
-void LayerRows::expand(ggml_cgraph * gf, const std::vector<ggml_tensor *> & outputs) const {
-    for (ggml_tensor * t : views_) ggml_build_forward_expand(gf, t);
-    for (ggml_tensor * t : outputs) ggml_build_forward_expand(gf, t);
-}
-
 DecoderWeights DecoderWeights::declare(ModelLoader & ml, const Params & p) {
     DecoderWeights w;
     const std::string pre = "transf_decoder._decoder.";
@@ -126,69 +116,86 @@ DecoderWeights DecoderWeights::declare(ModelLoader & ml, const Params & p) {
 CohereDecoderKVCachePool::CohereDecoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots)
     : KVCachePool("cohere-transcribe-2 decoder", device, max_slots, /*padding_slots =*/ 1, histories(p)) {}
 
-Decoder::Decoder(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_(gr), kv_(s.p, s.device, max_slots), graphs_(kMaxGraphs) {}
+Decoder::Decoder(const Shared & s, GraphRunner & gr, CohereDecoderKVCachePool & kv) : s_(s), gr_(gr), kv_(kv), lengths_(size_t(kv.max_slots())), graphs_(kMaxGraphs) {}
 
-void Decoder::begin(const std::vector<Source> & sources) {
+void Decoder::end(int slot) { lengths_.at(size_t(slot)) = Length{}; }
+
+void Decoder::set_rows(const KVWriteRows & rows, const std::vector<int> & slots, const std::vector<int64_t> & first) const {
+    const bool    self   = rows.group == kv_.kSelf;
+    const int64_t H      = self ? s_.p.dec_kv_heads : s_.p.dec_heads, block = self ? 1 : CohereDecoderKVCachePool::kCrossBlock;
+    const int64_t blocks = kv_.capacity(rows.group) / block; // of a head
+    std::vector<int32_t> ids;
+    for (size_t b = 0; b < slots.size(); ++b) {
+        for (int64_t i = 0; i < rows.n_positions / block; ++i) {
+            for (int64_t h = 0; h < H; ++h) ids.push_back(int32_t((slots[b] * H + h) * blocks + first[b] / block + i));
+        }
+    }
+    ggml_backend_tensor_set(rows.k, ids.data(), 0, ggml_nbytes(rows.k)); // rows.v is the same: both are [head_dim, capacity, heads]
+}
+
+void Decoder::begin(const std::vector<Source> & sources, const EncodedFrames & frames) {
     metrics::Span span("cross_kv");
     const Params & p = s_.p;
     const DecoderWeights & w = s_.dec;
-    const int64_t N = int64_t(sources.size()), d = p.dec_embd, hd = p.dec_head_dim, H = p.dec_heads;
-    int longest = 0;
+    const int64_t block = CohereDecoderKVCachePool::kCrossBlock, N = int64_t(sources.size()), hd = p.dec_head_dim, H = p.dec_heads;
+    int64_t longest = 0;
     for (const Source & src : sources) {
-        if (src.n_frames < 1 || src.n_frames > p.max_encoder_frames()) {
+        if (src.n_frames < 1 || src.n_frames > frames.capacity()) {
             throw std::logic_error("cohere-transcribe-2: " + std::to_string(src.n_frames) + " encoder frames, a slot holds 1 to " +
-                                   std::to_string(p.max_encoder_frames()));
+                                   std::to_string(frames.capacity()));
         }
         longest = std::max(longest, src.n_frames);
     }
-    const int64_t Te = round_up(longest, CohereDecoderKVCachePool::kCrossBlock);
+    const int64_t Te = round_up(longest, block);
 
     // room for every tensor of the graph: ggml aborts past the limit
-    ggml_context * ctx = gr_.begin(kCrossKey, 64 + 32 * size_t(p.dec_layers));
-    ggml_tensor * enc   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, Te * N); // zeros past the end of each
+    ggml_context * ctx = gr_.begin(kCrossKey, 64 + 48 * size_t(p.dec_layers));
+    ggml_tensor * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, Te * N);
+    ggml_tensor * to  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N); // the slots
+    for (ggml_tensor * t : {ids, to}) ggml_set_input(t);
+    // zeros for one tensor of each slot: every tensor of the caches takes them, the smaller ones a part
+    const int64_t self_size = p.dec_head_dim * p.dec_kv_heads * kv_.capacity(kv_.kSelf), cross_size = hd * H * kv_.capacity(kv_.kCross);
+    ggml_tensor * zeros = ggml_fill(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, std::max(self_size, cross_size) * N), 0.0f);
+    const auto emptied = [&](ggml_tensor * t) {
+        const int64_t size = t->ne[0] * t->ne[1] * t->ne[2];
+        return ggml_set_rows(ctx, ggml_reshape_2d(ctx, t, size, t->ne[3]), ggml_view_2d(ctx, zeros, size, N, size * zeros->nb[0], 0), to);
+    };
     const KVWriteRows rows = kv_.write_rows(ctx, kv_.kCross, N, Te);
-    ggml_set_input(enc);
+    ggml_tensor * enc = ggml_get_rows(ctx, frames.table(), ids); // [dec_embd, Te * N]
     LayerRows layer_rows(ctx);
     std::vector<ggml_tensor *> stores;
-    std::vector<std::pair<std::string, ggml_tensor *>> traced;
     for (uint32_t l = 0; l < p.dec_layers; ++l) {
         const DecoderLayerWeights & Lw = w.layers[l];
         // blocks of frames, one after the other
-        const auto heads = [&](ggml_tensor * weight) {
-            return ggml_reshape_4d(ctx, ggml_mul_mat(ctx, weight, enc), hd, H, CohereDecoderKVCachePool::kCrossBlock, Te / CohereDecoderKVCachePool::kCrossBlock * N);
+        const auto heads = [&](ggml_tensor * weight) { return ggml_reshape_4d(ctx, ggml_mul_mat(ctx, weight, enc), hd, H, block, Te / block * N); };
+        const auto by_head = [&](ggml_tensor * t) { return ggml_cont(ctx, ggml_permute(ctx, t, 0, 2, 1, 3)); }; // [hd, block, H, ..]
+        ggml_tensor * k = by_head(rms_norm(ctx, heads(Lw.xk), layer_rows.get(w.xk_norm, l), p.dec_eps)), * v = by_head(heads(Lw.xv));
+        // KVCachePool::write() after the zeros
+        const auto store = [&](ggml_tensor * t, ggml_tensor * from) {
+            const int64_t row = hd * block;
+            t = emptied(t);
+            stores.push_back(ggml_set_rows(ctx, ggml_reshape_2d(ctx, t, row, ggml_nelements(t) / row), ggml_reshape_2d(ctx, from, row, rows.k->ne[0]), rows.k));
         };
-        ggml_tensor * k = rms_norm(ctx, heads(Lw.xk), layer_rows.get(w.xk_norm, l), p.dec_eps), * v = heads(Lw.xv);
-        if (trace) {
-            for (ggml_tensor * t : {k, v}) ggml_set_output(t);
-            traced.emplace_back("cross_k." + std::to_string(l), k);
-            traced.emplace_back("cross_v." + std::to_string(l), v);
-        }
-        k = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3)); // [hd, block, H, ..]
-        v = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
-        const KVPair stored = kv_.write(ctx, rows, int(l), {k, v});
-        stores.push_back(stored.k);
-        stores.push_back(stored.v);
+        const KVPair cross = kv_.state(kv_.kCross, int(l)), self = kv_.state(kv_.kSelf, int(l));
+        store(cross.k, k);
+        store(cross.v, v);
+        for (ggml_tensor * t : {self.k, self.v}) stores.push_back(emptied(t));
     }
-    ggml_cgraph * gf = gr_.graph(enc);
+    ggml_cgraph * gf = gr_.graph(ids);
     layer_rows.expand(gf, stores);
     gr_.alloc(gf);
-    std::vector<float>   frames(size_t(d * Te * N), 0.0f);
+    // past the end of each its first frame again, which the masks hide
+    std::vector<int32_t> from;
     std::vector<int>     slots;
-    for (int64_t i = 0; i < N; ++i) {
-        const Source & src = sources[size_t(i)];
-        std::copy_n(src.enc, size_t(src.n_frames) * size_t(d), frames.begin() + i * d * Te);
-        kv_.reset(src.slot);
+    for (const Source & src : sources) {
+        for (int64_t t = 0; t < Te; ++t) from.push_back(int32_t(src.slot * frames.capacity() + (t < src.n_frames ? t : 0)));
         slots.push_back(src.slot);
     }
-    ggml_backend_tensor_set(enc, frames.data(), 0, ggml_nbytes(enc));
-    kv_.set_rows(rows, slots);
+    ggml_backend_tensor_set(ids, from.data(), 0, ggml_nbytes(ids));
+    ggml_backend_tensor_set(to, slots.data(), 0, ggml_nbytes(to));
+    set_rows(rows, slots, std::vector<int64_t>(slots.size(), 0));
     gr_.compute(gf);
-    for (const Source & src : sources) kv_.commit(kv_.kCross, src.slot, src.n_frames);
-    for (const auto & [name, t] : traced) {
-        std::vector<float> & o = (*trace)[name];
-        o.resize(size_t(ggml_nelements(t)));
-        ggml_backend_tensor_get(t, o.data(), 0, ggml_nbytes(t));
-    }
+    for (const Source & src : sources) lengths_.at(size_t(src.slot)) = {0, src.n_frames};
 }
 
 // n tokens of each of B slots, which read text and audio positions of the caches
@@ -305,14 +312,17 @@ std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std:
     }
     const int64_t n = int64_t(tokens.front().size());
     for (size_t b = 0; b < slots.size(); ++b) {
-        if (int64_t(tokens[b].size()) != n || kv_.length(kv_.kCross, slots[b]) == 0) {
+        if (int64_t(tokens[b].size()) != n || lengths_.at(size_t(slots[b])).audio == 0) {
             throw std::logic_error("cohere-transcribe-2: slot " + std::to_string(slots[b]) + " has no source, or another number of tokens");
         }
     }
     int64_t text = 0, audio = 0; // the longest of the batch
     for (const int slot : slots) {
-        text  = std::max(text, kv_.length(kv_.kSelf, slot) + n);
-        audio = std::max(audio, kv_.length(kv_.kCross, slot));
+        text  = std::max(text, lengths_[size_t(slot)].text + n);
+        audio = std::max(audio, lengths_[size_t(slot)].audio);
+    }
+    if (text > kv_.capacity(kv_.kSelf)) {
+        throw std::logic_error("cohere-transcribe-2: a slot cannot take " + std::to_string(n) + " more tokens, it holds " + std::to_string(kv_.capacity(kv_.kSelf)));
     }
     text  = std::min(round_up(text, kTextStep), kv_.capacity(kv_.kSelf));
     audio = std::min(round_up(audio, kAudioStep), kv_.capacity(kv_.kCross));
@@ -325,7 +335,7 @@ std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std:
     // way, but copying the caches of a full batch costs far more, and slots are given lowest first.
     const int64_t first_B = std::min(batch_shape(*std::max_element(slots.begin(), slots.end()) + 1), int64_t(kv_.max_slots()));
     bool in_place = true;
-    for (int slot = 0; slot < first_B && in_place; ++slot) in_place = kv_.length(kv_.kSelf, slot) + n <= kv_.capacity(kv_.kSelf);
+    for (int slot = 0; slot < first_B && in_place; ++slot) in_place = lengths_[size_t(slot)].text + n <= kv_.capacity(kv_.kSelf);
     if (in_place) {
         B = first_B;
         items.resize(size_t(B));
@@ -339,8 +349,14 @@ std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std:
     }
 
     const Graph & g = graph(n, B, text, audio, in_place);
-    // Validate the append before using the new token positions as mask bounds.
-    kv_.set_rows(g.next, items);
+    std::vector<int64_t> first;
+    for (const int slot : items) first.push_back(lengths_[size_t(slot)].text);
+    for (int64_t b = int64_t(items.size()); b < B; ++b) { // what fills a copied batch up writes to the padding slot
+        if ((b - n_slots + 1) * n > kv_.capacity(kv_.kSelf)) throw std::logic_error("cohere-transcribe-2: the padding slot is too small");
+        items.push_back(kv_.max_slots());
+        first.push_back((b - n_slots) * n);
+    }
+    set_rows(g.next, items, first);
 
     std::vector<int32_t> ids(size_t(n * B), 0), pos(size_t(n * B), 0);
     const ggml_fp16_t unseen = ggml_fp32_to_fp16(-INFINITY), seen = ggml_fp32_to_fp16(0.0f);
@@ -349,7 +365,7 @@ std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std:
         // what fills the batch up sees a position, so that its scores are numbers
         const int     from   = source[size_t(b)];
         const bool    real   = from >= 0;
-        const int64_t n_past = real ? kv_.length(kv_.kSelf, slots[size_t(from)]) : 0, n_enc = real ? kv_.length(kv_.kCross, slots[size_t(from)]) : 1;
+        const int64_t n_past = real ? lengths_[size_t(slots[size_t(from)])].text : 0, n_enc = real ? lengths_[size_t(slots[size_t(from)])].audio : 1;
         for (int64_t i = 0; i < n; ++i) {
             const int64_t at = n_past + i;
             if (real) ids[size_t(b * n + i)] = tokens[size_t(from)][size_t(i)];
@@ -369,7 +385,7 @@ std::vector<int32_t> Decoder::forward(const std::vector<int> & slots, const std:
     set(g.self_mask, self);
     set(g.cross_mask, cross);
     gr_.compute(g.gf);
-    for (const int slot : slots) kv_.commit(kv_.kSelf, slot, n);
+    for (const int slot : slots) lengths_[size_t(slot)].text += n;
     std::vector<int32_t> of_item(static_cast<size_t>(B)), best;
     ggml_backend_tensor_get(g.best, of_item.data(), 0, of_item.size() * sizeof(int32_t));
     if (logits) logits->resize(size_t(p.vocab_size) * slots.size());

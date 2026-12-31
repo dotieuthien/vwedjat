@@ -3,9 +3,9 @@
 //
 // Modified for vwedjat.
 //
-// Log-mel features as the model's feature extractor computes them on the CPU: dither,
-// pre-emphasis, centered STFT with a Hann window, Slaney mel filters, log, then zero mean and
-// unit variance per mel bin over the utterance.
+// Log-mel features as the model's feature extractor computes them: dither, pre-emphasis, centered
+// STFT with a Hann window, Slaney mel filters, log, then zero mean and unit variance per mel bin
+// over the utterance. The dither is drawn on the CPU, the rest is the head of the encoder's graph.
 //
 // The dither is noise of 1e-5 whose generator is seeded with the number of samples, so an
 // utterance always gets the same: it is part of the features, and it is what stands in for a
@@ -13,14 +13,17 @@
 
 #include "models/cohere_transcribe_2/cohere_transcribe_2.hpp"
 
+#include "core/cpu.hpp"
 #include "layers/mel.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
-#include <cstdint>
 #include <cstring>
+#include <exception>
 #include <random>
 #include <stdexcept>
+#include <thread>
 
 namespace vwedjat::cohere_transcribe_2 {
 
@@ -30,6 +33,7 @@ constexpr double kPi          = 3.14159265358979323846;
 constexpr float  kLogGuard    = 1.0f / (1 << 24);
 constexpr float  kStdGuard    = 1e-5f;
 constexpr size_t kNormalBlock = 16; // torch turns 16 uniform values at a time into normal ones
+constexpr int    kThreads     = 8;  // that prepare the samples of a batch, at most
 
 // log(x), x in (0, 1], and the cosine and sine of 2 pi t, t in [0, 1), to a few units in the
 // last place of a float. Without branches or calls, so that a loop over them is vectorized: the
@@ -92,123 +96,129 @@ std::vector<float> dither(size_t n) {
     return x;
 }
 
-constexpr int64_t kLanes = 8; // frames that go through the FFT together
+// Up to n samples of pcm with the dither, after pre-emphasis.
+void prepare(const Params & p, const std::vector<float> & pcm, float * out, int64_t n) {
+    std::vector<float> x = pcm;
+    if (p.dither > 0.0f) {
+        const std::vector<float> noise = dither(pcm.size());
+        for (size_t i = 0; i < x.size(); ++i) x[i] += p.dither * noise[i];
+    }
+    out[0] = x[0];
+    for (int64_t i = 1; i < std::min(n, int64_t(x.size())); ++i) out[i] = x[size_t(i)] - p.preemph * x[size_t(i - 1)];
+}
 
-// a, b = a + w b, a - w b for kLanes complex numbers; b is `apart` values after a
-void butterfly(float * re, float * im, int64_t apart, float wr, float wi) {
-    float ar[kLanes], ai[kLanes], tr[kLanes], ti[kLanes]; // local: nothing they could overlap with
-    for (int64_t l = 0; l < kLanes; ++l) {
-        ar[l] = re[l];
-        ai[l] = im[l];
+// work(i) for every i below n, on a few threads. Rethrows the first exception, by i.
+template <typename F> void parallel_for(size_t n, const F & work) {
+    std::vector<std::exception_ptr> errors(n);
+    std::atomic<size_t>             next{0};
+    const auto run = [&] {
+        for (size_t i = next++; i < n; i = next++) {
+            try {
+                work(i);
+            } catch (...) {
+                errors[i] = std::current_exception();
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (size_t i = 1; i < std::min(n, size_t(std::min(kThreads, effective_cpu_count()))); ++i) threads.emplace_back(run);
+    run();
+    for (std::thread & t : threads) t.join();
+    for (const std::exception_ptr & e : errors) {
+        if (e) std::rethrow_exception(e);
     }
-    for (int64_t l = 0; l < kLanes; ++l) {
-        const float br = re[apart + l], bi = im[apart + l];
-        tr[l] = br * wr - bi * wi;
-        ti[l] = br * wi + bi * wr;
+}
+
+// A frame's spectrum spans many orders of magnitude, but CUDA multiplies F32 matrices with 10
+// bits of mantissa (TF32), which alone puts log-mel values off by up to 0.6. Both operands are
+// split into three bfloat16 pieces, each exact there, and the six products that matter are
+// summed by one product: [w1; w1; w2; w2; w3; w1] times [x1; x2; x1; x2; x1; x3].
+
+float round_bf16(float x) { return ggml_bf16_to_fp32(ggml_fp32_to_bf16(x)); }
+
+// w [M][K] (ggml [K, M]) -> [M][6 K]
+std::vector<float> split_weights(const std::vector<float> & w, int64_t K, int64_t M) {
+    std::vector<float> out(size_t(6 * K * M));
+    for (int64_t m = 0; m < M; ++m) {
+        for (int64_t k = 0; k < K; ++k) {
+            const float v = w[size_t(m * K + k)], v1 = round_bf16(v), v2 = round_bf16(v - v1), v3 = v - v1 - v2;
+            const float pieces[6] = {v1, v1, v2, v2, v3, v1};
+            for (int64_t j = 0; j < 6; ++j) out[size_t(m * 6 * K + j * K + k)] = pieces[j];
+        }
     }
-    for (int64_t l = 0; l < kLanes; ++l) re[l] = ar[l] + tr[l];
-    for (int64_t l = 0; l < kLanes; ++l) im[l] = ai[l] + ti[l];
-    for (int64_t l = 0; l < kLanes; ++l) re[apart + l] = ar[l] - tr[l];
-    for (int64_t l = 0; l < kLanes; ++l) im[apart + l] = ai[l] - ti[l];
+    return out;
+}
+
+// w6 [6 K, M] from split_weights, x [K, N] -> [M, N]
+ggml_tensor * split_mul_mat(ggml_context * ctx, ggml_tensor * w6, ggml_tensor * x) {
+    const auto rounded = [&](ggml_tensor * t) { return ggml_cast(ctx, ggml_cast(ctx, t, GGML_TYPE_BF16), GGML_TYPE_F32); };
+    ggml_tensor * x1 = rounded(x), * rest = ggml_sub(ctx, x, x1), * x2 = rounded(rest), * x3 = ggml_sub(ctx, rest, x2);
+    ggml_tensor * x12 = ggml_concat(ctx, x1, x2, 0);
+    ggml_tensor * x6  = ggml_concat(ctx, ggml_concat(ctx, x12, x12, 0), ggml_concat(ctx, x1, x3, 0), 0);
+    ggml_tensor * out = ggml_mul_mat(ctx, w6, x6);
+    ggml_prec_set_acc(out, GGML_PREC_F32);
+    return out;
 }
 
 } // namespace
 
-Fbank::Fbank(const Params & p) : p_(p) {
-    const int n = int(p.n_fft), win = int(p.win_length), bins = n / 2 + 1;
-    if (n < 2 || (n & (n - 1)) != 0 || win < 2 || win > n || p.hop_length == 0 || p.n_mels == 0) {
+FbankWeights FbankWeights::declare(ModelLoader & ml, const Params & p) {
+    const int64_t n = p.n_fft, len = p.win_length, bins = n / 2 + 1, first = (n - len) / 2;
+    if (n < 2 || n % 2 != 0 || len < 2 || len > n || p.hop_length == 0 || p.n_mels == 0) {
         throw std::runtime_error("cohere-transcribe-2: features with n_fft " + std::to_string(n) + ", win_length " +
-                                 std::to_string(win) + ", hop_length " + std::to_string(p.hop_length) + ", " +
-                                 std::to_string(p.n_mels) + " mel bins: n_fft must be a power of 2, no shorter than the "
+                                 std::to_string(len) + ", hop_length " + std::to_string(p.hop_length) + ", " +
+                                 std::to_string(p.n_mels) + " mel bins: n_fft must be even, no shorter than the "
                                  "window, and none may be 0");
     }
-    window_.assign(size_t(n), 0.0f);
-    for (int i = 0; i < win; ++i) {
-        window_[size_t((n - win) / 2 + i)] = float(0.5 * (1.0 - std::cos(2.0 * kPi * i / (win - 1))));
+    // the window lies in the middle of the n_fft samples of a frame: only its samples count
+    std::vector<float> dft(size_t(2 * bins * len));
+    for (int64_t k = 0; k < bins; ++k) {
+        for (int64_t i = 0; i < len; ++i) {
+            const double window = float(0.5 * (1.0 - std::cos(2.0 * kPi * double(i) / double(len - 1))));
+            const double angle  = -2.0 * kPi * double((k * (i + first)) % n) / double(n);
+            dft[size_t(2 * k * len + i)]       = float(window * std::cos(angle));
+            dft[size_t((2 * k + 1) * len + i)] = float(window * std::sin(angle));
+        }
     }
-    mel_ = layers::mel_filter_bank(bins, p.n_mels, 0.0, p.sample_rate / 2.0, p.sample_rate, layers::MelNorm::Slaney,
-                                   layers::MelScale::Slaney);
-    for (uint32_t m = 0; m < p.n_mels; ++m) {
-        const float * row = mel_.data() + size_t(m) * size_t(bins);
-        int first = 0, last = bins;
-        while (first < bins && row[first] == 0.0f) ++first;
-        while (last > first && row[last - 1] == 0.0f) --last;
-        mel_range_.emplace_back(first, last);
-    }
-    for (int k = 0; k < n / 2; ++k) {
-        twiddle_re_.push_back(float(std::cos(-2.0 * kPi * k / n)));
-        twiddle_im_.push_back(float(std::sin(-2.0 * kPi * k / n)));
-    }
-    reversed_.assign(size_t(n), 0);
-    for (int i = 1; i < n; ++i) reversed_[size_t(i)] = (reversed_[size_t(i / 2)] / 2) | ((i & 1) ? n / 2 : 0);
+    const std::vector<float> mel = layers::mel_filter_bank(bins, p.n_mels, 0.0, p.sample_rate / 2.0, p.sample_rate, layers::MelNorm::Slaney,
+                                                           layers::MelScale::Slaney);
+    FbankWeights w;
+    w.dft = ml.computed("fbank.dft", {6 * len, 2 * bins}, split_weights(dft, len, 2 * bins));
+    w.mel = ml.computed("fbank.mel", {6 * bins, p.n_mels}, split_weights(mel, bins, p.n_mels));
+    return w;
 }
 
-std::vector<float> Fbank::compute(const std::vector<float> & pcm) const {
-    const int64_t T = p_.mel_frames(int64_t(pcm.size())), M = p_.n_mels;
-    if (T < 2 || pcm.size() < kNormalBlock) return {};
-    const int n = int(p_.n_fft), bins = n / 2 + 1;
-
-    // dither, then pre-emphasis, between the n_fft / 2 zeros a centered STFT puts around
-    std::vector<float> x(pcm.size() + size_t(n), 0.0f);
-    {
-        float * y = x.data() + n / 2;
-        std::copy(pcm.begin(), pcm.end(), y);
-        if (p_.dither > 0.0f) {
-            const std::vector<float> noise = dither(pcm.size());
-            for (size_t i = 0; i < pcm.size(); ++i) y[i] += p_.dither * noise[i];
-        }
-        for (size_t i = pcm.size(); i-- > 1;) y[i] -= p_.preemph * y[i - 1];
+ggml_tensor * log_mel(ggml_context * ctx, const Params & p, const FbankWeights & w, GraphInputs & in,
+                      const std::vector<const std::vector<float> *> & pcm, const std::vector<int64_t> & n_frames) {
+    const int64_t B = int64_t(pcm.size()), N = *std::max_element(n_frames.begin(), n_frames.end());
+    const int64_t M = p.n_mels, len = p.win_length, hop = p.hop_length, bins = p.n_fft / 2 + 1;
+    // frame t is the window around sample t * hop_length, with zeros before the first sample
+    const int64_t lead = len / 2, S = (N - 1) * hop + len;
+    std::vector<float> samples(size_t(S * B), 0.0f), valid(size_t(N * B), 0.0f), per_n, per_n1;
+    parallel_for(pcm.size(), [&](size_t b) { prepare(p, *pcm[b], samples.data() + int64_t(b) * S + lead, S - lead); });
+    for (int64_t b = 0; b < B; ++b) {
+        std::fill_n(valid.begin() + b * N, n_frames[size_t(b)], 1.0f);
+        per_n.push_back(1.0f / float(n_frames[size_t(b)]));
+        per_n1.push_back(1.0f / float(n_frames[size_t(b)] - 1));
     }
+    ggml_tensor * x    = in.add(ctx, {S, B}, std::move(samples));
+    ggml_tensor * mask = in.add(ctx, {1, N, B}, std::move(valid));
+    ggml_tensor * n    = in.add(ctx, {1, 1, B}, std::move(per_n)), * n1 = in.add(ctx, {1, 1, B}, std::move(per_n1));
 
-    // kLanes frames at a time, value i of each next to those of the others: every loop over the
-    // lanes is vectorized
-    std::vector<float> out(size_t(T * M)), re(size_t(n * kLanes)), im(size_t(n * kLanes));
-    for (int64_t first = 0; first < T; first += kLanes) {
-        const int64_t lanes = std::min(kLanes, T - first);
-        std::fill(re.begin(), re.end(), 0.0f);
-        std::fill(im.begin(), im.end(), 0.0f);
-        for (int i = 0; i < n; ++i) {
-            const size_t  j = size_t(reversed_[size_t(i)]);
-            const float * sample = x.data() + first * int64_t(p_.hop_length) + int64_t(j);
-            for (int64_t l = 0; l < lanes; ++l) re[size_t(i * kLanes + l)] = sample[l * int64_t(p_.hop_length)] * window_[j];
-        }
-        for (int half = 1; half < n; half *= 2) { // radix-2 FFT
-            const int step = n / (2 * half);
-            for (int i = 0; i < n; i += 2 * half) {
-                for (int k = 0; k < half; ++k) {
-                    const float wr = twiddle_re_[size_t(k * step)], wi = twiddle_im_[size_t(k * step)];
-                    butterfly(re.data() + (i + k) * kLanes, im.data() + (i + k) * kLanes, half * kLanes, wr, wi);
-                }
-            }
-        }
-        for (int64_t i = 0; i < bins * kLanes; ++i) re[size_t(i)] = re[size_t(i)] * re[size_t(i)] + im[size_t(i)] * im[size_t(i)];
-        for (int64_t m = 0; m < M; ++m) {
-            const float * filter = mel_.data() + m * bins;
-            float sum[kLanes] = {};
-            for (int k = mel_range_[size_t(m)].first; k < mel_range_[size_t(m)].second; ++k) {
-                for (int64_t l = 0; l < kLanes; ++l) sum[l] += filter[k] * re[size_t(k * kLanes + l)];
-            }
-            for (int64_t l = 0; l < lanes; ++l) out[size_t((first + l) * M + m)] = std::log(sum[l] + kLogGuard);
-        }
-    }
+    x = ggml_cont(ctx, ggml_view_3d(ctx, x, len, N, B, size_t(hop) * x->nb[0], x->nb[1], 0)); // overlapping frames
+    x = split_mul_mat(ctx, w.dft, ggml_reshape_2d(ctx, x, len, N * B));                       // [2 bins, N B]: (re, im) per bin
+    x = ggml_sum_rows(ctx, ggml_reshape_3d(ctx, ggml_sqr(ctx, x), 2, bins, N * B));
+    x = split_mul_mat(ctx, w.mel, ggml_reshape_2d(ctx, x, bins, N * B));
+    x = ggml_log(ctx, ggml_scale_bias(ctx, x, 1.0f, kLogGuard));
+    x = ggml_mul(ctx, ggml_reshape_3d(ctx, x, M, N, B), mask);
 
-    // over the frames of each mel bin
-    std::vector<double> mean(size_t(M), 0.0), var(size_t(M), 0.0);
-    const auto each = [&](const auto & f) {
-        for (int64_t t = 0; t < T; ++t) {
-            float * row = out.data() + t * M;
-            for (size_t m = 0; m < size_t(M); ++m) f(row[m], mean[m], var[m]);
-        }
+    // over the frames of each utterance
+    const auto sum = [&](ggml_tensor * t) {
+        return ggml_reshape_3d(ctx, ggml_sum_rows(ctx, ggml_cont(ctx, ggml_permute(ctx, t, 1, 0, 2, 3))), M, 1, B);
     };
-    each([](float & v, double & sum, double &) { sum += v; });
-    for (double & v : mean) v /= double(T);
-    each([](float & v, double & mu, double & sum) { sum += (v - mu) * (v - mu); });
-    std::vector<float> scale;
-    for (const double v : var) scale.push_back(1.0f / (float(std::sqrt(v / double(T - 1))) + kStdGuard));
-    for (int64_t t = 0; t < T; ++t) {
-        for (size_t m = 0; m < size_t(M); ++m) out[size_t(t * M) + m] = (out[size_t(t * M) + m] - float(mean[m])) * scale[m];
-    }
-    return out;
+    x = ggml_mul(ctx, ggml_sub(ctx, x, ggml_mul(ctx, sum(x), n)), mask);
+    ggml_tensor * std_dev = ggml_sqrt(ctx, ggml_mul(ctx, sum(ggml_sqr(ctx, x)), n1));
+    return ggml_div(ctx, x, ggml_scale_bias(ctx, std_dev, 1.0f, kStdGuard));
 }
 
 } // namespace vwedjat::cohere_transcribe_2
