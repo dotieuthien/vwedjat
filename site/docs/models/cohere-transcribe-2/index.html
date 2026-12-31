@@ -24,12 +24,13 @@
       <p class="lead">Transcribe complete recordings in 14 languages, with punctuation. Count the files that arrive together, not connected microphones.</p>
       <h2 id="start">Start the server</h2>
       <p>Choose one command. The first run downloads the weights to the Hugging Face cache. Later runs reuse the files. Both formats serve the same API on <a href="http://localhost:8080/">localhost:8080</a>.</p>
+      <p><code>--model</code> picks the repository, <code>:Q8_0</code> the quantization and <code>--load-format</code> the format of the weights. <code>--device</code> is optional.</p>
       <h3 id="gguf">GGUF (Q8_0)</h3>
       <p>Use vwedjat v0.0.3 or later. The <a href="https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF">GGUF repository</a> contains several versions. The <code>:Q8_0</code> tag selects the 8-bit decoder and its matching audio encoder. vwedjat downloads both files.</p>
-      <pre><code class="language-bash">vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0</code></pre>
-      <p>For 16-bit weights in this format, use <code>:BF16</code>. The repository’s <code>Q4_K_M</code> file has no matching encoder and does not load. Local files made by llama.cpp’s converter also work in F32 and F16.</p>
+      <pre><code class="language-bash">vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf</code></pre>
+      <p>For 16-bit weights in this format, replace <code>:Q8_0</code> with <code>:BF16</code>. The repository’s <code>Q4_K_M</code> file has no matching encoder and does not load. Local files made by llama.cpp’s converter also work in F32 and F16.</p>
       <h3 id="safetensors">Safetensors (BF16)</h3>
-      <p>For the original 16-bit weights, use <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0">Cohere’s repository</a>. It has only one supported format, so you can omit <code>--load-format safetensors</code>.</p>
+      <p>For the original 16-bit weights, use <a href="https://huggingface.co/CohereLabs/cohere-transcribe-2.0">Cohere’s repository</a>.</p>
       <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors</code></pre>
       <h3 id="device">Choose a device</h3>
       <p>By default, vwedjat uses the first GPU it finds and falls back to the CPU. Run <code>vwedjat devices</code> to see the names available in <a href="../../installation/">your build</a>. Append one option to either command.</p>

@@ -46,13 +46,14 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 See [installation](https://dotieuthien.github.io/vwedjat/docs/installation/) for build instructions and CUDA dependencies.
 
 Choose one command. The first run downloads the files from Hugging Face and caches them.
+`--model` picks the repository, `:Q8_0` the quantization and `--load-format` the format of the weights.
 For local files and device options, see the model guides above.
 
 **Stream speech with Nemotron**
 
 ```sh
 # GGUF (Q8_0)
-./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0
+./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf
 
 # Or use safetensors (FP32)
 ./vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors
@@ -68,7 +69,7 @@ For local files and device options, see the model guides above.
 
 ```sh
 # GGUF (Q8_0). vwedjat downloads the decoder and its matching mmproj encoder.
-./vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0
+./vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf
 
 # Or use safetensors (BF16)
 ./vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors
