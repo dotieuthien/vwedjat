@@ -321,8 +321,8 @@ public:
 // batch would only hold back the first one's audio. So a batch is one request, picked each
 // step: first those with no audio yet, oldest first, then the one whose audio runs out first
 // if played from when its first tokens came. Token2Wav decides where a chunk ends (its hop
-// grows and the first one depends on the voice's prompt); a request is woken once a chunk of
-// tokens waits, and gives them all.
+// grows and the first one depends on the voice's prompt); a request is woken once the tokens of
+// its first hop are there, later once a chunk of tokens waits, and gives them all.
 class CosyVoice3VocoderStreamingVocoderScheduler : public StreamingVocoderScheduler {
 public:
     // first_audio: tokens before Token2Wav gives audio, at most; token_rate: tokens a second
@@ -333,7 +333,9 @@ public:
 
 protected:
     bool is_ready(const Request & r) const override {
-        return r.n_pending >= params().chunk || (r.input_closed && r.n_pending > 0);
+        // the first audio waits for no more tokens than its hop needs
+        const int64_t need = r.n_past < first_audio_ ? first_audio_ - r.n_past : params().chunk;
+        return r.n_pending >= need || (r.input_closed && r.n_pending > 0);
     }
     int64_t step_units(const Request & r) const override { return r.n_pending; }
     bool    fits(const ScheduleBatch &, const Request &, int64_t) const override { return false; }
@@ -427,7 +429,7 @@ public:
         if (stage.name == "vocoder") {
             // the first hop, padded so that the prompt and it make whole chunks, and the lookahead
             const int64_t chunk = s_.p.chunk_tokens;
-            int64_t first_audio = 0;
+            int64_t first_audio = chunk + int64_t(s_.p.pre_lookahead_len); // no voice loaded: no padding
             for (const Speaker & sp : s_.speakers) {
                 const int64_t pad = (chunk - int64_t(sp.speech_tokens.size()) % chunk) % chunk;
                 first_audio = std::max(first_audio, chunk + pad + int64_t(s_.p.pre_lookahead_len));

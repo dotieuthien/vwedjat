@@ -385,7 +385,8 @@ int main(int argc, char ** argv) {
     CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
     {
-        // the vocoder wakes a request once a chunk of tokens (25) waits, and gives it them all
+        // the vocoder wakes a request once its first hop's tokens are there (25 and 3 of lookahead
+        // without a voice), later once a chunk (25) waits, and gives it them all
         auto sched = tts->create_scheduler(config.stages[2]);
         const Clock::time_point t0 = Clock::now();
         const auto at = [&](double s) { return t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s)); };
@@ -398,15 +399,19 @@ int main(int argc, char ** argv) {
             return batch.items.empty() ? RequestId(-1) : batch.items[0].id;
         };
         const RequestId a = sched->submit(t0), b = sched->submit(t0);
-        CHECK(sched->push_input(a, 5, false, t0));
+        CHECK(sched->push_input(a, 25, false, t0));
         CHECK(!sched->next_batch(batch, nullptr, t0));
-        CHECK(sched->push_input(a, 95, false, t0));
-        CHECK(run(0) == a && batch.items[0].n_units == 100);
+        CHECK(sched->push_input(a, 3, false, t0));
+        CHECK(run(0) == a && batch.items[0].n_units == 28);
+        CHECK(sched->push_input(a, 24, false, t0));
+        CHECK(!sched->next_batch(batch, nullptr, t0));
+        CHECK(sched->push_input(a, 48, false, t0));
+        CHECK(run(0) == a && batch.items[0].n_units == 72);
         CHECK(sched->push_input(b, 60, false, at(1)));
         CHECK(run(1) == b);
         // a's 100 tokens play until 4 s, b's 60 from 1 s until 3.4 s; c has no audio yet
         const RequestId c = sched->submit(at(2));
-        for (RequestId id : {a, b, c}) CHECK(sched->push_input(id, 25, false, at(2)));
+        for (RequestId id : {a, b, c}) CHECK(sched->push_input(id, 28, false, at(2)));
         CHECK(run(2) == c);
         CHECK(run(2) == b);
         CHECK(run(2) == a);
