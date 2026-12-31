@@ -71,7 +71,7 @@ python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
 
       <h2 id="offline">Offline ASR</h2>
       <p><strong>Server</strong> · Stop the streaming server before starting <a href="../models/zipformer/">Zipformer</a> on the same port. Use this server for both file tests.</p>
-      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --port 8080 --enable-metrics</code></pre>
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors --port 8080 --enable-metrics</code></pre>
       <h3 id="files">Burst · simultaneous uploads</h3>
       <p><strong>Client</strong> · Send files together in five rounds at each load. Check how long individual files take and when the last file in each round finishes.</p>
       <pre><code class="language-bash">python -m benchmarks --mode burst --concurrency 1,16,64,128 \

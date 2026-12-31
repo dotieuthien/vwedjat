@@ -338,7 +338,7 @@
 <details><summary>Commands</summary>
 <pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build --preset cuda-release
-build/cuda-release/bin/vwedjat serve --model dotieuthien/zipformer-en \
+build/cuda-release/bin/vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors \
     --port 8090 --max-running-requests 2200 --enable-metrics
 
 pip install -r benchmarks/requirements.txt psutil nvidia-ml-py
