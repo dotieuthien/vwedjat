@@ -40,6 +40,7 @@ option(VWEDJAT_FATAL_WARNINGS "vwedjat: warnings in vwedjat's code are errors (t
 option(VWEDJAT_USE_SYSTEM_GGML "vwedjat: use an installed libggml" OFF)
 set(VWEDJAT_GGML_SOURCE_DIR "" CACHE PATH "vwedjat: local ggml checkout")
 set(VWEDJAT_GGML_GIT_TAG "v1.2.0" CACHE STRING "vwedjat: ggml tag to fetch")
+option(VWEDJAT_GGML_CUDA_PATCH "vwedjat: faster CUDA attention and feed-forwards in the fetched ggml v1.2.0" ON)
 
 # Devices are ggml options, as in llama.cpp:
 #   -DGGML_CUDA=ON / -DGGML_METAL=ON   (supported devices: CPU, CUDA, Metal)
