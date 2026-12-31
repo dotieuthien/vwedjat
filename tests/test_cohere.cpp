@@ -22,6 +22,8 @@
 #include <nlohmann/json.hpp>
 #endif
 
+#include <gguf.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -34,6 +36,7 @@
 #include <functional>
 #include <map>
 #include <random>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -175,6 +178,103 @@ static void write_tiny(const fs::path & dir, const std::string & hidden_act = "s
     for (int i = 0; i < 8; ++i) out.put(char((n >> (8 * i)) & 0xff));
     out << header;
     out.write(reinterpret_cast<const char *>(data.data()), std::streamsize(data.size() * 4));
+}
+
+// The tiny checkpoint as llama.cpp's converter writes it: the decoder and the tokenizer in one
+// GGUF file, the encoder in another; the matrices F32 or Q8_0.
+static void write_tiny_gguf(const fs::path & from, const fs::path & dir, ggml_type type) {
+    fs::create_directories(dir);
+    auto ml = ModelLoader::open(from.string());
+    const auto read = [&](const std::string & name, const std::vector<int64_t> & shape) { return ModelLoader::open(from.string())->read_host(name, shape); };
+    struct File {
+        gguf_context * g   = gguf_init_empty();
+        ggml_context * ctx = ggml_init({size_t(16) << 20, nullptr, false});
+        ~File() {
+            gguf_free(g);
+            ggml_free(ctx);
+        }
+    } dec, enc;
+    const auto add = [&](File & f, const std::string & name, const std::vector<int64_t> & shape, const std::vector<float> & x) {
+        // a quantized row is whole blocks: llama.cpp leaves a matrix with other rows as it is, too
+        const bool fits = shape.size() == 2 && name.find("conv_dw") == std::string::npos && shape[0] % ggml_blck_size(type) == 0;
+        ggml_tensor * t = ggml_new_tensor(f.ctx, fits ? type : GGML_TYPE_F32, int(shape.size()), shape.data());
+        ggml_set_name(t, name.c_str());
+        if (t->type == GGML_TYPE_F32) std::memcpy(t->data, x.data(), ggml_nbytes(t));
+        else ggml_quantize_chunk(t->type, x.data(), t->data, 0, t->ne[1], t->ne[0], nullptr);
+        gguf_add_tensor(f.g, t);
+    };
+    const std::pair<std::regex, std::string> rules[] = {
+        {std::regex(R"(^transf_decoder\._decoder\.embedding\.token_embedding\.)"), "token_embd."},
+        {std::regex(R"(^transf_decoder\._decoder\.final_norm\.)"), "output_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.encoder_bridge\.)"), "mm.a.fc."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.self_norm\.)"), "blk.$1.attn_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.cross_norm\.)"), "dec.blk.$1.cross_attn_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.self_attention\.o_proj\.)"), "blk.$1.attn_output."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.self_attention\.([qk])_norm\.)"), "blk.$1.attn_$2_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.self_attention\.([qkv])_proj\.)"), "blk.$1.attn_$2."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.cross_attention\.([qk])_norm\.)"), "dec.blk.$1.cross_attn_$2_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.cross_attention\.([qkvo])_proj\.)"), "dec.blk.$1.cross_attn_$2."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.ffn_norm\.)"), "blk.$1.ffn_norm."},
+        {std::regex(R"(^transf_decoder\._decoder\.layers\.(\d+)\.ffn\.(up|gate|down)_proj\.)"), "blk.$1.ffn_$2."},
+        {std::regex(R"(^encoder\.pre_encode\.conv\.)"), "a.conv1d."},
+        {std::regex(R"(^encoder\.pre_encode\.out\.)"), "a.pre_encode.out."},
+        {std::regex(R"(^encoder\.final_norm\.)"), "a.post_ln."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.feed_forward1\.(up|gate|down)_proj\.)"), "a.blk.$1.ffn_$2."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.feed_forward2\.(up|gate|down)_proj\.)"), "a.blk.$1.ffn_$2_1."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.norm_feed_forward1\.)"), "a.blk.$1.ffn_norm."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.norm_feed_forward2\.)"), "a.blk.$1.ffn_norm_1."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.norm_self_att\.)"), "a.blk.$1.ln1."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.self_attn\.([qk])_norm\.)"), "a.blk.$1.attn_$2_norm."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.self_attn\.linear_(q|k|v|out)\.)"), "a.blk.$1.attn_$2."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.norm_conv\.)"), "a.blk.$1.norm_conv."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.conv\.pointwise_conv([12])\.)"), "a.blk.$1.conv_pw$2."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.conv\.depthwise_conv\.)"), "a.blk.$1.conv_dw."},
+        {std::regex(R"(^encoder\.layers\.(\d+)\.conv\.batch_norm\.)"), "a.blk.$1.conv_norm."},
+    };
+    for (const TensorInfo & t : ml->tensors()) {
+        if (t.name.rfind("aux_ctc", 0) == 0 || t.name.find("running_") != std::string::npos) continue;
+        std::vector<float>   x     = read(t.name, t.shape);
+        std::vector<int64_t> shape = t.shape;
+        if (const size_t at = t.name.find("batch_norm."); at != std::string::npos) { // the statistics go into the weight and the bias
+            const std::string  n    = t.name.substr(0, at + 11);
+            std::vector<float> w    = read(n + "weight", t.shape);
+            const std::vector<float> mean = read(n + "running_mean", t.shape), var = read(n + "running_var", t.shape);
+            for (size_t i = 0; i < w.size(); ++i) w[i] /= std::sqrt(var[i] + 1e-5f);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = t.name.find("bias") != std::string::npos ? x[i] - mean[i] * w[i] : w[i];
+        }
+        if (t.name.find("pointwise_conv") != std::string::npos && shape.size() == 3) shape.erase(shape.begin());
+        std::string name = t.name;
+        for (const auto & [pattern, to] : rules) name = std::regex_replace(name, pattern, to);
+        CHECK(name != t.name);
+        add(name.rfind("a.", 0) == 0 || name.rfind("mm.", 0) == 0 ? enc : dec, name, shape, x);
+    }
+    const std::string d = "cohere_asr_v2.", a = "clip.audio.";
+    gguf_set_val_str(dec.g, "general.architecture", "cohere_asr_v2");
+    const std::pair<std::string, uint32_t> dec_u32[] = {{d + "embedding_length", 32}, {d + "block_count", 2}, {d + "attention.head_count", 4},
+        {d + "attention.head_count_kv", 2}, {d + "attention.key_length", 8}, {d + "feed_forward_length", 48}, {d + "decoder_start_token_id", kStart},
+        {"tokenizer.ggml.eos_token_id", kEos}};
+    for (const auto & [k, v] : dec_u32) gguf_set_val_u32(dec.g, k.c_str(), v);
+    gguf_set_val_f32(dec.g, (d + "attention.layer_norm_rms_epsilon").c_str(), 1e-9f);
+    gguf_set_val_f32(dec.g, (d + "rope.freq_base").c_str(), 10000.0f);
+    const std::vector<std::string> vocab = ml->get_str_array({nullptr, "tokenizer.json:model.vocab"});
+    std::vector<const char *> tokens;
+    std::vector<int32_t>      types;
+    for (size_t i = 0; i < vocab.size(); ++i) {
+        tokens.push_back(vocab[i].c_str());
+        types.push_back(i < 16 ? 3 : 1);
+    }
+    gguf_set_arr_str(dec.g, "tokenizer.ggml.tokens", tokens.data(), tokens.size());
+    gguf_set_arr_data(dec.g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types.data(), types.size());
+    const char * languages[] = {"en", "vi"};
+    gguf_set_arr_str(dec.g, "general.languages", languages, 2);
+    gguf_set_val_str(enc.g, "general.architecture", "clip");
+    gguf_set_val_str(enc.g, "clip.projector_type", "cohere_asr_v2");
+    const std::pair<std::string, uint32_t> enc_u32[] = {{a + "subsampling_factor", 8}, {a + "num_mel_bins", 16}, {a + "embedding_length", 32},
+        {a + "block_count", 2}, {a + "attention.head_count", 2}, {a + "feed_forward_length", 48}, {a + "conv_kernel_size", 5}};
+    for (const auto & [k, v] : enc_u32) gguf_set_val_u32(enc.g, k.c_str(), v);
+    gguf_set_val_f32(enc.g, (a + "attention.layer_norm_epsilon").c_str(), 1e-9f);
+    CHECK(gguf_write_to_file(dec.g, (dir / "tiny.gguf").string().c_str(), false));
+    CHECK(gguf_write_to_file(enc.g, (dir / "mmproj-tiny.gguf").string().c_str(), false));
 }
 
 // noise and tones, another for each seed
@@ -763,6 +863,27 @@ static void test_tiny(const fs::path & dir) {
         CHECK(stage.text[id] == alone[0] && stage.text[none].empty() && stage.done.size() == 2);
     }
 
+    // The same model from GGUF. Its length limit is the published model's, so a transcript that
+    // ended at the tiny one goes on; the Q8_0 weights are other numbers, but as good in a batch as alone.
+    write_tiny_gguf(dir / "tiny", dir / "f32", GGML_TYPE_F32);
+    write_tiny_gguf(dir / "tiny", dir / "q8_0", GGML_TYPE_Q8_0);
+    for (const char * type : {"f32", "q8_0"}) {
+        const auto gguf = load_model((dir / type / "tiny.gguf").string(), cpu);
+        CHECK(std::string(gguf->arch()) == "cohere-transcribe-2" && gguf->describe().find("2 languages") != std::string::npos);
+        PipelineRunner runner(*gguf);
+        runner.start();
+        Client client(runner);
+        std::vector<std::string> ids, one;
+        for (size_t i = 0; i < 6; ++i) one.push_back(transcript(client, submit(client, pcm[i])));
+        for (size_t i = 0; i < 6; ++i) ids.push_back(submit(client, pcm[i]));
+        for (size_t i = 0; i < 6; ++i) {
+            const std::string got = transcript(client, ids[i]);
+            if (std::strcmp(type, "f32") == 0) CHECK(got == one[i] && got.compare(0, alone[i].size(), alone[i]) == 0);
+        }
+    }
+    fs::rename(dir / "q8_0" / "mmproj-tiny.gguf", dir / "q8_0" / "elsewhere.gguf");
+    CHECK(throws([&] { load_model((dir / "q8_0" / "tiny.gguf").string(), cpu); }, "its encoder, mmproj-tiny.gguf, is not next to it"));
+
     // a variant the code does not implement
     write_tiny(dir / "gelu", "gelu");
     CHECK(throws([&] { load_model((dir / "gelu").string(), cpu); }, "hidden_act = gelu, only silu is supported"));
@@ -864,6 +985,7 @@ static void test_real(const std::string & path, const std::string & device) {
         for (size_t i = 0; i < ids.size(); ++i) compare("pipeline, all at once", i, transcript(client, ids[i]), alone[i]);
         std::printf("cohere: %zu clips through 6 slots at once against one at a time: %d differ\n", ids.size(), wrong - before);
     }
+    std::fflush(stdout); // CHECK leaves without it
     CHECK(wrong == 0);
 }
 #endif

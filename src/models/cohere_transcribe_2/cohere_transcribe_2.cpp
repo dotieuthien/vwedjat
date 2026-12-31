@@ -11,6 +11,8 @@
 //
 // Checkpoint: CohereLabs/cohere-transcribe-2.0 as published, safetensors in bfloat16 with
 // config.json, processor_config.json, generation_config.json and tokenizer.json.
+// Or the two GGUF files of llama.cpp's converter (ggml-org/cohere-transcribe-2.0-GGUF), next to
+// each other: --model takes the decoder's, the encoder's is mmproj-<the same name>.
 //
 // Transcription is greedy, verbatim and punctuated. Not implemented: the "clean" transcript
 // mode and the word timestamp heads (aux_ctc.*).
@@ -23,9 +25,12 @@
 
 #include "core/graph.hpp"
 
+#include <gguf.h>
+
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <filesystem>
 #include <functional>
 #include <numeric>
 #include <stdexcept>
@@ -37,7 +42,7 @@ namespace cohere_transcribe_2 {
 namespace {
 
 //
-// hparams: safetensors only (no GGUF of this model holds both the encoder and the decoder)
+// hparams and tokenizer: safetensors, and the two GGUF files of llama.cpp's converter
 //
 
 const char * const kConfigs[] = {"encoder_config.", "decoder_config."};
@@ -47,7 +52,127 @@ uint32_t    u32(const ModelLoader & ml, const std::string & key) { return ml.get
 float       f32(const ModelLoader & ml, const std::string & key) { return ml.get_f32({nullptr, key.c_str()}); }
 std::string str(const ModelLoader & ml, const std::string & key) { return ml.get_str({nullptr, key.c_str()}); }
 
+// The GGUF files of llama.cpp's converter: the decoder and the tokenizer in one, the encoder
+// in another next to it, "mmproj-<name of the first>" or the only mmproj-*.gguf there.
+constexpr const char * kGgufArch = "cohere_asr_v2";
+
+std::string mmproj_of(const std::string & decoder) {
+    namespace fs = std::filesystem;
+    const fs::path file(decoder), dir = file.has_parent_path() ? file.parent_path() : fs::path(".");
+    const fs::path same = dir / ("mmproj-" + file.filename().string());
+    if (fs::exists(same)) return same.string();
+    std::vector<std::string> found;
+    for (const fs::directory_entry & e : fs::directory_iterator(dir)) {
+        const std::string name = e.path().filename().string();
+        if (name.rfind("mmproj", 0) == 0 && e.path().extension() == ".gguf") found.push_back(e.path().string());
+    }
+    if (found.size() == 1) return found.front();
+    throw std::runtime_error("cohere-transcribe-2: " + decoder + " is the decoder; its encoder, " + same.filename().string() +
+                             ", is not next to it" + (found.empty() ? "" : ", and there are " + std::to_string(found.size()) + " other mmproj files"));
+}
+
+void rename_gguf(ModelLoader & dec, ModelLoader & enc) {
+    dec.rename(Format::GGUF, {
+        {R"(^token_embd\.)", "transf_decoder._decoder.embedding.token_embedding."},
+        {R"(^output_norm\.)", "transf_decoder._decoder.final_norm."},
+        {R"(^blk\.(\d+)\.attn_norm\.)", "transf_decoder._decoder.layers.$1.self_norm."},
+        {R"(^blk\.(\d+)\.attn_output\.)", "transf_decoder._decoder.layers.$1.self_attention.o_proj."},
+        {R"(^blk\.(\d+)\.attn_([qk])_norm\.)", "transf_decoder._decoder.layers.$1.self_attention.$2_norm."},
+        {R"(^blk\.(\d+)\.attn_([qkv])\.)", "transf_decoder._decoder.layers.$1.self_attention.$2_proj."},
+        {R"(^blk\.(\d+)\.ffn_norm\.)", "transf_decoder._decoder.layers.$1.ffn_norm."},
+        {R"(^blk\.(\d+)\.ffn_(up|gate|down)\.)", "transf_decoder._decoder.layers.$1.ffn.$2_proj."},
+        {R"(^dec\.blk\.(\d+)\.cross_attn_norm\.)", "transf_decoder._decoder.layers.$1.cross_norm."},
+        {R"(^dec\.blk\.(\d+)\.cross_attn_([qk])_norm\.)", "transf_decoder._decoder.layers.$1.cross_attention.$2_norm."},
+        {R"(^dec\.blk\.(\d+)\.cross_attn_([qkvo])\.)", "transf_decoder._decoder.layers.$1.cross_attention.$2_proj."},
+    });
+    enc.rename(Format::GGUF, {
+        {R"(^a\.conv1d\.)", "encoder.pre_encode.conv."},
+        {R"(^a\.pre_encode\.out\.)", "encoder.pre_encode.out."},
+        {R"(^a\.post_ln\.)", "encoder.final_norm."},
+        {R"(^mm\.a\.fc\.)", "transf_decoder._decoder.encoder_bridge."},
+        {R"(^a\.blk\.(\d+)\.ffn_(up|gate|down)\.)", "encoder.layers.$1.feed_forward1.$2_proj."},
+        {R"(^a\.blk\.(\d+)\.ffn_(up|gate|down)_1\.)", "encoder.layers.$1.feed_forward2.$2_proj."},
+        {R"(^a\.blk\.(\d+)\.ffn_norm\.)", "encoder.layers.$1.norm_feed_forward1."},
+        {R"(^a\.blk\.(\d+)\.ffn_norm_1\.)", "encoder.layers.$1.norm_feed_forward2."},
+        {R"(^a\.blk\.(\d+)\.ln1\.)", "encoder.layers.$1.norm_self_att."},
+        {R"(^a\.blk\.(\d+)\.attn_([qk])_norm\.)", "encoder.layers.$1.self_attn.$2_norm."},
+        {R"(^a\.blk\.(\d+)\.attn_([qkv]|out)\.)", "encoder.layers.$1.self_attn.linear_$2."},
+        {R"(^a\.blk\.(\d+)\.norm_conv\.)", "encoder.layers.$1.norm_conv."},
+        {R"(^a\.blk\.(\d+)\.conv_pw([12])\.)", "encoder.layers.$1.conv.pointwise_conv$2."},
+        {R"(^a\.blk\.(\d+)\.conv_dw\.)", "encoder.layers.$1.conv.depthwise_conv."},
+        {R"(^a\.blk\.(\d+)\.conv_norm\.)", "encoder.layers.$1.conv.batch_norm."},
+    });
+}
+
+// What the files do not say is what the converter checks before it writes them (the kind of
+// features, RoPE and activations), and the length the model's generation_config.json sets.
+Params load_params_gguf(const ModelLoader & dec, const ModelLoader & enc) {
+    const auto num = [](const ModelLoader & ml, const std::string & key) { return ml.get_u32({key.c_str(), nullptr}); };
+    const std::string d = std::string(kGgufArch) + ".", a = "clip.audio.";
+    const auto refuse = [&](const std::string & why) { throw std::runtime_error("cohere-transcribe-2: " + enc.path() + ": " + why); };
+    if (const std::string type = enc.get_str({"clip.projector_type", nullptr}, ""); type != kGgufArch) {
+        refuse("projector '" + type + "', expected " + kGgufArch);
+    }
+    if (num(enc, a + "subsampling_factor") != 8) refuse("a subsampling factor other than 8");
+    Params p;
+    p.sample_rate = 16000;
+    p.n_mels      = num(enc, a + "num_mel_bins");
+    p.n_fft       = 512;
+    p.win_length  = 400;
+    p.hop_length  = 160;
+    p.preemph     = 0.97f;
+    p.dither      = 1e-5f;
+    p.max_clip_s  = 35;
+    p.enc_embd    = num(enc, a + "embedding_length");
+    p.enc_layers  = num(enc, a + "block_count");
+    p.enc_heads   = num(enc, a + "attention.head_count");
+    p.enc_ff      = num(enc, a + "feed_forward_length");
+    p.conv_kernel = num(enc, a + "conv_kernel_size");
+    p.enc_eps     = enc.get_f32({(a + "attention.layer_norm_epsilon").c_str(), nullptr});
+    p.enc_rope_base = 10000.0f;
+    const TensorInfo * conv = enc.find_tensor("a.conv1d.0.weight");
+    if (!conv || conv->shape.size() != 4) refuse("no a.conv1d.0.weight of four dimensions");
+    p.sub_channels = uint32_t(conv->shape[3]);
+    p.vocab_size    = uint32_t(dec.get_str_array({"tokenizer.ggml.tokens", nullptr}).size());
+    p.dec_embd      = num(dec, d + "embedding_length");
+    p.dec_layers    = num(dec, d + "block_count");
+    p.dec_heads     = num(dec, d + "attention.head_count");
+    p.dec_kv_heads  = num(dec, d + "attention.head_count_kv");
+    p.dec_head_dim  = num(dec, d + "attention.key_length");
+    p.dec_ff        = num(dec, d + "feed_forward_length");
+    p.dec_eps       = dec.get_f32({(d + "attention.layer_norm_rms_epsilon").c_str(), nullptr});
+    p.dec_rope_base = dec.get_f32({(d + "rope.freq_base").c_str(), nullptr});
+    p.eos_id        = num(dec, "tokenizer.ggml.eos_token_id");
+    p.start_id      = num(dec, d + "decoder_start_token_id");
+    p.max_length    = 512;
+    if (p.n_mels == 0 || p.n_mels % 8 != 0 || p.conv_kernel % 2 != 1 || p.enc_heads == 0 || p.enc_embd % p.enc_heads != 0 ||
+        p.dec_kv_heads == 0 || p.dec_heads % p.dec_kv_heads != 0) {
+        refuse("mel bins, a convolution kernel or attention heads that the model cannot have");
+    }
+    return p;
+}
+
+void load_tokenizer_gguf(const ModelLoader & ml, Shared & s) {
+    s.vocab = ml.get_str_array({"tokenizer.ggml.tokens", nullptr});
+    s.special.assign(s.vocab.size(), false);
+    gguf_context * g = gguf_init_from_file(ml.path().c_str(), {/*no_alloc =*/ true, /*ctx =*/ nullptr}); // the loader has no arrays of integers
+    const int64_t id = g ? gguf_find_key(g, "tokenizer.ggml.token_type") : -1;
+    const bool ok = id >= 0 && gguf_get_arr_type(g, id) == GGUF_TYPE_INT32 && gguf_get_arr_n(g, id) == s.vocab.size();
+    for (size_t i = 0; ok && i < s.vocab.size(); ++i) {
+        if (static_cast<const int32_t *>(gguf_get_arr_data(g, id))[i] != 3) continue; // LLAMA_TOKEN_TYPE_CONTROL
+        s.special[i] = true;
+        s.token_ids[s.vocab[i]] = int32_t(i);
+    }
+    if (g) gguf_free(g);
+    if (!ok || s.p.eos_id >= s.vocab.size() || s.p.start_id >= s.vocab.size()) {
+        throw std::runtime_error("cohere-transcribe-2: " + ml.path() + ": tokenizer.ggml.token_type or the special tokens do not fit the vocabulary");
+    }
+    s.languages = ml.get_str_array({"general.languages", nullptr});
+    for (const std::string & l : s.languages) prompt(s, l); // every token a prompt needs is there
+}
+
 bool matches(const ModelLoader & ml) {
+    if (ml.format() == Format::GGUF) return ml.get_str({"general.architecture", nullptr}, "") == kGgufArch;
     return ml.format() == Format::Safetensors && ml.get_str({nullptr, "model_type"}, "") == "cohere_asr_v2";
 }
 
@@ -160,6 +285,11 @@ bool has_flash(ggml_backend_dev_t device, int64_t head_dim, int64_t n_heads) {
     return ggml_backend_dev_supports_op(device, ggml_flash_attn_ext(ctx.get(), heads(), heads(), heads(), mask, 1.0f, 0.0f, 0.0f));
 }
 
+void set_device(Shared & s, ggml_backend_dev_t device) {
+    s.device        = device;
+    s.flash_encoder = ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU && has_flash(device, s.p.enc_embd / s.p.enc_heads, s.p.enc_heads);
+}
+
 void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
     s.enc = EncoderWeights::declare(ml, s.p);
     s.dec = DecoderWeights::declare(ml, s.p);
@@ -169,8 +299,7 @@ void load_weights(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::
     for (uint32_t l = 0; l < s.p.enc_layers; ++l) ml.ignore_prefix(std::to_string(l) + ".");
     s.qkv         = std::make_unique<QkvWeights>(ml, s.p, device);
     weights       = ml.load(device);
-    s.device      = device;
-    s.flash_encoder = ggml_backend_dev_type(device) != GGML_BACKEND_DEVICE_TYPE_CPU && has_flash(device, s.p.enc_embd / s.p.enc_heads, s.p.enc_heads);
+    set_device(s, device);
 }
 
 //
@@ -519,7 +648,7 @@ public:
                           std::to_string(p.max_clip_s) + " s of audio and " + std::to_string(p.max_length) + " tokens, " +
                           std::to_string(n_tensors_) + " tensors";
         if (weights_) {
-            out += "; weights: " + std::to_string(weights_->count() + s_.p.enc_layers) + " tensors, " + std::to_string((weights_->bytes() + s_.qkv->bytes()) >> 20) +
+            out += "; weights: " + std::to_string(weights_->count() + s_.p.enc_layers + (s_.audio ? s_.audio->count() : 0)) + " tensors, " + std::to_string((weights_->bytes() + s_.qkv->bytes() + (s_.audio ? s_.audio->bytes() : 0)) >> 20) +
                    " MiB on " + ggml_backend_dev_name(weights_->device());
         }
         return out;
@@ -588,6 +717,21 @@ private:
 } // namespace
 
 void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_ptr<Weights> & weights) {
+    if (ml.format() == Format::GGUF) {
+        const std::unique_ptr<ModelLoader> audio = ModelLoader::open(mmproj_of(ml.path()));
+        s.p = load_params_gguf(ml, *audio);
+        load_tokenizer_gguf(ml, s);
+        if (!device) return;
+        rename_gguf(ml, *audio);
+        s.enc = EncoderWeights::declare(*audio, s.p);
+        s.dec = DecoderWeights::declare(ml, s.p);
+        for (const char * t : {"a.mel_filters", "a.window"}) audio->ignore_prefix(t); // computed here, as the converter does
+        s.qkv   = std::make_unique<QkvWeights>(*audio, s.p, device);
+        s.audio = audio->load(device);
+        weights = ml.load(device);
+        set_device(s, device);
+        return;
+    }
     s.p = load_params(ml);
     check_supported(ml, s.p);
     load_tokenizer(ml, s);

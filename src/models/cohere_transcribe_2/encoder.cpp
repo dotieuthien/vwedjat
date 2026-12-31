@@ -21,7 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <fstream>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -133,12 +133,16 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
         std::vector<float> cb = ml.read_host(n + "conv.depthwise_conv.bias", {d});
         const std::vector<float> weight = ml.read_host(n + "conv.batch_norm.weight", {d});
         const std::vector<float> bias   = ml.read_host(n + "conv.batch_norm.bias", {d});
-        const std::vector<float> mean   = ml.read_host(n + "conv.batch_norm.running_mean", {d});
-        const std::vector<float> var    = ml.read_host(n + "conv.batch_norm.running_var", {d});
-        ml.ignore_prefix(n + "conv.batch_norm.num_batches_tracked");
+        const bool               folded = ml.format() == Format::GGUF; // the statistics are in the weight and the bias already
+        std::vector<float> mean(size_t(d), 0.0f), var(size_t(d), 1.0f);
+        if (!folded) {
+            mean = ml.read_host(n + "conv.batch_norm.running_mean", {d});
+            var  = ml.read_host(n + "conv.batch_norm.running_var", {d});
+            ml.ignore_prefix(n + "conv.batch_norm.num_batches_tracked");
+        }
         for (int64_t c = 0; c < d; ++c) {
             const size_t i = size_t(c);
-            const float scale = weight[i] / std::sqrt(var[i] + kBatchNormEps);
+            const float scale = folded ? weight[i] : weight[i] / std::sqrt(var[i] + kBatchNormEps);
             for (int64_t k = 0; k < K; ++k) cw[size_t(c * K + k)] *= scale;
             cb[i] = (cb[i] - mean[i]) * scale + bias[i];
         }
@@ -169,15 +173,18 @@ EncoderWeights EncoderWeights::declare(ModelLoader & ml, const Params & p) {
 
 QkvWeights::QkvWeights(ModelLoader & ml, const Params & p, ggml_backend_dev_t device) {
     const int64_t d = p.enc_embd;
-    std::vector<std::string> names;
-    for (uint32_t l = 0; l < p.enc_layers; ++l) names.push_back("encoder.layers." + std::to_string(l) + ".self_attn.linear_");
+    std::vector<std::string> names, in_file; // find_tensor() takes the name in the file
+    for (uint32_t l = 0; l < p.enc_layers; ++l) {
+        names.push_back("encoder.layers." + std::to_string(l) + ".self_attn.linear_");
+        in_file.push_back(ml.format() == Format::GGUF ? "a.blk." + std::to_string(l) + ".attn_" : names.back());
+    }
     ctx_.reset(ggml_init({ggml_tensor_overhead() * names.size(), nullptr, /*no_alloc =*/ true}));
     if (!ctx_) throw std::runtime_error("cohere-transcribe-2: cannot create a ggml context for the attention weights");
-    for (const std::string & n : names) {
+    for (const std::string & n : in_file) {
         const TensorInfo * q = ml.find_tensor(n + "q.weight");
         if (!q) throw std::runtime_error("cohere-transcribe-2: " + ml.path() + ": tensor '" + n + "q.weight' is missing");
-        if (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_BF16) {
-            throw std::runtime_error("cohere-transcribe-2: " + ml.path() + ": tensor '" + n + "q.weight' is " + q->dtype + ", expected F32, F16 or BF16");
+        if (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_F16 && q->type != GGML_TYPE_BF16 && q->type != GGML_TYPE_Q8_0) {
+            throw std::runtime_error("cohere-transcribe-2: " + ml.path() + ": tensor '" + q->name + "' is " + q->dtype + ", expected F32, F16, BF16 or Q8_0");
         }
         layers_.push_back(ggml_new_tensor_2d(ctx_.get(), q->type, d, 3 * d));
     }
@@ -188,12 +195,15 @@ QkvWeights::QkvWeights(ModelLoader & ml, const Params & p, ggml_backend_dev_t de
         ggml_tensor * t = layers_[l];
         size_t at = 0;
         for (const char * part : {"q.weight", "k.weight", "v.weight"}) {
-            // floats and back: exact for the types above
-            const std::vector<float> values = ml.read_host(names[l] + part, {d, d});
-            std::vector<uint8_t>     bytes(ggml_row_size(t->type, d) * size_t(d));
-            if (t->type == GGML_TYPE_F32) std::memcpy(bytes.data(), values.data(), bytes.size());
-            else if (t->type == GGML_TYPE_F16) ggml_fp32_to_fp16_row(values.data(), reinterpret_cast<ggml_fp16_t *>(bytes.data()), d * d);
-            else ggml_fp32_to_bf16_row(values.data(), reinterpret_cast<ggml_bf16_t *>(bytes.data()), d * d);
+            ml.read_host(names[l] + part, {d, d}); // checks it, and counts it as used
+            const TensorInfo & info = *ml.find_tensor(in_file[l] + part);
+            std::vector<char> bytes(info.size);
+            std::ifstream in(info.file, std::ios::binary);
+            in.seekg(std::streamoff(info.offset));
+            if (info.type != t->type || !in.read(bytes.data(), std::streamsize(bytes.size()))) {
+                throw std::runtime_error("cohere-transcribe-2: " + info.file + ": tensor '" + info.name + "' is " + info.dtype + ", the others of its layer " +
+                                         ggml_type_name(t->type) + ", or the file is truncated");
+            }
             ggml_backend_tensor_set(t, bytes.data(), at, bytes.size());
             at += bytes.size();
         }

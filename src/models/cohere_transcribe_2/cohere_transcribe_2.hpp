@@ -146,6 +146,7 @@ struct Shared {
     std::map<std::string, int32_t> token_ids; // of the special tokens
     std::vector<std::string>       languages; // that a prompt can name
     std::unique_ptr<QkvWeights>    qkv;
+    std::unique_ptr<Weights>       audio;            // of the encoder's file, where it has one of its own (GGUF)
     ggml_backend_dev_t             device = nullptr; // null: loaded without weights
     bool                           flash_encoder = false; // the device has ggml's flash attention for the encoder's heads
 };
