@@ -19,8 +19,11 @@
 
 #include <ggml-backend.h>
 
+#include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace vwedjat {
 namespace cosyvoice_3_tts_streaming {
@@ -314,16 +317,61 @@ public:
     const char * name() const override { return "cosyvoice3_tts_engine_omni_scheduler"; }
 };
 
-// Token2Wav decides when a chunk is complete: its hop grows and the first one depends on the
-// voice's prompt, which the scheduler does not see. Every token goes to it as it comes.
+// The runner runs Token2Wav's flow, seconds long, one item after another: a second item in a
+// batch would only hold back the first one's audio. So a batch is one request, picked each
+// step: first those with no audio yet, oldest first, then the one whose audio runs out first
+// if played from when its first tokens came. Token2Wav decides where a chunk ends (its hop
+// grows and the first one depends on the voice's prompt); a request is woken once a chunk of
+// tokens waits, and gives them all.
 class CosyVoice3VocoderStreamingVocoderScheduler : public StreamingVocoderScheduler {
 public:
-    using StreamingVocoderScheduler::StreamingVocoderScheduler;
+    // first_audio: tokens before Token2Wav gives audio, at most; token_rate: tokens a second
+    CosyVoice3VocoderStreamingVocoderScheduler(const SchedulerParams & params, int64_t first_audio, double token_rate)
+        : StreamingVocoderScheduler(params), first_audio_(first_audio), token_rate_(token_rate),
+          seen_(size_t(params.max_slots)) {}
     const char * name() const override { return "cosyvoice3_vocoder_streaming_vocoder_scheduler"; }
 
 protected:
-    bool    is_ready(const Request & r) const override { return r.n_pending > 0; }
+    bool is_ready(const Request & r) const override {
+        return r.n_pending >= params().chunk || (r.input_closed && r.n_pending > 0);
+    }
     int64_t step_units(const Request & r) const override { return r.n_pending; }
+    bool    fits(const ScheduleBatch &, const Request &, int64_t) const override { return false; }
+
+    bool before(const Request & a, const Request & b) const override {
+        const bool new_a = a.n_past < first_audio_, new_b = b.n_past < first_audio_;
+        if (new_a != new_b) return new_a;
+        if (new_a) return since(a) < since(b);
+        return deadline(a) < deadline(b);
+    }
+
+    void plan(const std::vector<const Request *> & ready) override {
+        for (const Request * r : ready) {
+            Seen & s = seen_.at(size_t(r->slot));
+            if (s.id != r->id) s = {r->id, r->ready_since};
+        }
+    }
+
+private:
+    struct Seen {
+        RequestId         id = -1;
+        Clock::time_point since;
+    };
+
+    // when its first tokens came: before plan() has seen it, now
+    Clock::time_point since(const Request & r) const {
+        const Seen & s = seen_.at(size_t(r.slot));
+        return s.id == r.id ? s.since : r.ready_since;
+    }
+    // when a listener who started at since() runs out of the audio given so far
+    Clock::time_point deadline(const Request & r) const {
+        return since(r) + std::chrono::duration_cast<Clock::duration>(
+                              std::chrono::duration<double>(double(r.n_past) / token_rate_));
+    }
+
+    int64_t           first_audio_;
+    double            token_rate_;
+    std::vector<Seen> seen_; // per slot
 };
 
 //
@@ -364,6 +412,7 @@ public:
 
         SchedulerParams voc;                    // units: speech tokens in, PCM samples out; chunks are Token2Wav's
         voc.max_slots = tts.max_slots;
+        voc.chunk     = s_.p.chunk_tokens;      // tokens that wake a request
 
         return {{
             {"preprocessing", SchedulerKind::Simple,           pre, "tts_engine"},
@@ -375,7 +424,16 @@ public:
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         if (stage.name == "preprocessing") return std::make_unique<CosyVoice3PreprocessingSimpleScheduler>(stage.params);
         if (stage.name == "tts_engine")    return std::make_unique<CosyVoice3TtsEngineOmniScheduler>(stage.params);
-        if (stage.name == "vocoder")       return std::make_unique<CosyVoice3VocoderStreamingVocoderScheduler>(stage.params);
+        if (stage.name == "vocoder") {
+            // the first hop, padded so that the prompt and it make whole chunks, and the lookahead
+            const int64_t chunk = s_.p.chunk_tokens;
+            int64_t first_audio = 0;
+            for (const Speaker & sp : s_.speakers) {
+                const int64_t pad = (chunk - int64_t(sp.speech_tokens.size()) % chunk) % chunk;
+                first_audio = std::max(first_audio, chunk + pad + int64_t(s_.p.pre_lookahead_len));
+            }
+            return std::make_unique<CosyVoice3VocoderStreamingVocoderScheduler>(stage.params, first_audio, double(s_.p.token_rate));
+        }
         throw std::invalid_argument("cosyvoice-3-tts-streaming has no stage " + stage.name);
     }
 

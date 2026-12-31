@@ -330,7 +330,8 @@ private:
 
 // Streaming speech tokens -> PCM per slot, as CosyVoice2Model.tts streams: the flow runs
 // once token_hop tokens and the lookahead are there (the first hop padded so that prompt +
-// hop is whole chunks; the hop doubles up to 4 chunks), over every token so far; HiFT runs
+// hop is whole chunks; the hop doubles up to 4 chunks, and grows by the chunks that wait
+// when tokens come faster than the flow runs), over every token so far; HiFT runs
 // over all the mel so far and the samples not given yet come out.
 // TODO: keep the flow's and HiFT's state instead of recomputing from the start (O(n^2)).
 class Token2Wav {
@@ -341,7 +342,8 @@ public:
 
     void reset_slot(int slot, const Speaker & speaker);
     // Takes the slot's next tokens (kEndOfSpeech last when the stream ends) and returns the
-    // PCM they complete, possibly none.
+    // PCM they complete, possibly none. Runs the flow at most once: a hop takes in the whole
+    // chunks that wait past it, and the end of speech takes every token left.
     std::vector<float> push(int slot, const std::vector<int32_t> & tokens);
 
 private:

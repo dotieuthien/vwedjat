@@ -413,8 +413,43 @@ static void test_checkpoint_vocoder(const Shared & s, GraphRunner & gr) {
         for (size_t i = 0; i < 4800; ++i) e += double(pcm[k * 4800 + i]) * pcm[k * 4800 + i];
         rms_err = std::max(rms_err, std::fabs(std::sqrt(e / 4800) - kSegmentRms[k]) / kSegmentRms[k]);
     }
-    std::printf("vocoder: mel means within %.3f, F0 within %.1f%%, chunk energy within %.1f%%\n", mel_err, 100 * f0_err,
-                100 * rms_err);
+
+    // A backlog: the tokens come while the vocoder is busy. One flow call takes them in whole
+    // chunks of the DiT's mask, so the audio is that of the same tokens one at a time.
+    std::vector<int32_t> twice(std::begin(kForced), std::end(kForced));
+    twice.insert(twice.end(), std::begin(kForced), std::end(kForced));
+    const auto stream = [&](int slot, const std::vector<std::vector<int32_t>> & pushes) {
+        t2w.reset_slot(slot, s.speakers[0]);
+        std::vector<std::vector<float>> out;
+        for (const auto & tokens : pushes) out.push_back(t2w.push(slot, tokens));
+        return out;
+    };
+    std::vector<std::vector<int32_t>> one_by_one;
+    for (int32_t t : twice) one_by_one.push_back({t});
+    one_by_one.push_back({Token2Wav::kEndOfSpeech});
+    std::vector<float> slow, merged;
+    size_t slow_first = 0, slow_streamed = 0; // the samples of its first call, and of all but the last
+    for (const auto & out : stream(1, one_by_one)) {
+        if (slow_first == 0) slow_first = out.size();
+        slow_streamed = slow.size();
+        slow.insert(slow.end(), out.begin(), out.end());
+    }
+    const auto backlog = stream(2, {twice, {Token2Wav::kEndOfSpeech}});
+    CHECK(backlog[0].size() > slow_first); // more than the first hop in one call
+    for (const auto & out : backlog) merged.insert(merged.end(), out.begin(), out.end());
+    CHECK(merged.size() == slow.size());
+    // Compared where both streams' frames are chunk-causal. Past that, one at a time gets its
+    // last tokens from the final call, with full attention, and the energy moves by up to ~20%.
+    double merged_err = 0;
+    for (size_t k = 0; k + 4800 <= slow_streamed; k += 4800) {
+        double e1 = 0, e2 = 0;
+        for (size_t i = k; i < k + 4800; ++i) e1 += double(slow[i]) * slow[i], e2 += double(merged[i]) * merged[i];
+        merged_err = std::max(merged_err, std::fabs(std::sqrt(e2 / e1) - 1.0));
+    }
+    CHECK(merged_err < 0.1);
+
+    std::printf("vocoder: mel means within %.3f, F0 within %.1f%%, chunk energy within %.1f%% (%.1f%% in one hop)\n",
+                mel_err, 100 * f0_err, 100 * rms_err, 100 * merged_err);
     // Measured on the CPU: 0.000, 0.0%, 1.4%. On Metal 0.010, 3.5%, 5.2%: its matrix kernels
     // round both operands to F16, the mel moves by ~0.6% and F0, which follows the mel
     // closely, by up to 8 Hz.

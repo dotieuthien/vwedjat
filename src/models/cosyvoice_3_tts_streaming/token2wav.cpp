@@ -37,24 +37,24 @@ std::vector<float> Token2Wav::push(int slot, const std::vector<int32_t> & tokens
 
     const Params & p = s_.p;
     const int chunk = int(p.chunk_tokens), look = int(p.pre_lookahead_len);
-    std::vector<float> out;
-    for (;;) {
-        // the first hop is padded so that the prompt and it make whole chunks of the DiT's mask
-        const int n_prompt = int(st.speaker->speech_tokens.size());
-        const int pad      = st.token_offset == 0 ? (chunk - n_prompt % chunk) % chunk : 0;
-        const int hop      = st.hop + pad;
-        if (int(st.tokens.size()) - st.token_offset < hop + look) break;
-        const std::vector<float> pcm = step(st, st.token_offset + hop + look, false);
-        out.insert(out.end(), pcm.begin(), pcm.end());
-        st.token_offset += hop;
-        st.hop = std::min(4 * chunk, 2 * st.hop);
-    }
+    // The last call covers every token left, so it runs alone.
     if (end) {
-        const std::vector<float> pcm = step(st, int(st.tokens.size()), true);
-        out.insert(out.end(), pcm.begin(), pcm.end());
         st.done = true;
+        return step(st, int(st.tokens.size()), true);
     }
-    return out;
+    // the first hop is padded so that the prompt and it make whole chunks of the DiT's mask
+    const int n_prompt = int(st.speaker->speech_tokens.size());
+    const int pad      = st.token_offset == 0 ? (chunk - n_prompt % chunk) % chunk : 0;
+    const int avail    = int(st.tokens.size()) - st.token_offset - look;
+    if (avail < st.hop + pad) return {};
+    // One flow call a push: tokens that came while the vocoder was busy join the hop, in
+    // whole chunks. Every call goes over all the tokens again, so a backlog costs one call
+    // instead of several; whole chunks keep the frames given the same, as the mask is.
+    const int hop = st.hop + pad + (avail - st.hop - pad) / chunk * chunk;
+    const std::vector<float> pcm = step(st, st.token_offset + hop + look, false);
+    st.token_offset += hop;
+    st.hop = std::min(4 * chunk, 2 * st.hop);
+    return pcm;
 }
 
 // The flow over the first n_tokens tokens, its frames from token_offset on appended to the

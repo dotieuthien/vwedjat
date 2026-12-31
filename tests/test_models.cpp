@@ -7,6 +7,7 @@
 #include <gguf.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -384,13 +385,34 @@ int main(int argc, char ** argv) {
     CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
     {
-        // the vocoder takes every token as it comes: its runner works out the chunks
+        // the vocoder wakes a request once a chunk of tokens (25) waits, and gives it them all
         auto sched = tts->create_scheduler(config.stages[2]);
-        const RequestId id = sched->submit();
-        CHECK(sched->push_input(id, 5));
+        const Clock::time_point t0 = Clock::now();
+        const auto at = [&](double s) { return t0 + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s)); };
         ScheduleBatch batch;
-        CHECK(sched->next_batch(batch));
-        CHECK(batch.items.size() == 1 && batch.items[0].n_units == 5);
+        const auto run = [&](double s) {
+            batch = {};
+            CHECK(sched->next_batch(batch, nullptr, at(s)));
+            CHECK(batch.items.size() == 1); // one request a batch: its audio goes out when it is done
+            sched->commit(batch, at(s));
+            return batch.items.empty() ? RequestId(-1) : batch.items[0].id;
+        };
+        const RequestId a = sched->submit(t0), b = sched->submit(t0);
+        CHECK(sched->push_input(a, 5, false, t0));
+        CHECK(!sched->next_batch(batch, nullptr, t0));
+        CHECK(sched->push_input(a, 95, false, t0));
+        CHECK(run(0) == a && batch.items[0].n_units == 100);
+        CHECK(sched->push_input(b, 60, false, at(1)));
+        CHECK(run(1) == b);
+        // a's 100 tokens play until 4 s, b's 60 from 1 s until 3.4 s; c has no audio yet
+        const RequestId c = sched->submit(at(2));
+        for (RequestId id : {a, b, c}) CHECK(sched->push_input(id, 25, false, at(2)));
+        CHECK(run(2) == c);
+        CHECK(run(2) == b);
+        CHECK(run(2) == a);
+        // fewer than a chunk runs once the input is closed
+        CHECK(sched->push_input(a, 3, true, at(3)));
+        CHECK(run(3) == a && batch.items[0].n_units == 3);
     }
 
     // variants the code does not implement are refused
