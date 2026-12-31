@@ -153,3 +153,25 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
   `httplib.h` must see the same value, so it is set on the `httplib` target
   (`cmake/httplib.cmake`), never on one library or test.
+- **CosyVoice3 stops on 200 token ids, masks one.** Every LLM output id from
+  `speech_vocab_size` up (sos, eos, task_id, fill and 196 unused rows) ends generation, but
+  before `min_len` the reference masks only `speech_vocab_size` itself: the other special ids
+  can still end a request early.
+- **CosyVoice3's special text tokens are not in its tokenizer files.** `<|endofprompt|>`,
+  `[breath]`, the phoneme tokens and the rest are added at run time by `CosyVoice3Tokenizer`;
+  `CosyVoice-BlankEN/` alone splits `<|endofprompt|>` into pieces, and every prompt needs it.
+- **GGUF tensor names are at most 63 bytes.** A longer name writes but does not load
+  (`gguf_init_from_reader: tensor name ... is too long`); converters must check it.
+- **HiFT's waveform follows F0 to the last digit.** CosyVoice3's harmonic source adds F0 up
+  into a phase of thousands of radians, so a 1e-5 change in the mel moves the PCM sample by
+  sample while it sounds the same: compare HiFT's PCM given the reference's F0, and end to
+  end by energy or spectrum. A streaming vocoder keeps the F0 of the frames it already gave
+  (the reference recomputes it in double precision for the same reason).
+- **Metal's matrix kernels round F32 to F16.** `kernel_mul_mm_f32_f32` tiles both operands
+  in half precision: the CosyVoice3 flow's mel moves by ~0.6% on Metal, 5e-5 on the CPU.
+  Compare network tensors with the reference on the CPU; give GPU tolerances their own numbers.
+- **The CosyVoice3 DiT rotates only head 0.** x_transformers applies the rotary embedding to
+  the first `head_dim` features of the unsplit projection, so the other heads see no position
+  but the convolutional one.
+- **CosyVoice3's last streaming chunk is not chunk-causal.** The reference's final flow call
+  runs without `streaming` (full attention), the earlier ones with the chunk mask.
