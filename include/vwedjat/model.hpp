@@ -47,7 +47,9 @@ enum class Capability : uint32_t {
 
 class ModelCapabilities {
 public:
-    constexpr ModelCapabilities(std::initializer_list<Capability> capabilities = {}) {
+    // not a default argument below: GCC 11 then refuses `return {Capability::Speech};`
+    constexpr ModelCapabilities() = default;
+    constexpr ModelCapabilities(std::initializer_list<Capability> capabilities) {
         for (Capability c : capabilities) flags_ |= static_cast<uint32_t>(c);
     }
 
