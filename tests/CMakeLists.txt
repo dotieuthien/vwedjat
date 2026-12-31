@@ -36,6 +36,11 @@ vwedjat_test(test_kv_cache)
 target_include_directories(test_kv_cache PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/kv_cache.hpp
 vwedjat_test(test_layers)
 target_include_directories(test_layers PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_bpe_tokenizer "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_bpe_tokenizer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: layers/
+vwedjat_test(test_nemotronlabs_voicechat "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_nemotronlabs_voicechat PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/nemotronlabs_voicechat_s2s_streaming
+target_link_libraries(test_nemotronlabs_voicechat PRIVATE nlohmann_json::nlohmann_json) # voicechat_dumps.hpp reads a manifest
 vwedjat_test(test_cpu "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(test_cpu PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: core/cpu.hpp
 

@@ -8,7 +8,11 @@ add_library(vwedjat STATIC
     core/gguf_loader.cpp
     core/safetensors_loader.cpp
 
+    layers/bpe_tokenizer.cpp
+    layers/fastconformer.cpp
     layers/mel.cpp
+    layers/nemo_features.cpp
+    layers/rnnt.cpp
 
     scheduling/scheduler.cpp
     scheduling/simple_scheduler.cpp
@@ -48,6 +52,12 @@ add_library(vwedjat STATIC
     models/cosyvoice_3_tts_streaming/llm.cpp
     models/cosyvoice_3_tts_streaming/flow.cpp
     models/cosyvoice_3_tts_streaming/hift.cpp
+
+    models/nemotronlabs_voicechat_s2s_streaming/nemotronlabs_voicechat_s2s_streaming.cpp
+    models/nemotronlabs_voicechat_s2s_streaming/thinker.cpp
+    models/nemotronlabs_voicechat_s2s_streaming/transcript.cpp
+    models/nemotronlabs_voicechat_s2s_streaming/talker.cpp
+    models/nemotronlabs_voicechat_s2s_streaming/code2wav.cpp
 )
 add_library(vwedjat::vwedjat ALIAS vwedjat)
 

@@ -171,6 +171,29 @@ order. The encoder computes the position scores oldest key first and picks them 
 `next()`. The convolution caches stay in the encoder, which gives the padding items rows of their own
 there too: they are not K/V.
 
+### A history that only grows, and one kept twice: VoiceChat
+
+`VoiceChatThinkerKVCachePool` has one group for the 4 attention blocks among the LLM's 56: `Append`,
+8 K/V heads, a position a frame up to the longest conversation, K `DimFirst` and V `PositionFirst`.
+A call writes its positions, then reads the first 64, 128, ... positions of its conversations, the
+next size that holds the longest one: a graph per size, and the mask hides what a conversation does
+not have yet. A prefill writes several positions of one slot and commits them together. The
+Mamba-2 states stay in the LLM: they are not K/V. A pattern without attention has no pool, and
+counts its positions itself.
+
+`VoiceChatTalkerKVCachePool` is the speech generator's: one `Append` group over its 28 blocks, 16
+heads, the voice prompt's 37 positions and then a position a frame, with 2 * `max_slots` slots.
+The guidance computes every frame twice, with its text and without, so a conversation has two of
+the pool's slots (`row(slot, 0)`, `row(slot, 1)`), written and committed together. Every
+conversation starts behind the voice prompt: the prompt's frames are computed once, in slot 0,
+their keys and values read back into tensors of the speech generator's on the device, and a new
+request is `reset()` of both slots, one graph that writes the prompt's positions into them from
+there, and `commit()` of those. The frames follow.
+
+Both pools take their type from the checkpoint (`Params::kv_cache_type`): F32, or BF16 for a
+folder converted with it, which halves a slot's 3234 MiB and moves the speech generator's
+audio codes away from the reference's.
+
 ### An encoder-decoder
 
 A decoder with grouped K/V heads over text, and one K/V head per query head over the source.

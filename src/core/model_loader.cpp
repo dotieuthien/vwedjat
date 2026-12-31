@@ -6,6 +6,7 @@
 #include <ggml-alloc.h>
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -148,6 +149,30 @@ std::vector<int64_t> match_shape(const std::vector<int64_t> & want, const std::v
     return out;
 }
 
+// Bytes of one value of an integer tensor; 0 when its type is none of I8, I16, I32, I64.
+// Safetensors I64 has no ggml type here, so it is known by its name.
+size_t int_width(const TensorInfo & info) {
+    switch (info.type) {
+        case GGML_TYPE_I8:    return 1;
+        case GGML_TYPE_I16:   return 2;
+        case GGML_TYPE_I32:   return 4;
+        case GGML_TYPE_I64:   return 8;
+        case GGML_TYPE_COUNT: return info.dtype == "I64" ? 8 : 0;
+        default:              return 0;
+    }
+}
+
+// The tensor's bytes, as the file holds them. `what` names it in the error.
+std::vector<char> read_bytes(const TensorInfo & info, const std::string & what) {
+    std::vector<char> raw(info.size);
+    std::ifstream in(info.file, std::ios::binary);
+    in.seekg(std::streamoff(info.offset));
+    if (!in.read(raw.data(), std::streamsize(raw.size()))) {
+        throw std::runtime_error(what + ": file is truncated");
+    }
+    return raw;
+}
+
 } // namespace
 
 Weights::~Weights() {
@@ -217,7 +242,7 @@ ggml_tensor * ModelLoader::new_tensor(const std::string & name, ggml_type type, 
     return t;
 }
 
-const TensorInfo & ModelLoader::check(const std::string & name, const std::vector<int64_t> & shape) {
+const TensorInfo & ModelLoader::check(const std::string & name, const std::vector<int64_t> & shape, bool integer) {
     if (loaded_) {
         throw std::logic_error("ModelLoader: " + name + " declared after load()");
     }
@@ -226,7 +251,11 @@ const TensorInfo & ModelLoader::check(const std::string & name, const std::vecto
     if (used_[idx]) {
         throw std::logic_error("ModelLoader: " + where(name) + " declared twice");
     }
-    if (info.type == GGML_TYPE_COUNT) {
+    const size_t width = integer ? int_width(info) : 0;
+    if (integer && width == 0) {
+        throw std::runtime_error(where(name) + " has type " + info.dtype + ", which is not an integer type (I8, I16, I32, I64)");
+    }
+    if (!integer && info.type == GGML_TYPE_COUNT) {
         throw std::runtime_error(where(name) + " has type " + info.dtype + ", which ggml cannot load");
     }
     if (shape.empty() || shape.size() > GGML_MAX_DIMS) {
@@ -240,11 +269,11 @@ const TensorInfo & ModelLoader::check(const std::string & name, const std::vecto
     }
     int64_t ne[GGML_MAX_DIMS] = {1, 1, 1, 1};
     std::copy(resolved.begin(), resolved.end(), ne);
-    if (ne[0] % ggml_blck_size(info.type) != 0) {
+    if (!integer && ne[0] % ggml_blck_size(info.type) != 0) {
         throw std::runtime_error(where(name) + ": row of " + std::to_string(ne[0]) + " values is not a whole number of " +
                                  info.dtype + " blocks");
     }
-    const size_t expected = ggml_row_size(info.type, ne[0]) * size_t(ne[1] * ne[2] * ne[3]);
+    const size_t expected = (integer ? width * size_t(ne[0]) : ggml_row_size(info.type, ne[0])) * size_t(ne[1] * ne[2] * ne[3]);
     if (info.size != expected) {
         throw std::runtime_error(where(name) + ": holds " + std::to_string(info.size) + " bytes, a " + info.dtype + " " +
                                  shape_str(info.shape) + " tensor needs " + std::to_string(expected));
@@ -300,12 +329,7 @@ std::vector<float> ModelLoader::read_host(const std::string & name, const std::v
         throw std::runtime_error(where(name) + ": cannot convert " + info.dtype + " to float");
     }
 
-    std::vector<char> raw(info.size);
-    std::ifstream in(info.file, std::ios::binary);
-    in.seekg(std::streamoff(info.offset));
-    if (!in.read(raw.data(), std::streamsize(raw.size()))) {
-        throw std::runtime_error(where(name) + ": file is truncated");
-    }
+    const std::vector<char> raw = read_bytes(info, where(name));
     int64_t n = 1;
     for (int64_t d : info.shape) n *= d;
     std::vector<float> out(static_cast<size_t>(n));
@@ -313,6 +337,27 @@ std::vector<float> ModelLoader::read_host(const std::string & name, const std::v
         std::copy_n(reinterpret_cast<const float *>(raw.data()), n, out.data());
     } else {
         traits->to_float(raw.data(), out.data(), n);
+    }
+    return out;
+}
+
+std::vector<int64_t> ModelLoader::read_host_int(const std::string & name, const std::vector<int64_t> & shape) {
+    prepare();
+    if (!index_.count(name)) {
+        throw std::runtime_error(path() + ": missing tensor '" + name + "'");
+    }
+    const TensorInfo &      info  = check(name, shape, /*integer =*/ true);
+    const std::vector<char> raw   = read_bytes(info, where(name));
+    const size_t            width = int_width(info);
+    std::vector<int64_t>    out(raw.size() / width);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const char * at = raw.data() + i * width;
+        switch (width) {
+            case 1: { int8_t v;  std::memcpy(&v, at, 1); out[i] = v; break; }
+            case 2: { int16_t v; std::memcpy(&v, at, 2); out[i] = v; break; }
+            case 4: { int32_t v; std::memcpy(&v, at, 4); out[i] = v; break; }
+            default: std::memcpy(&out[i], at, 8); break;
+        }
     }
     return out;
 }

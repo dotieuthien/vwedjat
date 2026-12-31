@@ -43,6 +43,41 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   one. The weight comparison runs anywhere. Other Nemotron GGUFs on Hugging Face use other
   schemas and do not load.
 
+  VoiceChat's checkpoint test loads every weight on the CPU (41 GiB of memory, half a minute
+  once the file is cached); the folder also holds the base LLM's `tokenizer.json`:
+
+  ```sh
+  M=<folder of nvidia/NVIDIA-NemotronLabs-VoiceChat-11B>
+  VWEDJAT_TEST_VOICECHAT=$M VWEDJAT_TEST_VOICECHAT_TOKENIZER=$M/tokenizer.json \
+  ctest --preset cpu-release -R "voicechat|bpe_tokenizer"
+  ```
+
+  With the reference's dump cases it also compares every network, and a conversation end to
+  end, with what the reference computed (`docs/development.md`, "Compare a network with its
+  reference"). Run it on the CPU and on a GPU: the CPU is where a tensor is compared to
+  float32 rounding, the GPU where TF32 and calls of several conversations show. It takes 12
+  minutes on a CPU of 224 threads and a minute and a half on an H100.
+
+  ```sh
+  VWEDJAT_TEST_VOICECHAT=$M VWEDJAT_TEST_VOICECHAT_TOKENIZER=$M/tokenizer.json \
+  VWEDJAT_TEST_VOICECHAT_DUMPS=<folder of the dump cases> VWEDJAT_TEST_VOICECHAT_DEVICE=CUDA0 \
+  build/cuda-release/bin/test_nemotronlabs_voicechat build/cuda-release/tests
+  ```
+
+  `VWEDJAT_TEST_VOICECHAT_ONLY=<features|encoder|llm|transcript|tts|codec|chain|stages>` runs one
+  network's comparisons (`stages`: the pipeline's); `VWEDJAT_TEST_VOICECHAT_WAV_OUT=<folder>` keeps what the agent says
+  in the end to end cases.
+
+  The same commands take the folder with the LLM's matrices in BF16 (23 GiB in place of 41),
+  which this writes; the test has bounds of its own for it. `--parts all` also rounds the
+  speech generator's backbone and asks for BF16 attention caches (half the memory of a slot):
+  that folder gives the reference's text and not its audio codes, and the test has other
+  rules for it (`docs/development.md`, "Compare a network with its reference").
+
+  ```sh
+  uv run tools/convert/voicechat_to_bf16.py --model $M --out <new folder> [--parts all]
+  ```
+
 ## Conventions
 
 - Runtime concepts use sglang-omni's names (`Coordinator`, `Stage`, `ModelRunner`,
@@ -140,6 +175,86 @@ Causes of wrong results found so far. Add one whenever you find another.
   `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
   can move an encoder output, by a few percent or for one chunk by half, and change a
   borderline word. Float weights do not: compare tensors there.
+- **CUDA multiplies float matrices as TF32.** ggml's CUDA backend sets cuBLAS to
+  `CUBLAS_TF32_TENSOR_OP_MATH`, so an F32 `mul_mat` that goes through cuBLAS rounds its operands
+  to 10 bits of mantissa: 3.4e-4 against the same product in doubles on an H100 (Nemotron's
+  `joint.enc`). Two runs of one graph agree bit for bit; another graph shape, the CPU or a
+  float32 reference do not, so compare tensors with a bound and tokens exactly. A stream alone
+  hides most of it: VoiceChat's encoder, a frame a call, is 1.1e-4 from its reference, and the
+  same stream in a call of two 1.7e-2 from itself alone (2.5e-6 and 1.1e-3 with cuBLAS forced to
+  IEEE math). ggml's own kernels do the same from 4 columns on: an F32 matrix times up to 3
+  columns is IEEE (`mmvf`), times 4 to 16 on TF32 tensor cores (`mmf`), so VoiceChat's LLM is
+  3.3e-6 from its reference with one conversation in a call, and with 8 in a call 2.2e-3 from
+  itself alone (no token changed).
+- **`ggml_conv_2d` computes in half precision.** It makes F16 columns whatever the kernel's
+  type, and the product rounds an F32 kernel with them: the subsampling of a float32
+  FastConformer came out 1e-2 from its reference and the encoder's frames 5e-2 (VoiceChat, on
+  the CPU; 3e-6 since). `fastconformer.cpp` builds F32 columns for an F32 kernel; F16 kernels
+  (NVIDIA's Nemotron GGUF) stay on `ggml_conv_2d`.
+- **A cache-aware encoder's streaming steps are not its whole-signal pass.** NeMo's
+  `cache_aware_stream_step` and its `forward` over a whole recording pad the start of the
+  signal differently: VoiceChat's frames differ by 3.4e-2 in the reference itself. A live
+  stream is compared with the streaming steps.
+- **VoiceChat stores bfloat16 values as F32.** The encoder and the LLM of
+  `NVIDIA-NemotronLabs-VoiceChat-11B` (37.6 of 41.3 GiB) have the low 16 bits of every float at
+  zero; the RNNT, the speech generator and the codec are full F32. So the stored mel filterbank
+  and Hann window are the computed ones rounded to 8 bits of mantissa (2.8e-3 and 1.9e-3 of the
+  peak away), and the model was trained on them: use the stored ones, not `mel_filter_bank()`.
+- **Mamba-2 groups map to heads in blocks.** Head `h` reads the `B` and `C` of group
+  `h / (heads / groups)`: ggml's `ssm_scan` and the CUDA kernels the models are trained with
+  agree on it. A PyTorch fallback that tiles the groups (`h % groups`) computes another
+  function, 0.93 away on one layer of VoiceChat's LLM (8 groups, 128 heads): a reference run
+  off the GPU needs that corrected before anything is compared with it. Those kernels' dot
+  products are TF32 too (1.5e-3 a layer).
+- **VoiceChat's LLM weighs its input channels.** A position's input is the embedding of the
+  text token before, the frame and the embedding of the tool token before, each times a
+  weight of the config (`duplex_text_channel_weight`, `duplex_user_channel_weight`,
+  `duplex_function_channel_weight`), and the published tool weight is 2. A plain sum is
+  1.8e-1 of the input away and still gives most of the reference's tokens (2 of 252 differed
+  on a 10 s case): compare the input of block 0, not only the tokens.
+- **A soft-cap in a config need not be in the computation.** The subword encoder of VoiceChat's
+  speech generator has `attn_logit_softcapping` 50 (the library's default for its type), but
+  the library applies it only in its `eager` attention, and the model runs on PyTorch's
+  `scaled_dot_product_attention`, which has none. With the soft-cap the table of the text
+  tokens' embeddings is 6.3e-2 of its largest value from the reference's, without it 7.4e-7.
+  Ask the reference which attention it runs before porting one.
+- **`ggml_gelu` on the CPU reads a half-precision table** (`GGML_GELU_FP16`): input and output
+  are rounded to F16, where CUDA's is float. Through the 28 gated-MLP blocks of VoiceChat's
+  speech generator the mixture's logits came out 6.0e-4 from the reference instead of 6.4e-6,
+  and a free-running conversation left the reference's audio codes at frame 10 of 125.
+  `talker.cpp` composes the tanh GELU from float ops on the CPU.
+- **VoiceChat's codec needs float32 products.** Its decoder ends in the phases and
+  log-magnitudes of a spectrum, and the reference decodes it with TF32 off. With CUDA's
+  products as they come (TF32 from 4 columns on) the samples are up to 2.8e-2 of the
+  recording's peak from the reference's, nearly all of it from the two wide stages (9 and 63
+  time steps a frame of codes): float32 there alone leaves 5.3e-4. `code2wav.cpp` multiplies 3
+  columns at a time, which CUDA does without rounding: 1.1e-5, at 3.1 ms a frame of a
+  conversation on an H100 instead of 0.9.
+- **A mask does not hide what is no number.** VoiceChat's LLM and speech generator read the
+  cache rows of positions a conversation does not have yet and add -1e30 to their scores, which
+  gives a number exactly no weight and leaves a NaN a NaN. A conversation whose frames
+  overflowed left NaN keys in its slot, and every conversation after it in that slot came out
+  NaN from its first position: `reset_slot` clears the slot's rows, and a frame with a value
+  that is no number is refused. A debug build stops earlier: ggml's `rms_norm` asserts on an
+  input whose squares overflow.
+- **ggml reads the other operand of a product with a BF16 weight as bfloat16.** The CPU does at
+  any number of columns (`vec_dot_type`), CUDA from 2 on (`mmf` on tensor cores, cuBLAS past
+  16); a single column there is float32 (`mmvf`). VoiceChat's LLM with its matrices in BF16 is
+  on an H100 what the float32 file gives for a conversation alone in a call, 7.2e-3 from itself
+  alone with 8 in a call (2.2e-3 with float32 weights), and 7.5e-3 from the reference on the
+  CPU; no token changed. Only a product and `get_rows` take a BF16 weight: an `add` of an F32
+  and a BF16 tensor is an operation no backend has, and the scheduler aborts on it
+  (`GGML_ASSERT(*cur_backend_id != -1)`), so `VoiceChatLlm` checks the types when it is built.
+  A model of random weights shows none of this: the rounding changes one of its tokens, and
+  with it every position after.
+- **BF16 moves VoiceChat's audio codes, not its text.** The speech generator's backbone holds
+  float32 values (the LLM's are bfloat16 ones kept in float32), and what it computes picks a
+  component of a mixture and then the nearest row of 31 codebooks, where one margin in six to
+  ten is under 1e-3. With the backbone's matrices rounded to BF16 and both attention caches in
+  BF16 (`voicechat_to_bf16.py --parts all`), the mixture's logits are 1.2e-2 from the
+  reference's in place of 1.9e-4 and 5 to 14 of 100 frames have another code, on the CPU and
+  on an H100 alike; the LLM's output is 1.0e-3 away and every text token stays. The attention
+  cache alone in BF16 gave 2 such frames of 125. Compare a change with the float32 file.
 - **A Cohere sample on the edge.** In `ja_jp-1744__row_000641` a comma flips with the last bits of
   the encoder. On CUDA without the patch `test_cohere` fails on it, alone or in a batch of 8; the
   rest of its 28 samples match. Rewriting the batch norm folding did the same with the patch.

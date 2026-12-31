@@ -150,6 +150,7 @@ Streaming the response to a file upload still uses `Transcription`.
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Cohere Transcribe 2.0 (`cohere-transcribe-2`) | `encoder` [simple] → `decoder` [omni] | `fbank.cpp`, `encoder.cpp`, `decoder.cpp`, `slots.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| NemotronLabs VoiceChat 11B (`nemotronlabs-voicechat-s2s-streaming`) | `perception` [session] → `thinker` [session] → `talker` [session] → `code2wav` [session] | `layers/nemo_features.cpp`, `layers/fastconformer.cpp`, `thinker.cpp`, `talker.cpp`, `code2wav.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -179,6 +180,64 @@ Checkpoints:
 - **Cohere, GGUF:** the two files of llama.cpp's converter, `<name>.gguf` (decoder) and `mmproj-<name>.gguf`
   (encoder) next to it. `--model user/name` does not download the second one.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **NemotronLabs VoiceChat:** the folder of
+  [nvidia/NVIDIA-NemotronLabs-VoiceChat-11B](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B)
+  (`config.json` and `model.safetensors` as NeMo writes them, F32, 1632 tensors), with the
+  `tokenizer.json` of [nvidia/NVIDIA-Nemotron-Nano-9B-v2](https://huggingface.co/nvidia/NVIDIA-Nemotron-Nano-9B-v2)
+  put beside them: the checkpoint does not contain its LLM's tokenizer, and loading says so.
+  The model loads (41 GiB on the device; the codec's encoder is not needed) and declares
+  `conversation`. Its networks are a class each that keeps a conversation a slot and takes
+  several in a call (`VoiceChatLlm`, `VoiceChatTts`, `VoiceChatCodec`, behind the mel front end
+  and FastConformer of `layers/`), and each of its four stages runs one of them a frame of
+  80 ms a step, on the frames of every conversation that has one waiting:
+
+  | Stage | Its network | A frame in | A frame out |
+  |---|---|---|---|
+  | `perception` | the mel front end and the encoder (`layers/nemo_features.cpp`, `layers/fastconformer.cpp`) | 1280 PCM samples at 16 kHz | the encoder's frame, 1024 floats |
+  | `thinker` | the LLM (`VoiceChatLlm`, `thinker.cpp`) | that frame | the agent's text token of the position |
+  | `talker` | the speech generator (`VoiceChatTts`, `talker.cpp`) | that token | it and the frame's 31 audio codes |
+  | `code2wav` | the codec's decoder (`VoiceChatCodec`, `code2wav.cpp`) | those | 1764 PCM samples at 22.05 kHz and the token's text |
+
+  A slot holds the caches of a conversation of the longest length, 6144 frames (8 min 11 s):
+  3.2 GiB of attention keys and values, so `--s2s.engine.max_slots` (4 by default) is a choice
+  of memory. The thinker's and the talker's are a `KVCachePool` each
+  (`VoiceChatThinkerKVCachePool`, `VoiceChatTalkerKVCachePool`: [KV cache](kv-cache.md)); the
+  Mamba-2 states stay in the LLM and the encoder's window in `layers/fastconformer.cpp`. The
+  frame after the last fails its conversation alone: the thinker's scheduler runs it in a batch
+  of its own.
+  The LLM's matrices can be BF16: the published file keeps bfloat16 values in their float32
+  tensors, so `tools/convert/voicechat_to_bf16.py` writes 123 of them in half the bytes
+  with no value changed, and the model takes 23.4 GiB on the device in place of 41.0.
+  `VoiceChatLlm` accepts BF16 for the weight of a product and for the embedding table, and
+  refuses any other type, there or elsewhere. What changes is the products' other operand,
+  which ggml reads as bfloat16 beside a BF16 weight: on a GPU from 2 columns on, so a
+  conversation alone in a call computes what the float32 file gives it and 8 in a call are
+  7.2e-3 from each alone (2.2e-3 with float32 weights, whose products are TF32 from 4 columns
+  on); on the CPU at any number of columns, 7.5e-3 from the reference. No token changed in
+  either.
+  `--parts all` trades the reference's audio for memory. It also rounds the 196 matrices of the
+  speech generator's backbone to BF16 (float32 values: this changes them) and writes
+  `vwedjat.kv_cache_type = "bf16"` into the folder's `config.json`, which `Params::kv_cache_type`
+  reads: both attention caches are then BF16, 1617 MiB a slot in place of 3234, and the weights
+  22.3 GiB. `VoiceChatTts` accepts BF16 for the backbone's matrices only; the encoder, the
+  layers around the backbone and the codec stay float32 (`bf16_weight()` names what may be
+  BF16, and a file with anything else in it is refused). Against the reference on an H100 the
+  LLM's output is 1.0e-3 away in place of 3.3e-6 and no text token changes. The speech
+  generator's output is up to 1.3e-2 away and its mixture's logits 1.2e-2 (1.6e-5 and 1.9e-4
+  with float32), and 5 to 14 of 100 frames computed on the reference's codes have a code that
+  is not the reference's, some from another component of the mixture; on its own codes a
+  conversation leaves the reference's after 14 to 36 frames. The agent says the same words in
+  another rendering of the voice.
+  Not written yet, each a `TODO` in the code: a system prompt, a seed and tools per conversation
+  (request params do not reach the stages), the user's words (`VoiceChatTranscript` is written
+  and compared, but a stage can send the client only the last stage's text), and the rate of
+  the output: `Model::sample_rate()` is one number, the input's here, and the agent's audio is
+  at 22.05 kHz.
+  `tests/test_nemotronlabs_voicechat.cpp` runs the stages on small random weights through the
+  pipeline and compares them with the networks called directly. It loads every weight when
+  `VWEDJAT_TEST_VOICECHAT` names the folder, and compares every network, a conversation end to
+  end and the stages with the reference's tensors when `VWEDJAT_TEST_VOICECHAT_DUMPS` names
+  its dump cases ("Compare a network with its reference").
 
 ## Layout
 
@@ -197,7 +256,8 @@ include/vwedjat/            public API
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
                               the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
-  layers/                     blocks shared by models: mel filterbank
+  layers/                     blocks shared by models: mel filterbank, NeMo's features (audio to log-mel
+                              frames), cache-aware FastConformer, RNNT decoder, byte-level BPE tokenizer
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
   serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
@@ -353,6 +413,62 @@ review it (`.github/CODEOWNERS`).
 Rewrite networks as plain ggml graph code in this layout; don't vendor another
 project's runtime. Keep the original license header on every ported file, and note
 that the file was modified.
+
+### Compare a network with its reference
+
+A ported network is compared with what its reference computed for the same checkpoint and
+input, tensor by tensor, before its output is: a model that is nearly right still gives most
+of the right tokens (`AGENTS.md`, Pitfalls). The reference's tensors come as *dump cases*,
+which `tests/voicechat_dumps.hpp` reads. A case is a folder with a `manifest.json` and one
+raw little-endian file a tensor, outermost dimension first, without a batch dimension:
+
+```json
+{"prompt_len": 8, "positions": 134, "force_bos_position": -1, "wav": "/path/of/the/user_16k.wav",
+ "settings": {"speech_generation": {"guidance_scale": 0.2, "noise_scale": 0.0, "top_p_or_k": 1}},
+ "tensors": [{"name": "enc", "dtype": "f32", "shape": [126, 1024], "file": "enc.bin"},
+             {"name": "text_tokens", "dtype": "i64", "shape": [134], "file": "text_tokens.bin"}]}
+```
+
+The cases are made outside this repository, by running the model's published inference code
+with forward hooks on its modules: float32 weights and activations, TF32 off, the text
+greedy. The PR that adds a comparison records the reference's commit, the checkpoint's
+revision, the input and the commands; a case made on another machine has to give the same
+bytes twice there before it is compared with anything.
+
+VoiceChat's test reads these cases, all of the first 10 s of one recording of a user:
+
+| Case | What ran | Compared with |
+|---|---|---|
+| `turn_taking_10s`, `prompt_10s`, `greeting_10s` | the whole model: no system prompt, one of 8 tokens, and the agent's turn started from outside at frame 31 | the mel frames, the LLM position by position (its input, five blocks, both heads), the user's transcript, the speech generator frame by frame on the reference's codes |
+| `encoder_stream` | the encoder a chunk a call, on the first case's mel frames | the encoder: a stream is not the pass over a whole recording that the cases above took their frames from |
+| `subword_table` | the speech generator's embedding of every text token | the table the engine computes when it loads |
+| `<case>_sampled` | the speech generator alone on a case's text tokens, with the checkpoint's sampling and every draw recorded | the speech generator with those draws, and the codec: with the most likely component and no noise the agent is close to silent, so these are the cases with speech |
+| `<case>_steps`, `<case>_steps_sampled` | the whole model again with the encoder's streaming steps in place of its one pass, and their sampled twins | a conversation end to end from the audio alone (`test_frame_chain`); the stages on the case without a prompt: the recording through the pipeline gives the reference's text tokens (`test_stages_checkpoint`) |
+
+`wav_stream` in a case is its codes decoded a frame a call, as a live stream decodes them: the
+whole-signal decode two frames of the spectrum late.
+
+Three rules of the comparison:
+- **Tokens are compared exactly**, except where the reference's own two best logits are
+  closer than 1e-3: there either is right, and the test prints the position.
+- **Audio codes are near ties by nature** (one in six to ten margins between a codebook's two
+  nearest rows is under 1e-3), and a frame's codes are computed from those of the frame
+  before. So a frame is given the reference's codes of the frame before, a code may differ
+  where the reference's margin is under 1e-2, and a run on its own codes has to follow the
+  reference only up to its first such frame.
+- **Tensors are compared with a bound** that is about three times what was measured, with the
+  measurement in a comment beside it, separately for a GPU where its products are TF32 and for
+  the LLM's matrices in BF16.
+- **A checkpoint of `voicechat_to_bf16.py --parts all` has rules of its own**: the text tokens
+  are still compared exactly, the speech generator's tensors with that checkpoint's bounds,
+  and a code may differ anywhere, in at most 40 of 100 frames (14 measured).
+
+`VWEDJAT_TEST_VOICECHAT_DEVICE` names the device (default: the CPU),
+`VWEDJAT_TEST_VOICECHAT_ONLY` one of `features`, `encoder`, `llm`, `transcript`, `tts`, `codec`,
+`chain` or `stages`, and `VWEDJAT_TEST_VOICECHAT_WAV_OUT` a folder for what the agent says in the end to
+end cases, to listen to. All of it takes 12 minutes on a CPU of 224 threads and a minute and
+a half on an H100; `chain` alone 3 minutes and half a minute, `stages` alone 4.5 minutes on that
+CPU.
 
 ## Conventions
 
