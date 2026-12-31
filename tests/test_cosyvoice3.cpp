@@ -452,7 +452,7 @@ static void test_checkpoint_vocoder(const Shared & s, GraphRunner & gr) {
                 mel_err, 100 * f0_err, 100 * rms_err, 100 * merged_err);
     // Measured on the CPU: 0.000, 0.0%, 1.4%. On Metal 0.010, 3.5%, 5.2%: its matrix kernels
     // round both operands to F16, the mel moves by ~0.6% and F0, which follows the mel
-    // closely, by up to 8 Hz.
+    // closely, by up to 8 Hz. On CUDA (a T4, F16 weights) 0.041, 3.5%, 4.7%.
     CHECK(mel_err < 0.05);
     CHECK(f0_err < 0.06);
     CHECK(rms_err < 0.15);
@@ -523,9 +523,12 @@ static void test_checkpoint() {
     }
     CHECK(step == kForcedArgmax.size());
     std::printf("checkpoint on %s: %zu greedy tokens match, logits within %.2e\n", device, greedy.tokens.size(), worst);
-    // F32 weights; logits are ~16 with a spread of 3-5. Measured 3.7e-3 on the CPU and 4.8e-3
-    // on Metal, the same with an F32 KV cache: summation order, not the cache's F16.
-    CHECK(worst < 1e-2);
+    // Logits are ~16 with a spread of 3-5. F32 weights: measured 3.7e-3 on the CPU and 4.8e-3
+    // on Metal, the same with an F32 KV cache: summation order, not the cache's F16. F16
+    // weights: 7.8e-3 on Metal, 1.3e-2 on CUDA (a T4) and 2.3e-2 (an L4), whose F16 matrix
+    // products round the activations to F16 as well.
+    const bool f16 = s.llm.layers.front().wq->type != GGML_TYPE_F32;
+    CHECK(worst < (f16 ? 3e-2 : 1e-2));
 
     test_checkpoint_frontend(s);
     test_checkpoint_vocoder(s, gr);
