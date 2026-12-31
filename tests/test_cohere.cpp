@@ -422,7 +422,7 @@ static void test_tiny(const fs::path & dir) {
         const auto frames = [&](size_t i) { return int(enc[i].size() / 32); };
         const auto near = [](const float * a, const float * b) {
             for (int v = 0; v < kVocab; ++v) {
-                if (std::fabs(a[v] - b[v]) > 1e-4f) return false;
+                if (std::fabs(a[v] - b[v]) > 1e-3f) return false;
             }
             return true;
         };
@@ -448,7 +448,7 @@ static void test_tiny(const fs::path & dir) {
         decoder.forward({0, 1}, {{40, 20}, {40, 20}}, &both);
         CHECK(near(both.data(), both.data() + kVocab));
         CHECK(throws([&] { decoder.forward({1, 1}, {{1}, {1}}, &step); }, "in the batch twice"));
-        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(kMaxLength, 1)}, &step); }, "cannot take"));
+        CHECK(throws([&] { decoder.forward({1}, {std::vector<int32_t>(128, 1)}, &step); }, "cannot take"));
         const std::vector<float> too_long(size_t(s.p.max_encoder_frames() + 1) * 32);
         CHECK(throws([&] { decoder.begin({{0, too_long.data(), int(too_long.size() / 32)}}); }, "encoder frames"));
     }

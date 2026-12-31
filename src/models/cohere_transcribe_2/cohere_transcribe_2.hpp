@@ -123,6 +123,20 @@ void load(ModelLoader & ml, ggml_backend_dev_t device, Shared & s, std::unique_p
 // Tensors of a network's last forward by name, for the tests that compare them with a reference.
 using Trace = std::map<std::string, std::vector<float>>;
 
+// The rows of the tensors that hold one of every layer, as views in a graph. A graph built
+// here has them before its operations: ggml runs a norm with its scale, or an activation with
+// the product after it, as one kernel only where nothing is between them.
+class LayerRows {
+public:
+    explicit LayerRows(ggml_context * ctx) : ctx_(ctx) {}
+    ggml_tensor * get(ggml_tensor * t, uint32_t layer);
+    void          expand(ggml_cgraph * gf, const std::vector<ggml_tensor *> & outputs) const;
+
+private:
+    ggml_context *             ctx_;
+    std::vector<ggml_tensor *> views_;
+};
+
 // Log-mel features of a whole utterance, normalized over it.
 class Fbank {
 public:
@@ -159,6 +173,7 @@ private:
 class CohereDecoderKVCachePool : public KVCachePool {
 public:
     enum Group { kSelf, kCross };
+    static constexpr int64_t kCrossBlock = 32; // frames that a write of the cross-attention stores side by side
     CohereDecoderKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots);
 };
 

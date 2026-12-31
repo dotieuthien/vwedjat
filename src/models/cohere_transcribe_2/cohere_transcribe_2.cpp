@@ -396,7 +396,7 @@ public:
     }
 
     PipelineConfig pipeline_config() const override {
-        // TODO: tune the limits; these bound the memory (a decoder slot holds about 43 MiB of K/V)
+        // TODO: tune the limits; these bound the memory (a decoder slot holds about 24 MiB of K/V)
         SchedulerParams enc; // units: PCM samples in, encoder floats out
         enc.max_slots       = 64;
         enc.max_batch_size  = 16;
