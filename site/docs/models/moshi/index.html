@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Moshi · vwedjat</title>
-  <meta name="description" content="Moshi support is coming soon to vwedjat.">
+  <meta name="description" content="Run Moshi, a full-duplex speech-to-speech model, with vwedjat.">
   <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -21,7 +21,14 @@
     <article class="prose">
       <a href="../">All models</a>
       <h1>Moshi</h1>
-      <p class="lead">Full-duplex voice conversations · Coming soon</p>
+      <p class="lead">Full-duplex voice conversations. Moshi listens and speaks at the same time.</p>
+      <h2>Prepare a checkpoint</h2>
+      <ul>
+        <li><strong>Safetensors (BF16, 15 GB):</strong> put the files of <a href="https://huggingface.co/kyutai/moshiko-pytorch-bf16">kyutai/moshiko-pytorch-bf16</a> (LM, Mimi, SentencePiece model) in one folder, with a <code>config.json</code> of the LM’s arguments and <code>"model_type": "moshi"</code>. Kyutai’s repo does not have that file.</li>
+        <li><strong>GGUF (Q8_0, 8.5 GB):</strong> convert the same files with <code>tools/convert/moshi_to_gguf.py</code>.</li>
+      </ul>
+      <h2>Inspect a checkpoint</h2>
+      <pre><code class="language-bash">vwedjat inspect --model models/moshi.gguf</code></pre>
       <nav class="pager" data-docs-pager></nav>
     </article>
     <aside class="toc"><div class="toc-title">On this page</div><nav data-toc></nav></aside>

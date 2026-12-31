@@ -149,6 +149,7 @@ Streaming the response to a file upload still uses `Transcription`.
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
+| Moshi 7B (`moshi-s2s-streaming`) | `mimi_encoder` [session] → `lm` [session] → `mimi_decoder` [session] | `mimi.cpp`, `lm.cpp`, `attention.cpp`, `sampling.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
 Nemotron as one `asr` stage; here its mel front end, encoder and decoder are a stage each, so that
@@ -156,6 +157,33 @@ the CPU work of the first and the last does not hold back the encoder's thread. 
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
 file and a live stream take the same path: one chunk per encoder call, and the caches carry the
 stream into the next.
+
+Moshi is full duplex: each 80 ms frame of the user's audio gives, one frame later, 80 ms of
+the assistant's audio and its text. The `lm` stage feeds its own output of a frame back
+into the next step (`FrameAligner`), so the Temporal Transformer and the DepFormer stay in
+one stage; stages cannot feed back into an earlier stage yet. Each stream starts with the same
+seed and samples text at temperature 0.7 with top-k 25 and audio at 0.8 with top-k 250.
+Each stage runs one graph per batch of complete frames, one frame per ready stream: its
+scheduler (`Moshi<Stage>SessionScheduler`) uses the `chunked_session` hooks with the stage's
+chunk, one frame.
+The LM graph (`moshi_lm`) keeps the same rows through Temporal and all eight DepFormer
+steps. KV caches, convolution histories, alignment and RNG state follow the session
+slot when batch order changes. Attention updates the cache by slot and masks shorter
+histories to the longest active prefix. To stabilize reductions on accelerators,
+Moshi rounds this length up to 128, 256 or the next multiple of 512 positions,
+capped at the ring size.
+DepFormer uses its exact depth. Mimi masks the position overwritten by the second
+query at wraparound.
+
+Within the LM, `mimi_encoder` and `mimi_decoder`, the spans `build`, `alloc`, `upload`,
+`compute` and `read` time the phases of a graph, including building it on the host, allocating it, copying the inputs in, running
+it, and reading the outputs back. The Temporal hidden state stays in
+the graph and each sampled id indexes the next codebook's embedding. The host reads all rows of
+text and audio IDs together. On accelerators, the host supplies one vector of
+uniform draws for batched top-k sampling (`sampling.cpp`). CPU workers handle disjoint rows with
+`pick_token` inside the graph to preserve double-precision sampling.
+Float rounding and tied logits can change seeded draws across backends. The checkpoint
+test makes it greedy (`set_sampling`) to compare with moshi-ggml.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -168,6 +196,19 @@ Checkpoints:
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
+- **Moshi, safetensors (BF16):** kyutai's files from
+  [kyutai/moshiko-pytorch-bf16](https://huggingface.co/kyutai/moshiko-pytorch-bf16) (or moshika)
+  as they are: `model.safetensors` (the LM), the Mimi checkpoint and the SentencePiece model,
+  in one folder with a `config.json` of the LM's arguments in kyutai's format (`MOSHI_7B` in
+  `tools/convert/moshi_to_gguf.py`) plus `"model_type": "moshi"`; kyutai's repo has none, and
+  `"tokenizer_name"` names the SentencePiece model if it is not `tokenizer_spm_32k_3.model`.
+  The model reads kyutai's names and layouts: the DepFormer's attention packed for all steps in
+  one matrix per layer (each step reads its rows), Mimi's convolutions relaid and its
+  codebooks computed from the EMA sums at load time.
+- **Moshi, GGUF (Q8_0):** one file holding the LM, Mimi and the tokenizer's pieces, written by
+  `tools/convert/moshi_to_gguf.py` from the same files. The keys in `moshi_s2s_streaming.cpp`
+  define what it writes; a Moshi GGUF without Mimi is refused.
+- Moshi: each slot of the `lm` stage holds 3000 MiB of F32 K/V, so the stages keep 2 slots.
 
 ## Layout
 
@@ -241,7 +282,9 @@ they apply:
 Audio counts as processed when the terminal stage says so: a runner sets
 `ModelRunnerOutput::audio_done` to the samples of the request that are through the whole
 pipeline once that output is out (Nemotron's decoder: those behind the encoder chunks it
-has decoded, each sample once whatever the chunks' overlap and padding). The Coordinator
+has decoded, each sample once whatever the chunks' overlap and padding; Moshi's Mimi
+decoder: one input frame more than it has output, as the LM's first step gives none, so
+the first input frame is reported with the second). The Coordinator
 keeps the largest, never more than it received, and counts the rest of a request when it
 completes, so a model that says nothing is counted at the end of each request. A client
 that asks for it (`OmniRequest::report_progress`; `/v1/realtime?progress=true` sends it

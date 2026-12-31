@@ -37,7 +37,7 @@ vwedjat is a lightweight C++17 inference engine for speech models built on
 | Cohere Transcribe 2 | ASR | Planned |
 | CosyVoice3 | Text to speech | In development |
 | ZeroTTS | Text to speech | Planned |
-| Moshi | Full-duplex speech | Planned |
+| [Moshi](https://huggingface.co/kyutai/moshiko-pytorch-bf16) | Full-duplex speech | [Available](https://dotieuthien.github.io/vwedjat/docs/models/moshi/) |
 
 ## Getting started
 

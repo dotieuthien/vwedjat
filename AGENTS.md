@@ -40,6 +40,10 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
   GPU, or `VWEDJAT_TEST_NEMOTRON_DEVICE=<name from vwedjat devices>`, and are skipped without
   one. The weight comparison runs anywhere. Other Nemotron GGUFs on Hugging Face use other
   schemas and do not load.
+  Moshi: `VWEDJAT_TEST_MOSHI=<GGUF from tools/convert/moshi_to_gguf.py>` and
+  `VWEDJAT_TEST_MOSHI_REF=<folder of moshi-ggml outputs>`; `tests/test_moshi.cpp` lists the files.
+  `VWEDJAT_TEST_MOSHI_SAFETENSORS=<kyutai's files and a config.json>` also compares their
+  weights with the GGUF's and runs the same test on them.
 
 ## Conventions
 
@@ -150,6 +154,26 @@ Causes of wrong results found so far. Add one whenever you find another.
 - **Fetched headers keep their archive time** with `DOWNLOAD_EXTRACT_TIMESTAMP TRUE`: after a
   version bump, objects built against the old header are not rebuilt and mix two ABIs
   (a crash in httplib). Keep it `FALSE`.
+- **CPU custom ops can run on every worker even with one requested task.** Guard
+  single-writer callbacks with `ith == 0` so a draw advances the RNG exactly once.
+- **ggml_top_k returns unordered indices.** Sort the selected logits before building the
+  sampling CDF to preserve the host sampler's interval order for distinct logits.
+- **Moshi feeds back its raw output.** The LM's next input is the frame it generated,
+  G[t]; the aligned frame (text and codebook 0 of G[t-1], codebooks 1.. of G[t]) only goes
+  to the decoder. Feeding the aligned frame back shifts the codebooks against each other.
+  The LM's first step reads initial tokens only and outputs nothing.
+- **Moshi run greedy barely speaks.** With argmax tokens it greets, then stays silent through
+  the user's turns; it needs sampling (`Sampling`, Moshi's defaults). Greedy is only for
+  comparing with a reference (`set_sampling`).
+- **Mimi's downsampling conv pads its first frame by repeating the first sample**; the
+  SEANet convs pad with zeros.
+- **Mimi's attention ring at wraparound.** Mimi stores both keys of a 25 Hz pair before
+  either query; once the 250-position ring wraps, the first query masks the slot the
+  second key overwrites.
+- **BF16 matmuls on CUDA depend on the batch size.** On Ampere, ggml-cuda runs a BF16
+  `mul_mat` of one row with MMVF and of two or more with MMF or cuBLAS, so a row batched
+  with another does not give the same bits as alone (Moshi from kyutai's BF16 files: two
+  streams differ from one). Q8_0 weights (mmvq) do.
 - **`CPPHTTPLIB_OPENSSL_SUPPORT` changes httplib's classes.** Every file that includes
   `httplib.h` must see the same value, so it is set on the `httplib` target
   (`cmake/httplib.cmake`), never on one library or test.
