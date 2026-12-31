@@ -22,21 +22,25 @@
       <a href="../">All models</a>
       <h1>Zipformer</h1>
       <p class="lead">Count complete audio files arriving together. If a voice activity detector sends clips only after speech ends, count simultaneous uploads, not connected microphones.</p>
-      <h2>Start the server</h2>
-      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
-      <h3 id="cuda">CUDA</h3>
-      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en \
-  --device CUDA0 --port 8080</code></pre>
-      <h3 id="cpu">CPU</h3>
-      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en \
-  --device CPU --port 8080</code></pre>
-      <h3 id="metal">Metal (Apple silicon)</h3>
-      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en \
-  --device MTL0 --port 8080</code></pre>
-      <p>All three commands use the <a href="https://huggingface.co/dotieuthien/zipformer-en">English FP32 safetensors checkpoint</a>.</p>
+      <h2 id="start">Start the server</h2>
+      <p>The first run downloads the weights to the Hugging Face cache. Later runs reuse the files. The API and the web UI are on <a href="http://localhost:8080/">localhost:8080</a>.</p>
+      <h3 id="safetensors">Safetensors (FP32)</h3>
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors</code></pre>
+      <p>This is the <a href="https://huggingface.co/dotieuthien/zipformer-en">English checkpoint</a>. Transcripts are in capital letters without punctuation.</p>
+      <h3 id="device">Choose a device</h3>
+      <p>By default, vwedjat uses the first GPU it finds and falls back to the CPU. Run <code>vwedjat devices</code> to see the names available in <a href="../../installation/">your build</a>. Append one option to the command.</p>
+      <ul>
+        <li id="cuda">NVIDIA GPU — <code>--device CUDA0</code></li>
+        <li id="metal">Apple silicon — <code>--device MTL0</code></li>
+        <li id="cpu">CPU — <code>--device CPU</code></li>
+      </ul>
+      <h3 id="local">Use files already on disk</h3>
+      <p>Pass the folder containing <code>config.json</code>, <code>model.safetensors</code> and <code>bpe.model</code>. Omit <code>--load-format</code> for local paths.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/zipformer-en/</code></pre>
+      <p>Once the server starts, <a href="#check">send a WAV file</a> to check the result.</p>
       <h2>CUDA burst size</h2>
       <p>Keep the default 128 slots per stage. The encoder batches up to 32 files and the decoder up to 64. For a burst of 512 files, raise the request limit and let files wait for a free slot.</p>
-      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en \
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors \
   --device CUDA0 --port 8080 \
   --max-running-requests 512</code></pre>
       <h3>Memory and latency by burst size</h3>
@@ -53,7 +57,7 @@
           <tr><th scope="row">672</th><td>1013 ms</td><td>895 ms</td><td>2.24 GiB</td></tr>
         </tbody>
       </table></div>
-      <p>The test allowed 2,200 requests into the pipeline. The example above admits up to 512. Larger bursts wait for free slots, so latency grows even when GPU memory stays nearly flat.</p>
+      <p>The test allowed 2,200 requests into the pipeline. The example above admits up to 512. Another 256 can wait, and the server answers HTTP 503 to the rest. Raise <code>--max-queued-requests</code> for larger bursts. Files wait for free slots, so latency grows even when GPU memory stays nearly flat.</p>
       <p>For a one-second P95 target, start at 512 files to leave room for variation. At 672 files the 10-second workload crossed one second. <a href="../../../blog/zipformer-asr-offline/">See the full burst tests</a>.</p>
       <h2 id="check">Check the server</h2>
       <p>Keep the server running. In another terminal, check that the model is loaded, then send a 16 kHz mono WAV file. Replace <code>speech.wav</code> with your recording.</p>

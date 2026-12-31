@@ -62,7 +62,7 @@ For local files and device options, see the model guides above.
 **Transcribe recordings with Zipformer**
 
 ```sh
-./vwedjat serve --model dotieuthien/zipformer-en
+./vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors
 ```
 
 **Transcribe recordings in 14 languages with Cohere Transcribe 2.0**
