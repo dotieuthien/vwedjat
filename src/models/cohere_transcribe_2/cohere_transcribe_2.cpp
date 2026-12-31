@@ -32,6 +32,7 @@
 #include <climits>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
@@ -347,12 +348,18 @@ private:
 using LinkHolder = std::shared_ptr<std::shared_ptr<Link>>;
 
 // Stage "encoder". Each item is the whole PCM of one request (the stage's input is closed).
-// Output: tokens {lease of its decoder slot, encoder frames}, nothing for audio too short for
-// one. The slot has its frames once the lease's part is done. A request that got a ticket
+// Output: tokens {lease of its decoder slot, encoder frames, language or -1}, nothing for audio
+// too short for a frame. The slot has its frames once the lease's part is done. A request that got a ticket
 // brings the frames themselves too, as features.
 class CohereAsrEncoderModelRunner : public ModelRunner {
 public:
     CohereAsrEncoderModelRunner(const Shared & s, LinkHolder link) : s_(s), holder_(std::move(link)) {}
+
+    void admit(int slot, const std::map<std::string, std::string> & params) override {
+        if (size_t(slot) >= languages_.size()) languages_.resize(size_t(slot) + 1, -1);
+        const auto it = params.find("language");
+        languages_[size_t(slot)] = it == params.end() ? -1 : find_language(s_, it->second);
+    }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!s_.device) throw std::runtime_error("cohere-transcribe-2: the model was loaded without weights");
@@ -376,12 +383,13 @@ public:
         if (order.empty()) return out;
 
         if (link.slots->available() == 0) { // the scheduler sends one then
-            send_with_ticket(link, inputs[order.at(0)].pcm, out[order[0]].data);
+            send_with_ticket(link, inputs[order.at(0)].pcm, language(batch.items[order[0]].slot), out[order[0]].data);
             return out;
         }
         const std::vector<SlotLedger::Lease> leases = link.slots->reserve(int(order.size())); // in arrival order
         for (size_t k = 0; k < order.size(); ++k) {
-            out[order[k]].data.tokens = {leases[k].id, int32_t(Params::encoder_frames(s_.p.mel_frames(int64_t(inputs[order[k]].pcm.size()))))};
+            out[order[k]].data.tokens = {leases[k].id, int32_t(Params::encoder_frames(s_.p.mel_frames(int64_t(inputs[order[k]].pcm.size())))),
+                                         language(batch.items[order[k]].slot)};
         }
         const auto fits = [&](size_t n, int64_t samples) {
             return n <= Encoder::kPartClips && int64_t(n) * samples <= Encoder::kPartSeconds * int64_t(s_.p.sample_rate);
@@ -418,15 +426,18 @@ public:
     }
 
 private:
-    void send_with_ticket(Link & link, const std::vector<float> & pcm, StagePayload & out) {
+    int32_t language(int slot) const { return size_t(slot) < languages_.size() ? languages_[size_t(slot)] : -1; }
+
+    void send_with_ticket(Link & link, const std::vector<float> & pcm, int32_t language, StagePayload & out) {
         const int64_t n_frames = Params::encoder_frames(s_.p.mel_frames(int64_t(pcm.size())));
         link.encoder->wait(link.encoder->submit({&pcm}, {link.frames.spare()}, link.frames));
         out.features = link.frames.get(link.frames.spare(), n_frames);
-        out.tokens   = {link.slots->ticket().id, int32_t(n_frames)};
+        out.tokens   = {link.slots->ticket().id, int32_t(n_frames), language};
     }
 
-    const Shared &   s_;
-    const LinkHolder holder_;
+    const Shared &       s_;
+    const LinkHolder     holder_;
+    std::vector<int32_t> languages_; // by slot of the stage: index in s_.languages, -1 to detect it
 };
 
 // Stage "decoder". A Prefill item is the lease of a request's slot, a Decode item its prompt
@@ -441,8 +452,6 @@ public:
         if (!link_) return; // run_batch fails
         gr_      = std::make_unique<GraphRunner>(s.device, stage_threads(s.device));
         decoder_ = std::make_unique<Decoder>(s, *gr_, *link_->kv);
-        // TODO: the request's "language" once stages see request params; until then the model detects it
-        prompt_ = prompt(s, "");
     }
 
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
@@ -508,7 +517,7 @@ public:
                 const auto first = sources.begin() + int64_t(at), last = sources.begin() + int64_t(std::min(sources.size(), at + Encoder::kPartClips));
                 decoder_->begin({first, last}, link_->frames);
             }
-            run(joining, [&](const Request &) { return prompt_; });
+            run(joining, [&](const Request & rq) { return prompt(s_, rq.language < 0 ? "" : s_.languages.at(size_t(rq.language))); });
         }
         return out;
     }
@@ -518,6 +527,7 @@ private:
         SlotLedger::Lease lease;
         std::vector<float> frames;         // those a ticket came with, until it has a slot
         int64_t           n_frames = 0;    // of the encoder
+        int32_t           language = -1;   // index in s_.languages, -1: the model detects it
         bool              decodes = false; // its input is closed
         int32_t           last    = -1;    // the token that follows what the decoder has read; none before the prompt
         Detokenizer       text;
@@ -525,12 +535,13 @@ private:
     };
 
     void join(Request & rq, const StagePayload & in) {
-        if (rq.lease.id || in.tokens.size() != 2) {
+        if (rq.lease.id || in.tokens.size() != 3) {
             throw std::logic_error("cohere-transcribe-2: a request came to the decoder with " + std::to_string(in.tokens.size()) +
-                                   " numbers, expected its lease and frames, once");
+                                   " numbers, expected its lease, frames and language, once");
         }
         rq.lease = link_->slots->claim(in.tokens[0]);
         rq.n_frames = in.tokens[1];
+        rq.language = in.tokens[2];
         rq.frames   = in.features;
     }
     // Greedy: the most likely token is the next one of the transcript. The transcript leaves the
@@ -560,7 +571,6 @@ private:
     const size_t                 max_batch_size_;
     std::unique_ptr<GraphRunner> gr_;
     std::unique_ptr<Decoder>     decoder_;
-    std::vector<int32_t>         prompt_;
     SlotRequests                 holds_;
     std::vector<Request>         requests_; // by slot of the stage
     Clock::time_point            last_step_{};

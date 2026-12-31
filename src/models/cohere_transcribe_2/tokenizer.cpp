@@ -77,6 +77,15 @@ std::vector<int32_t> prompt(const Shared & s, const std::string & language) {
             special_id(s, language.empty() ? "<|unklang|>" : "<|" + language + "|>")};
 }
 
+int32_t find_language(const Shared & s, const std::string & asked) {
+    std::string code = asked.substr(0, asked.find_first_of("-_"));
+    for (char & c : code) {
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    }
+    const auto it = std::find(s.languages.begin(), s.languages.end(), code);
+    return it == s.languages.end() ? -1 : int32_t(it - s.languages.begin());
+}
+
 std::string Detokenizer::put(const std::string & text) {
     std::string out;
     for (const char c : text) {

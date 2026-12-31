@@ -77,20 +77,22 @@ vwedjat serve --model cohere-gguf/cohere-transcribe-2.0-Q8_0.gguf \
           <tr><td>BF16, CUDA with the patch, language given, alone and in batches of 8</td><td>28 of 28</td></tr>
           <tr><td>BF16, Metal, the same</td><td>28 of 28</td></tr>
           <tr><td>BF16, CUDA without the patch, the same</td><td>27 of 28 alone, 28 of 28 in batches: one Japanese transcript lacks a comma</td></tr>
-          <tr><td>BF16 or Q8_0 over HTTP, where the model detects the language</td><td>26 of 28: an Arabic transcript has two commas more, and a Japanese one has a wrong character and lacks a comma. With the language in the prompt both match, in both formats.</td></tr>
+          <tr><td>BF16 and Q8_0, Metal, over HTTP with <code>language</code></td><td>28 of 28</td></tr>
+          <tr><td>The same without <code>language</code></td><td>26 of 28: an Arabic transcript has two commas more, and a Japanese one has a wrong character and lacks a comma</td></tr>
         </tbody>
       </table></div>
       <h2 id="limitations">Known limitations</h2>
       <ul>
         <li>The transcript arrives whole. With <code>stream=true</code> the server sends one <code>transcript.text.delta</code> and then <code>transcript.text.done</code>. There is no realtime endpoint for this model.</li>
-        <li>The model detects the language. The request's <code>language</code> field has no effect yet.</li>
+        <li>A <code>language</code> the model does not have is not an error: the model detects the language instead.</li>
         <li>Word timestamps and the model's clean transcript style are not available.</li>
       </ul>
       <h2 id="check">Check the server</h2>
       <p>Keep the server running. In another terminal, check that the model is loaded, then send a WAV file.</p>
       <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/v1/models
 curl -fsS http://127.0.0.1:8080/v1/audio/transcriptions \
-  -F file=@speech.wav -F response_format=text</code></pre>
+  -F file=@speech.wav -F language=en -F response_format=text</code></pre>
+      <p>Send <code>language</code> when you know it, as a code such as <code>ja</code> or <code>ja-JP</code>: the transcript is more accurate. Without it the model detects the language.</p>
       <p>To measure simultaneous uploads, run the <a href="../../benchmarking/#files">burst test</a>.</p>
       <nav class="pager" data-docs-pager></nav>
     </article>

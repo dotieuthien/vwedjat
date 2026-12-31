@@ -373,6 +373,10 @@ private:
 // s.languages, or empty for the model to detect it. Throws std::runtime_error for another.
 std::vector<int32_t> prompt(const Shared & s, const std::string & language);
 
+// The index in s.languages of what a client asked for ("ja", "JA", "ja-JP"); -1, for the model
+// to detect it, when that is empty, "auto" or a language the model does not have.
+int32_t find_language(const Shared & s, const std::string & asked);
+
 // Tokens -> UTF-8 text, a token at a time: special tokens are left out, and so are the
 // spaces around the whole text. Bytes are held back until their character is complete.
 class Detokenizer {

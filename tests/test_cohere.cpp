@@ -443,8 +443,10 @@ static std::string transcript(Client & client, const std::string & id, std::stri
     }
 }
 
-static std::string submit(Client & client, const std::vector<float> & pcm) {
-    const std::string id = client.open_session();
+static std::string submit(Client & client, const std::vector<float> & pcm, const std::string & language = "") {
+    OmniRequest request;
+    if (!language.empty()) request.params["language"] = language;
+    const std::string id = client.open_session(std::move(request));
     StagePayload in;
     in.pcm = pcm;
     client.append_session(id, std::move(in));
@@ -718,6 +720,29 @@ static void test_tiny(const fs::path & dir) {
         CHECK(transcript(client, good) == alone[0] && transcript(client, good2) == alone[1]);
     }
 
+    // the language of the request is in its prompt, whoever it shares a batch or had the slot before
+    CHECK(ct::find_language(s, "vi") == 1 && ct::find_language(s, "VI-vn") == 1 && ct::find_language(s, "en_US") == 0);
+    CHECK(ct::find_language(s, "") == -1 && ct::find_language(s, "auto") == -1 && ct::find_language(s, "fr") == -1);
+    {
+        TaskEngineArgs args;
+        args.asr.max_slots = 3;
+        PipelineRunner runner(*model, args);
+        runner.start();
+        Client client(runner);
+        const char * asked[] = {"vi", "", "en", "fr"};
+        Texts vi, en;
+        for (const std::vector<float> & p : pcm) {
+            vi.push_back(transcript(client, submit(client, p, "vi-VN")));
+            en.push_back(transcript(client, submit(client, p, "en")));
+        }
+        CHECK(vi != alone && en != alone && vi != en);
+        std::vector<std::string> ids;
+        for (size_t i = 0; i < 4 * pcm.size(); ++i) ids.push_back(submit(client, pcm[i / 4], asked[i % 4]));
+        for (size_t i = 0; i < ids.size(); ++i) {
+            CHECK(transcript(client, ids[i]) == (i % 4 == 0 ? vi : i % 4 == 2 ? en : alone)[i / 4]);
+        }
+    }
+
     // all at once, with fewer slots than requests, and more or fewer slots than a batch
     const int limits[][2] = {{16, 16}, {5, 3}, {2, 8}};
     for (const auto & limit : limits) {
@@ -984,6 +1009,11 @@ static void test_real(const std::string & path, const std::string & device) {
         const int before = wrong;
         for (size_t i = 0; i < ids.size(); ++i) compare("pipeline, all at once", i, transcript(client, ids[i]), alone[i]);
         std::printf("cohere: %zu clips through 6 slots at once against one at a time: %d differ\n", ids.size(), wrong - before);
+        const int before_named = wrong;
+        ids.clear();
+        for (size_t i = 0; i < pcm.size(); ++i) ids.push_back(submit(client, pcm[i], langs[i]));
+        for (size_t i = 0; i < ids.size(); ++i) compare("pipeline, with the language", i, transcript(client, ids[i]), want[i]);
+        std::printf("cohere: %zu clips through the pipeline with their language, against Transformers: %d differ\n", ids.size(), wrong - before_named);
     }
     std::fflush(stdout); // CHECK leaves without it
     CHECK(wrong == 0);
