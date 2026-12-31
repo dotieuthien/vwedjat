@@ -17,6 +17,12 @@ if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
     target_link_libraries(test_nemotron PRIVATE vwedjat_serve)
     target_compile_definitions(test_nemotron PRIVATE VWEDJAT_TEST_HAS_WAV)
 endif()
+vwedjat_test(test_parakeet "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(test_parakeet PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/parakeet_tdt_asr_offline
+if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcription
+    target_link_libraries(test_parakeet PRIVATE vwedjat_serve)
+    target_compile_definitions(test_parakeet PRIVATE VWEDJAT_TEST_HAS_WAV)
+endif()
 vwedjat_test(test_zipformer)
 target_include_directories(test_zipformer PRIVATE ${PROJECT_SOURCE_DIR}/src) # internal: models/zipformer_asr_offline
 if (TARGET vwedjat_serve) # WAV reader for the real-checkpoint transcriptions

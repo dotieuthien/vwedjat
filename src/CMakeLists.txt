@@ -30,6 +30,10 @@ add_library(vwedjat STATIC
     models/nemotron_3_5_asr_streaming/encoder.cpp
     models/nemotron_3_5_asr_streaming/decoder.cpp
 
+    models/parakeet_tdt_asr_offline/parakeet_tdt_asr_offline.cpp
+    models/parakeet_tdt_asr_offline/features.cpp
+    models/parakeet_tdt_asr_offline/encoder.cpp
+    models/parakeet_tdt_asr_offline/decoder.cpp
 
     models/zipformer_asr_offline/zipformer_asr_offline.cpp
     models/zipformer_asr_offline/fbank.cpp

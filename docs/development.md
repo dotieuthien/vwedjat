@@ -99,7 +99,7 @@ and the loop; here those are the `Scheduler`'s and the `Stage`'s, so it derives 
 
 | `SchedulerKind` | Core | Used for | What it picks | Hooks |
 |---|---|---|---|---|
-| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Oldest ready request first, then FIFO by default until one does not fit. Zipformer offline orders the rest by distance from the first clip’s length. | `is_ready`, `order_tail`, `fits`, `hold` |
+| `Simple` | `SimpleScheduler` | Preprocessing, one-shot encoders | Oldest ready request first, then FIFO by default until one does not fit. Zipformer offline and Parakeet TDT order the rest by distance from the first clip’s length. | `is_ready`, `order_tail`, `fits`, `hold` |
 | `Session` | `SessionScheduler` | Live input (a microphone) and uploads in one stage: streaming ASR | Every ready request once a step with what it has, longest wait first; one that does not fit waits | as `StreamingSimple`; `decodes` for a flush |
 | `StreamingSimple` | `StreamingSimpleScheduler` | A stage fed chunk by chunk by the stage before, within one request | All the pending input of each ready request, longest wait first | `is_ready`, `step_units`, `before`, `fits`, `hold`, `plan` |
 | `StreamingVocoder` | `StreamingVocoderScheduler` | Tokens → audio | A small first chunk for low latency, bigger chunks after; new requests first | as `StreamingSimple`, `chunk_of` |
@@ -148,6 +148,7 @@ Streaming the response to a file upload still uses `Transcription`.
 | Model | Pipeline | Network files |
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Parakeet TDT 0.6B v3 (`parakeet-tdt-asr-offline`) | `features` [simple] → `encoder` [simple] → `decoder` [simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -156,6 +157,14 @@ the CPU work of the first and the last does not hold back the encoder's thread. 
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
 file and a live stream take the same path: one chunk per encoder call, and the caches carry the
 stream into the next.
+
+Parakeet TDT processes complete utterances. The server splits long uploads with
+`audio_chunking`. The encoder starts with the oldest ready clip and tries clips of similar
+length first. Its `fits()` hook limits padded audio to 240 seconds per batch and rejects
+additions that reduce estimated throughput. Masks exclude padding from convolution and
+attention. The encoder projects relative position embeddings once at load for clips up
+to the server's chunk limit. Each TDT search round runs the predictor and joint network
+in one graph and uses the predicted duration to advance through the audio.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -167,6 +176,12 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
+- **Parakeet TDT, GGUF:** NVIDIA's `parakeet-tdt-0.6b-v3.q8_0.gguf` in
+  [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), the same
+  schema as Nemotron's with `asr.head_type = tdt`.
+- **Parakeet TDT, safetensors:** the same repo's `model.safetensors` (F32) with transformers'
+  configs (`ParakeetForTDT`). Every weight matches the GGUF's within Q8_0 rounding
+  (`tests/test_parakeet.cpp`). Its positional encoding and mel filterbank are computed too.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout

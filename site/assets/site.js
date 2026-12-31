@@ -16,6 +16,7 @@ const DOCS = [
     { id: "server", title: "OpenAI-compatible server", path: "docs/server/" },
     { id: "models", title: "Models", path: "docs/models/", children: [
       { id: "nemotron", title: "Nemotron", path: "docs/models/nemotron/" },
+      { id: "parakeet", title: "Parakeet TDT", path: "docs/models/parakeet/" },
       { id: "zipformer", title: "Zipformer", path: "docs/models/zipformer/" },
       { id: "cohere-transcribe-2", title: "Cohere Transcribe 2", path: "docs/models/cohere-transcribe-2/" },
       { id: "cosyvoice3", title: "CosyVoice3", path: "docs/models/cosyvoice3/" },
