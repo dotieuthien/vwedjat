@@ -380,6 +380,25 @@ static void test_checkpoint_vocoder(const Shared & s, GraphRunner & gr) {
     Flow flow(s, gr);
     HiFT hift(s, gr);
     const std::vector<float> mel = flow.inference(s.speakers[0], kForced, true);
+
+    // A call that is not the last starts past the prompt's prefix, whose keys and values the
+    // first such call caches and the next reads: the mel of a call over every frame
+    CHECK(flow.prefix_frames(s.speakers[0]) == 150); // 87 prompt tokens, 3 of lookahead, chunks of 50 frames
+    flow.set_prefix_cache(false);
+    const std::vector<float> uncached = flow.inference(s.speakers[0], kForced, false);
+    flow.set_prefix_cache(true);
+    double prefix_err = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        const std::vector<float> part = flow.inference(s.speakers[0], kForced, false);
+        CHECK(part.size() == uncached.size());
+        for (size_t i = 0; i < part.size() && i < uncached.size(); ++i) prefix_err = std::max(prefix_err, double(std::fabs(part[i] - uncached[i])));
+    }
+    std::printf("flow from the prompt's prefix on: within %.2e of a call over every frame\n", prefix_err);
+    // Mel values up to ~10. Measured 1.4e-3 on the CPU, evenly over the frames: the same sums in
+    // another order, ten steps of 22 blocks deep. 0.13 on Metal, whose matrix kernels round to
+    // F16, and 0.27 on CUDA (an L4, F16 weights).
+    const bool on_cpu = ggml_backend_dev_type(s.device) == GGML_BACKEND_DEVICE_TYPE_CPU;
+    CHECK(prefix_err < (on_cpu ? 1e-2 : 0.3));
     const int64_t T = int64_t(mel.size() / p.n_mel);
     CHECK(T == int64_t(kForced.size() * p.token_mel_ratio));
     double mel_err = 0, f0_err = 0;

@@ -288,19 +288,47 @@ private:
     bool                  greedy_ = false;
 };
 
+// What the flow's DiT computes for a voice's prompt alone, at every Euler step: under the
+// chunk-causal mask a frame of a whole chunk of the prompt, whose tokens' lookahead is in the
+// prompt too, sees nothing that comes after it, so its keys and values are the same in every
+// call that is not the last. Two slots a voice: the guided half of the batch, then the other.
+class CosyVoice3FlowKVCachePool : public KVCachePool {
+public:
+    static constexpr int kAttention    = 0; // n_timesteps x dit_depth layers
+    static constexpr int kConvPosition = 1; // per step: the last frames into conv_pos_embed's two convs, as k and v
+
+    CosyVoice3FlowKVCachePool(const Params & p, ggml_backend_dev_t device, int n_voices, int64_t capacity);
+};
+
 // Flow matching (CausalMaskedDiffWithDiT): speech tokens -> mel frames, n_timesteps Euler
 // steps of the DiT with classifier-free guidance, the prompt's mel as the condition.
 class Flow {
 public:
-    Flow(const Shared & s, GraphRunner & gr) : s_(s), gr_(gr) {}
+    Flow(const Shared & s, GraphRunner & gr);
 
     // Mel frames {n_mel, n} of `tokens` after the speaker's prompt. finalize = false: the
-    // last pre_lookahead_len tokens are lookahead only, and attention is chunk-causal.
+    // last pre_lookahead_len tokens are lookahead only, and attention is chunk-causal, and a
+    // voice of Shared::speakers starts past its prompt's prefix_frames(), computed once.
     std::vector<float> inference(const Speaker & spk, const std::vector<int32_t> & tokens, bool finalize);
 
+    // Frames of the prompt in whole chunks of the mask whose tokens' lookahead is in the prompt.
+    int64_t prefix_frames(const Speaker & spk) const;
+    // Off: every call computes every frame (for tests).
+    void set_prefix_cache(bool on) { use_prefix_ = on; }
+
 private:
-    const Shared & s_;
-    GraphRunner &  gr_;
+    enum class Pass {
+        Whole,  // every frame
+        Fill,   // the prefix only, into the cache
+        Cached, // the frames past the prefix, attending to the cache
+    };
+    std::vector<float> run(const Speaker & spk, int voice, const std::vector<int32_t> & tokens, bool finalize, Pass pass);
+
+    const Shared &                             s_;
+    GraphRunner &                              gr_;
+    std::unique_ptr<CosyVoice3FlowKVCachePool> kv_;     // null without weights or without a prefix
+    std::vector<bool>                          filled_; // per voice
+    bool                                       use_prefix_ = true;
 };
 
 // Mel -> PCM (CausalHiFTGenerator.inference).
