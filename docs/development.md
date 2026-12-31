@@ -140,7 +140,7 @@ Use `Task` to select engine limits. Declare each operation the model serves in
 | `RealtimeConversation` | `conversation` | Full-duplex audio session (handler pending) |
 
 Nemotron declares both `{Capability::Transcription, Capability::RealtimeTranscription}`.
-Zipformer waits for a whole utterance and declares only `{Capability::Transcription}`.
+Zipformer and Cohere wait for a whole utterance and declare only `{Capability::Transcription}`.
 Streaming the response to a file upload still uses `Transcription`.
 
 ### Models
@@ -148,6 +148,7 @@ Streaming the response to a file upload still uses `Transcription`.
 | Model | Pipeline | Network files |
 |---|---|---|
 | Nemotron 3.5 ASR Streaming 0.6B (`nemotron-3.5-asr-streaming`) | `features` [session] → `encoder` [streaming_simple] → `decoder` [streaming_simple] | `features.cpp`, `encoder.cpp`, `decoder.cpp` |
+| Cohere Transcribe 2.0 (`cohere-transcribe-2`) | `encoder` [simple] → `decoder` [omni] | `fbank.cpp`, `encoder.cpp`, `decoder.cpp`, `slots.cpp` |
 | Fun-CosyVoice3 0.5B (`cosyvoice-3-tts-streaming`) | `preprocessing` [simple] → `tts_engine` [omni] → `vocoder` [streaming_vocoder] | `frontend.cpp`, `llm.cpp`, `flow.cpp`, `hift.cpp` |
 
 CosyVoice3's stage names are the same as in sglang-omni's `fun_cosyvoice3`. sglang-omni runs
@@ -156,6 +157,12 @@ the CPU work of the first and the last does not hold back the encoder's thread. 
 also has a second model path for uploaded files, which encodes a whole file in one call. Here a
 file and a live stream take the same path: one chunk per encoder call, and the caches carry the
 stream into the next.
+
+Cohere's two stages share the decoder's slots. The encoder's stage reserves a slot before it encodes
+a request (`SlotLedger`), submits groups on two streams and returns before the device is done; the
+decoder's stage waits for the group's event when the request arrives. While more than one group is
+queued the decoder steps at most every 100 ms. The stages meet in the model's folder (`Link`), the
+shared runtime does not know of it.
 
 Checkpoints:
 - **Nemotron, GGUF:** NVIDIA publishes `nemotron-3.5-asr-streaming-0.6b.q8_0.gguf` in
@@ -167,6 +174,10 @@ Checkpoints:
   the transcripts match (`tests/test_nemotron.cpp`).
 - Neither Nemotron checkpoint needs to store the positional encoding or the mel filterbank:
   the model computes both, as transformers does. NVIDIA's GGUF stores them; they are ignored.
+- **Cohere, safetensors:** [CohereLabs/cohere-transcribe-2.0](https://huggingface.co/CohereLabs/cohere-transcribe-2.0)
+  in BF16. `VWEDJAT_TEST_COHERE=<its folder>` compares its 28 samples with the transcripts of Transformers.
+- **Cohere, GGUF:** the two files of llama.cpp's converter, `<name>.gguf` (decoder) and `mmproj-<name>.gguf`
+  (encoder) next to it. `--model user/name` does not download the second one.
 - **CosyVoice3:** has no upstream export. The keys in `cosyvoice_3_tts_streaming.cpp` define what our converter must write.
 
 ## Layout

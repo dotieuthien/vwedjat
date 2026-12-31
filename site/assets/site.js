@@ -17,7 +17,7 @@ const DOCS = [
     { id: "models", title: "Models", path: "docs/models/", children: [
       { id: "nemotron", title: "Nemotron", path: "docs/models/nemotron/" },
       { id: "zipformer", title: "Zipformer", path: "docs/models/zipformer/" },
-      { id: "cohere-transcribe-2", title: "Cohere Transcribe 2", path: "docs/models/cohere-transcribe-2/" },
+      { id: "cohere-transcribe-2", title: "Cohere Transcribe 2.0", path: "docs/models/cohere-transcribe-2/" },
       { id: "cosyvoice3", title: "CosyVoice3", path: "docs/models/cosyvoice3/" },
       { id: "zerotts", title: "ZeroTTS", path: "docs/models/zerotts/" },
       { id: "moshi", title: "Moshi", path: "docs/models/moshi/" },

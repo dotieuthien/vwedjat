@@ -24,6 +24,8 @@ build/cpu-debug/bin/vwedjat inspect --model <model.gguf>   # detection, hparams,
 - Offline: `-DVWEDJAT_GGML_SOURCE_DIR=<ggml checkout>`.
 - CUDA builds replay recorded graphs (CUDA graphs). `-DGGML_CUDA_GRAPHS=OFF` at configure or
   `GGML_CUDA_DISABLE_GRAPHS=1` at run time turns it off; `GGML_CUDA_GRAPH_DEBUG=1` logs what is recorded.
+- CUDA builds patch the ggml they fetch (`cmake/patches/`), for Cohere only.
+  `-DVWEDJAT_GGML_CUDA_PATCH=OFF` takes the patch back; a new ggml version needs a new patch.
 - Checkpoints go in `models/` (git-ignored), or are downloaded by `--model user/name` to
   the Hugging Face cache (`~/.cache/huggingface/hub`). The real-checkpoint tests load every
   weight of both formats and compare them:
@@ -138,6 +140,9 @@ Causes of wrong results found so far. Add one whenever you find another.
   `mmvq` kernels), so a last-bit difference upstream (another build, another batch size)
   can move an encoder output, by a few percent or for one chunk by half, and change a
   borderline word. Float weights do not: compare tensors there.
+- **A Cohere sample on the edge.** In `ja_jp-1744__row_000641` a comma flips with the last bits of
+  the encoder. On CUDA without the patch `test_cohere` fails on it, alone or in a batch of 8; the
+  rest of its 28 samples match. Rewriting the batch norm folding did the same with the patch.
 - **Mel hop length** comes from `asr.preprocessor.window_stride` (seconds), not a constant.
 - **`asr.rnnt.prompt_dictionary`** holds `"lang:id"` aliases (`en-US:0`, `en:0`,
   `auto:101`), 121 entries for 128 prompt ids; it is not one language per id.
