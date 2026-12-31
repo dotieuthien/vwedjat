@@ -97,7 +97,6 @@ vwedjat serve --model models/cohere-transcribe-2.0/</code></pre>
         <li>The transcript arrives whole. With <code>stream=true</code> the server sends one <code>transcript.text.delta</code> and then <code>transcript.text.done</code>. There is no realtime endpoint for this model.</li>
         <li>A <code>language</code> the model does not have is not an error: the model detects the language instead.</li>
         <li>Word timestamps and the model's clean transcript style are not available.</li>
-        <li>On a CPU, use the Q8_0 files. The BF16 weights work, but on an Apple M5 a 10-second recording took 28 seconds, against 1.4 seconds with Q8_0.</li>
       </ul>
       <h2 id="check">Check the server</h2>
       <p>Keep the server running. In another terminal, check that the model is loaded, then send a WAV file.</p>
