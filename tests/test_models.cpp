@@ -82,7 +82,9 @@ static void check_nemotron(const Model & m) {
     CHECK(scheduler_names(m) == (std::vector<std::string>{"nemotron_features_session_scheduler",
                                                           "nemotron_encoder_streaming_simple_scheduler",
                                                           "nemotron_decoder_streaming_simple_scheduler"}));
-    CHECK(m.capabilities().transcription && m.capabilities().realtime && !m.capabilities().speech);
+    CHECK(m.capabilities().supports(Capability::Transcription));
+    CHECK(m.capabilities().supports(Capability::RealtimeTranscription));
+    CHECK(!m.capabilities().supports(Capability::Speech));
 
     // the front end runs on the samples it has: an encoder chunk is complete before a whole
     // chunk of samples is in (the first one 9 mel frames, 8 * 160 + 256 samples, into the
@@ -193,6 +195,15 @@ static void check_nemotron(const Model & m) {
 int main(int argc, char ** argv) {
     const fs::path dir = argc > 1 ? argv[1] : ".";
 
+    // Both live modes share a URL but must never select one another's models.
+    constexpr ModelCapabilities conversation{Capability::RealtimeConversation};
+    static_assert(!conversation.supports(Capability::RealtimeTranscription));
+    CHECK(to_strings(conversation) == std::vector<std::string>{"conversation"});
+    constexpr ModelCapabilities asr{Capability::RealtimeTranscription, Capability::Transcription};
+    static_assert(!asr.supports(Capability::RealtimeConversation));
+    CHECK((to_strings(asr) == std::vector<std::string>{"transcription", "realtime"}));
+    CHECK(to_strings({}).empty());
+
     // the fake checkpoints have hparams but no tensors
     LoadOptions header_only;
     header_only.weights = false;
@@ -248,7 +259,8 @@ int main(int argc, char ** argv) {
     CHECK(offline_config.stages[0].scheduler == SchedulerKind::Simple && offline_config.stages[1].scheduler == SchedulerKind::Simple);
     CHECK(scheduler_names(*offline) == (std::vector<std::string>{"zipformer_offline_encoder_simple_scheduler",
                                                                  "zipformer_offline_decoder_simple_scheduler"}));
-    CHECK(offline->capabilities().transcription && !offline->capabilities().realtime); // waits for whole utterances
+    CHECK(offline->capabilities().supports(Capability::Transcription));
+    CHECK(!offline->capabilities().supports(Capability::RealtimeTranscription));
     CHECK(offline_config.audio_chunking.enabled); // the server splits long uploads into utterances
     const SchedulerParams params = offline_config.stages[0].params;
     {
@@ -351,7 +363,9 @@ int main(int argc, char ** argv) {
     CHECK(scheduler_names(*tts) == (std::vector<std::string>{"cosyvoice3_preprocessing_simple_scheduler",
                                                              "cosyvoice3_tts_engine_omni_scheduler",
                                                              "cosyvoice3_vocoder_streaming_vocoder_scheduler"}));
-    CHECK(tts->capabilities().speech && !tts->capabilities().transcription && !tts->capabilities().realtime);
+    CHECK(tts->capabilities().supports(Capability::Speech));
+    CHECK(!tts->capabilities().supports(Capability::Transcription));
+    CHECK(!tts->capabilities().supports(Capability::RealtimeTranscription));
     PipelineRunner runner(*tts);
 
     // unknown format

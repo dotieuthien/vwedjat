@@ -1095,8 +1095,8 @@ class ContinuousModes(unittest.TestCase):
 
     def test_server_that_stops_reading_is_backpressure_not_the_client(self):
         self.fake.stop_reading = 5.0
-        # large packets fast, so that the socket buffers fill within the test
-        rows, lv = self.run_level(1, duration=3.0, warmup=0.0, chunk_ms=1000, pace=20.0, send_s=0.5)
+        # Exceed a 4 MiB TCP send buffer even after the receiver stops reading.
+        rows, lv = self.run_level(1, duration=3.0, warmup=0.0, chunk_ms=1000, pace=60.0, send_s=0.5)
         self.assertTrue(rows[0]["error"].startswith("ValueError: packet"), rows[0].get("error"))
         self.assertIn("the server stopped reading", rows[0]["error"])
         self.assertEqual(lv["status"], report.FAIL)

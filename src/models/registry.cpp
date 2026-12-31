@@ -38,14 +38,20 @@ const Loader kModels[] = {
 } // namespace
 
 const char * to_string(Task task) {
-    return task == Task::ASR ? "asr" : "tts";
+    switch (task) {
+        case Task::ASR: return "asr";
+        case Task::TTS: return "tts";
+        case Task::S2S: return "s2s";
+    }
+    return "unknown";
 }
 
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities) {
     std::vector<std::string> names;
-    if (capabilities.transcription) names.push_back("transcription");
-    if (capabilities.realtime) names.push_back("realtime");
-    if (capabilities.speech) names.push_back("speech");
+    if (capabilities.supports(Capability::Transcription)) names.push_back("transcription");
+    if (capabilities.supports(Capability::RealtimeTranscription)) names.push_back("realtime");
+    if (capabilities.supports(Capability::Speech)) names.push_back("speech");
+    if (capabilities.supports(Capability::RealtimeConversation)) names.push_back("conversation");
     return names;
 }
 

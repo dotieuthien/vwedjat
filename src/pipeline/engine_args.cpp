@@ -1,4 +1,4 @@
-// Engine args of a task (--asr.engine.*, --tts.engine.*), applied to every stage of a
+// Engine args of a task (--asr.engine.*, --tts.engine.*, --s2s.engine.*), applied to every stage of a
 // model's pipeline before its schedulers and model runners are built: both size their
 // states from StageConfig::params.
 
@@ -11,9 +11,19 @@ namespace vwedjat {
 
 namespace {
 
-constexpr Task kTasks[] = {Task::ASR, Task::TTS};
+template <typename Args>
+auto & task_args(Args & args, Task task) {
+    switch (task) {
+    case Task::ASR: return args.asr;
+    case Task::TTS: return args.tts;
+    case Task::S2S: return args.s2s;
+    }
+    throw std::invalid_argument("unknown engine task");
+}
 
-const char * const kUsage = "per-task engine flags are --<task>.engine.<key> N, with task asr or tts and key "
+constexpr Task kTasks[] = {Task::ASR, Task::TTS, Task::S2S};
+
+const char * const kUsage = "per-task engine flags are --<task>.engine.<key> N, with task asr, tts or s2s and key "
                             "max_slots or max_batch_size";
 
 std::optional<int> & field(EngineArgs & args, const std::string & key, const std::string & flag) {
@@ -45,6 +55,9 @@ void check_positive(const char * key, const std::optional<int> & v) {
 
 } // namespace
 
+EngineArgs & TaskEngineArgs::of(Task task) { return task_args(*this, task); }
+const EngineArgs & TaskEngineArgs::of(Task task) const { return task_args(*this, task); }
+
 bool is_engine_flag(const std::string & flag) {
     return flag.size() > 2 && flag.compare(0, 2, "--") == 0 && flag.find('.') != std::string::npos;
 }
@@ -59,9 +72,9 @@ void set_engine_arg(TaskEngineArgs & args, const std::string & flag, const std::
     const std::string task = name.substr(0, a), key = name.substr(b + 1);
     EngineArgs *      of   = nullptr;
     for (Task t : kTasks) {
-        if (task == to_string(t)) of = t == Task::ASR ? &args.asr : &args.tts;
+        if (task == to_string(t)) of = &args.of(t);
     }
-    if (!of) throw std::invalid_argument(flag + ": unknown task '" + task + "' (tasks: asr, tts)");
+    if (!of) throw std::invalid_argument(flag + ": unknown task '" + task + "' (tasks: asr, tts, s2s)");
     field(*of, key, flag) = positive(flag, value);
 }
 

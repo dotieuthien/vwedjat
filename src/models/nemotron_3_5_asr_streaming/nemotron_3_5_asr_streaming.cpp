@@ -599,7 +599,7 @@ public:
     const char * arch() const override { return "nemotron-3.5-asr-streaming"; }
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
-    ModelCapabilities capabilities() const override { return {true, true, false}; } // transcription, realtime, speech
+    ModelCapabilities capabilities() const override { return {Capability::Transcription, Capability::RealtimeTranscription}; }
 
     std::string describe() const override {
         const Params & p = s_.p;

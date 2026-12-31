@@ -85,7 +85,7 @@ struct WholeAsr : Model {
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {true, false, false}; }
+    ModelCapabilities capabilities() const override { return {Capability::Transcription}; }
     PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<WholeAsrSimpleScheduler>(stage.params);
@@ -107,6 +107,11 @@ static void expect_refused(std::vector<ServedModel> & models, const std::string 
     });
 }
 
+struct ConversationOnly : WholeAsr {
+    Task task() const override { return Task::S2S; }
+    ModelCapabilities capabilities() const override { return {Capability::RealtimeConversation}; }
+};
+
 static void test_no_model() {
     std::vector<ServedModel> none;
     expect_refused(none, "");
@@ -120,6 +125,12 @@ static void test_no_model() {
     expect_refused(offline, "?model=whole");
     offline[0].client.reset();
     offline[0].runner->stop();
+    offline[0].runner.reset();
+
+    // The live transcription handler must not route audio to a conversation model.
+    offline[0].name  = "duplex";
+    offline[0].model = std::make_unique<ConversationOnly>();
+    expect_refused(offline, "?model=duplex");
 }
 
 // A live ASR model: "a" per chunk; a sample above 0.9 makes the model fail.
@@ -148,7 +159,7 @@ struct LiveAsr : Model {
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return 16000; }
     std::string  describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {true, true, false}; }
+    ModelCapabilities capabilities() const override { return {Capability::Transcription, Capability::RealtimeTranscription}; }
     PipelineConfig pipeline_config() const override { return {{{"asr", SchedulerKind::Session, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<LiveAsrSessionScheduler>(stage.params);

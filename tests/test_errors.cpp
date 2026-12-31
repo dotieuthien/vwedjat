@@ -54,7 +54,7 @@ struct PickyAsr : Model {
     Task              task() const override { return Task::ASR; }
     uint32_t          sample_rate() const override { return 16000; }
     std::string       describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {true, false, false}; }
+    ModelCapabilities capabilities() const override { return {Capability::Transcription}; }
     PipelineConfig    pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<PickyAsrSimpleScheduler>(stage.params);

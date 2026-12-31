@@ -122,16 +122,26 @@ than one graph. Nemotron's runners also round a batch up to one of a few sizes
 A model sets each stage's limits in `pipeline_config()` (`SchedulerParams`). The command
 line can replace two of them for every stage of the models of a task, as sglang-omni's
 `--<stage>.engine.*` does for one stage: `--asr.engine.max_slots`, `--asr.engine.max_batch_size`
-(`--tts.engine.*` for TTS). `resolve_pipeline_config()` applies them (`EngineArgs`) before the
+(`--tts.engine.*` for TTS, `--s2s.engine.*` for S2S). `resolve_pipeline_config()` applies them (`EngineArgs`) before the
 stages, their schedulers and their model runners are built, so a runner that sizes its states
 by `stage.params` gets the new values; every entry point (`serve`, `inspect`, `bench`,
 `transcribe`) goes through it, and `inspect`, the server log and `/model_info` show the result.
 A model must not read limits from anywhere but `stage.params`. The server's admission
 (`--max-running-requests`, `--max-queued-requests`) is separate from both.
 
-The server sends an endpoint only to a model that declares it in `Model::capabilities()`:
-`transcription`, `realtime`, `speech`. An offline model does not declare `realtime`: its
-`SimpleScheduler` waits for all the audio, so a speaker would see no text before the commit.
+Use `Task` to select engine limits. Declare each operation the model serves in
+`Model::capabilities()`. The server checks `supports(Capability::...)` before routing a request.
+
+| C++ capability | API and CLI name | Operation |
+| --- | --- | --- |
+| `Transcription` | `transcription` | Upload a recording to `/v1/audio/transcriptions` |
+| `RealtimeTranscription` | `realtime` | Transcribe live audio over `/v1/realtime` |
+| `Speech` | `speech` | Synthesize audio at `/v1/audio/speech` |
+| `RealtimeConversation` | `conversation` | Full-duplex audio session (handler pending) |
+
+Nemotron declares both `{Capability::Transcription, Capability::RealtimeTranscription}`.
+Zipformer waits for a whole utterance and declares only `{Capability::Transcription}`.
+Streaming the response to a file upload still uses `Transcription`.
 
 ### Models
 
@@ -277,7 +287,7 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        without building it. The memory adds up over the keys (`bytes()`, `release()`);
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
-       and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
+       and whose `capabilities()` says which endpoints it serves (`RealtimeTranscription` only for a model
        that decodes audio as it comes). An ASR model that takes whole utterances enables
        `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
        them whole;

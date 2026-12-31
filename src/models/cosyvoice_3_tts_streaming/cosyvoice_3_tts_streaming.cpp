@@ -170,7 +170,7 @@ public:
     const char * arch() const override { return "cosyvoice-3-tts-streaming"; }
     Task         task() const override { return Task::TTS; }
     uint32_t     sample_rate() const override { return p_.sample_rate; }
-    ModelCapabilities capabilities() const override { return {false, false, true}; } // transcription, realtime, speech
+    ModelCapabilities capabilities() const override { return {Capability::Speech}; }
 
     std::string describe() const override {
         return "LLM " + std::to_string(p_.n_layer) + " layers, d_model " + std::to_string(p_.n_embd) +

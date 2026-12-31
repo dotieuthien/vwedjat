@@ -3,6 +3,7 @@
 # Modified for vwedjat.
 """ASR accuracy and capacity of a running server, through /v1/audio/transcriptions or
 the realtime WebSocket.
+For speech-to-speech, see python -m benchmarks --task s2s --help.
 
     vwedjat serve --model models/zipformer-en --enable-metrics
 
@@ -97,7 +98,7 @@ from pathlib import Path
 from benchmarks import baseline, datasets, report, server, wer
 from benchmarks.datasets import DATASETS, Sample
 from benchmarks.load import LATE_S, Client
-from benchmarks.report import FAIL, INVALID, PASS
+from benchmarks.report import FAIL, INVALID, PASS, capacity_of, next_refine
 
 try:
     import resource
@@ -129,23 +130,6 @@ def numbers(text: str, kind=int) -> list:
     if any(not x > 0 for x in out):
         raise ValueError(text)
     return out
-
-
-def capacity_of(measured: dict) -> tuple:
-    """(capacity, first fail, client limit) of a sweep's levels {level: summary}: the largest
-    level that passes with every level below it, the first level above it that failed, and
-    the first INVALID level above it, from which the client could not keep up. INVALID
-    levels neither pass nor fail: they are left out of the first two."""
-    lo = hi = None
-    for n in sorted(measured):
-        status = measured[n]["status"]
-        if status == PASS:
-            lo = n
-        elif status == FAIL:
-            hi = n
-            break
-    limit = next((n for n in sorted(measured) if measured[n]["status"] == INVALID and (lo is None or n > lo)), None)
-    return lo, hi, limit
 
 
 def measured_at(lv: dict) -> dict:
@@ -265,18 +249,6 @@ def processing_capacity_of(measured: dict) -> tuple:
             hi = n
             break
     return lo, hi
-
-
-def next_refine(lo, hi, resolution: float):
-    """The level halfway between a passing `lo` and a failing `hi`, or None once they are
-    close enough: within `resolution` x lo, and one user apart at least."""
-    if lo is None or hi is None or math.isinf(hi):
-        return None
-    whole = isinstance(lo, int) and isinstance(hi, int)
-    if hi - lo <= max(1 if whole else 0, resolution * lo):
-        return None
-    m = (lo + hi) // 2 if whole else round((lo + hi) / 2, 3)
-    return m if lo < m < hi else None
 
 
 def parse(argv: list[str] | None = None):
@@ -476,6 +448,13 @@ def parse(argv: list[str] | None = None):
 
 
 def main(argv: list[str] | None = None) -> int:
+    task = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    task.add_argument("--task", choices=["asr", "s2s"], default="asr")
+    selected, argv = task.parse_known_args(argv)
+    if selected.task == "s2s":
+        from benchmarks.s2s.cli import run
+        return run(argv, _commit())
+
     ap, a, levels, sla, rate_mode, tables, continuous = parse(argv)
     info, deadline = server.models(a.base_url), time.monotonic() + a.wait
     while info is None and time.monotonic() < deadline:  # a server that is still loading

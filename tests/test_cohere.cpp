@@ -343,7 +343,7 @@ private:
 // What the model declares, and how its encoder groups requests
 static void test_pipeline(const Model & model) {
     CHECK(std::string(model.arch()) == "cohere-transcribe-2" && model.task() == Task::ASR && model.sample_rate() == 16000);
-    CHECK(model.capabilities().transcription && !model.capabilities().realtime && !model.capabilities().speech);
+    CHECK(to_strings(model.capabilities()) == std::vector<std::string>{"transcription"});
     const PipelineConfig config = model.pipeline_config();
     CHECK(config.audio_chunking.enabled && config.audio_chunking.max_audio_clip_s == 4.0);
     CHECK(config.stages.size() == 2 && config.stages[0].next == "decoder" && config.stages[1].next.empty());

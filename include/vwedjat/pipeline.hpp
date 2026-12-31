@@ -34,9 +34,10 @@ struct EngineArgs {
 };
 
 struct TaskEngineArgs {
-    EngineArgs asr, tts;
+    EngineArgs asr, tts, s2s;
 
-    const EngineArgs & of(Task task) const { return task == Task::ASR ? asr : tts; }
+    EngineArgs &       of(Task task);
+    const EngineArgs & of(Task task) const;
 };
 
 // true for a dotted flag ("--a.b..."), the --<task>.engine.<key> family, which

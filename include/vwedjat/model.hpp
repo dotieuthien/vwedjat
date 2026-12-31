@@ -5,6 +5,7 @@
 #include <vwedjat/scheduler.hpp>
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,19 +29,35 @@ std::vector<Device> list_devices();
 // models
 //
 
-enum class Task { ASR, TTS };
+enum class Task {
+    ASR, // speech in, text out
+    TTS, // text in, speech out
+    S2S, // speech in, speech and text out, full duplex
+};
 
 const char * to_string(Task task);
 
-// What a model serves, declared by the model: the server sends each endpoint only to a
-// model that declares it.
-struct ModelCapabilities {
-    bool transcription = false; // a whole recording -> text (/v1/audio/transcriptions)
-    bool realtime      = false; // audio as it comes -> text as it is decoded (/v1/realtime)
-    bool speech        = false; // text -> audio (/v1/audio/speech)
+// Models declare supported operations explicitly. Two operations can share a route.
+enum class Capability : uint32_t {
+    Transcription         = 1u << 0, // file -> text
+    RealtimeTranscription = 1u << 1, // live audio -> text
+    Speech                = 1u << 2, // text -> audio
+    RealtimeConversation  = 1u << 3, // full-duplex audio and text
 };
 
-// the names of those it declares, in this order: {"transcription", "realtime"}
+class ModelCapabilities {
+public:
+    constexpr ModelCapabilities(std::initializer_list<Capability> capabilities = {}) {
+        for (Capability c : capabilities) flags_ |= static_cast<uint32_t>(c);
+    }
+
+    constexpr bool supports(Capability c) const { return (flags_ & static_cast<uint32_t>(c)) != 0; }
+
+private:
+    uint32_t flags_ = 0;
+};
+
+// the names of those it declares, in this order: {"transcription", "realtime", "speech", "conversation"}
 std::vector<std::string> to_strings(const ModelCapabilities & capabilities);
 
 // Every model implements this. Implementations live in src/models/<name>/:

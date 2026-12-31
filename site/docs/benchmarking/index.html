@@ -20,7 +20,7 @@
     <aside class="docs-nav" data-docs-nav></aside>
     <article class="prose">
       <h1>Benchmarking</h1>
-      <p class="lead">The benchmark currently supports speech recognition (ASR) only. Choose streaming for live audio or offline for complete recordings.</p>
+      <p class="lead">Benchmark speech recognition (ASR) or <a href="#s2s">speech-to-speech (S2S)</a> with live audio or complete recordings.</p>
       <div class="table-scroll"><table>
         <thead><tr><th scope="col">ASR workload</th><th scope="col">Test</th><th scope="col">One unit of load</th></tr></thead>
         <tbody>
@@ -37,6 +37,16 @@
 uv pip install -r benchmarks/requirements.txt
 source .venv/bin/activate</code></pre>
       <p>Start <strong>one server</strong> in a second terminal using the command for your workload below. The client uses <code>http://127.0.0.1:8080</code> and LibriSpeech test-clean by default. The first run downloads the dataset. For another address, add <code>--base-url</code> to the client command.</p>
+
+      <h2 id="s2s">Speech-to-speech</h2>
+      <p>Try continuous audio without a checkpoint. Start the synthetic server in the second terminal.</p>
+      <pre><code class="language-bash">python -m benchmarks.s2s.mock_server --port 8000 --max-sessions 2</code></pre>
+      <p>Run the client in the first terminal. These checks use generated audio and need no dataset or GPU.</p>
+      <pre><code class="language-bash">python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode realtime --scenario tone --concurrency 1,2 --warmup 1 --duration 2 --repeats 1
+python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode burst --scenario silence --lengths 1,2 --concurrency 1,2 --repeats 1</code></pre>
+      <p>The mock checks playback deadlines, underruns and admission handling. Its capacity is synthetic. See the <a href="https://github.com/dotieuthien/vwedjat/tree/main/benchmarks/s2s">S2S benchmark guide</a> for SGLang-Omni launches, load profiles and results. The vwedjat server does not yet serve S2S.</p>
 
       <h2 id="live">Streaming ASR</h2>
       <p><strong>Server</strong> · Start <a href="../models/nemotron/">Nemotron</a> with metrics so the client can check how much audio the model processed.</p>

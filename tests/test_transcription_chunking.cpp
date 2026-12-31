@@ -174,7 +174,7 @@ struct LengthAsr : Model {
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return kRate; }
     std::string  describe() const override { return ""; }
-    ModelCapabilities capabilities() const override { return {true, false, false}; }
+    ModelCapabilities capabilities() const override { return {Capability::Transcription}; }
     PipelineConfig pipeline_config() const override {
         PipelineConfig config{{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}};
         config.audio_chunking = chunking;

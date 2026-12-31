@@ -335,7 +335,7 @@ public:
     Task         task() const override { return Task::ASR; }
     uint32_t     sample_rate() const override { return s_.p.sample_rate; }
     // whole utterances only: under realtime a speaker would see no text before the commit
-    ModelCapabilities capabilities() const override { return {true, false, false}; } // transcription, realtime, speech
+    ModelCapabilities capabilities() const override { return {Capability::Transcription}; }
 
     std::string describe() const override {
         const Params & p = s_.p;

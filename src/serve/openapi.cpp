@@ -25,10 +25,10 @@ json error_responses() {
     };
 }
 
-json model_ids(const std::vector<ServedModel> & models, bool ModelCapabilities::*capability) {
+json model_ids(const std::vector<ServedModel> & models, Capability capability) {
     json ids = json::array();
     for (const auto & m : models) {
-        if (m.model->capabilities().*capability) ids.push_back(m.name);
+        if (m.model->capabilities().supports(capability)) ids.push_back(m.name);
     }
     return ids;
 }
@@ -40,8 +40,8 @@ json get(const char * summary, const char * description, json response) {
 } // namespace
 
 json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
-    const json asr_models = model_ids(models, &ModelCapabilities::transcription);
-    const json tts_models = model_ids(models, &ModelCapabilities::speech);
+    const json asr_models = model_ids(models, Capability::Transcription);
+    const json tts_models = model_ids(models, Capability::Speech);
 
     json transcription = {
         {"summary", "Transcribe audio"},

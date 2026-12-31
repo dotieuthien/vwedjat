@@ -6,6 +6,7 @@
 //   nemotron-3.5-asr-streaming: features [session] -> encoder [streaming_simple] -> decoder [streaming_simple]
 //   cosyvoice-3-tts-streaming:  preprocessing [simple] -> tts_engine [omni] -> vocoder [streaming_vocoder]
 //   zipformer-asr-offline:      encoder [simple] -> decoder [simple]
+//   moshi-s2s-streaming:        mimi_encoder [session] -> lm [session] -> mimi_decoder [session]
 
 #include <vwedjat/scheduler.hpp>
 

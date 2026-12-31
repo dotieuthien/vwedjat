@@ -51,6 +51,7 @@ vwedjat devices                          # CPU, CUDA0, MTL0, ...</code></pre>
           <tr><td><code>--asr.engine.max_slots N</code></td><td>the model's</td><td>Every stage of an ASR model: requests that hold a state (a slot) at once</td></tr>
           <tr><td><code>--asr.engine.max_batch_size N</code></td><td>the model's</td><td>Every stage of an ASR model: items in one batch</td></tr>
           <tr><td><code>--tts.engine.max_slots N</code>, <code>--tts.engine.max_batch_size N</code></td><td>the model's</td><td>The same for TTS models</td></tr>
+          <tr><td><code>--s2s.engine.max_slots N</code>, <code>--s2s.engine.max_batch_size N</code></td><td>the model's</td><td>The same for S2S models</td></tr>
         </tbody>
       </table></div>
       <p><code>HF_TOKEN</code> is sent to Hugging Face when set, for private repos.</p>

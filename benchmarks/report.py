@@ -38,6 +38,35 @@ SLAS = {"first_text": "first text", "final": "final text", "latency": "latency",
         "lag": "processing lag"}
 
 
+def capacity_of(measured: dict) -> tuple:
+    """(capacity, first fail, client limit) of a sweep's levels {level: summary}: the largest
+    level that passes with every level below it, the first level above it that failed, and
+    the first INVALID level above it, from which the client could not keep up. INVALID
+    levels neither pass nor fail: they are left out of the first two."""
+    lo = hi = None
+    for n in sorted(measured):
+        status = measured[n]["status"]
+        if status == PASS:
+            lo = n
+        elif status == FAIL:
+            hi = n
+            break
+    limit = next((n for n in sorted(measured) if measured[n]["status"] == INVALID and (lo is None or n > lo)), None)
+    return lo, hi, limit
+
+
+def next_refine(lo, hi, resolution: float):
+    """The level halfway between a passing `lo` and a failing `hi`, or None once they are
+    close enough: within `resolution` x lo, and one user apart at least."""
+    if lo is None or hi is None or math.isinf(hi):
+        return None
+    whole = isinstance(lo, int) and isinstance(hi, int)
+    if hi - lo <= max(1 if whole else 0, resolution * lo):
+        return None
+    m = (lo + hi) // 2 if whole else round((lo + hi) / 2, 3)
+    return m if lo < m < hi else None
+
+
 def gates(mode: str) -> list[tuple[str, str]]:
     """(SLA, level key) of the P95s a level of `mode` keeps within their SLA."""
     if mode == "realtime":

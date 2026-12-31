@@ -71,11 +71,11 @@ std::string sse(const json & event) {
 // The model named in the request (by its served name or its architecture) when it
 // declares this capability, otherwise the first one that does, so clients sending
 // "whisper-1" or "tts-1" still work.
-ServedModel * pick_model(std::vector<ServedModel> & models, bool ModelCapabilities::*capability,
+ServedModel * pick_model(std::vector<ServedModel> & models, Capability capability,
                          const std::string & name) {
     ServedModel * first = nullptr;
     for (auto & m : models) {
-        if (!(m.model->capabilities().*capability)) continue;
+        if (!m.model->capabilities().supports(capability)) continue;
         if (name == m.name || name == m.model->arch()) return &m;
         if (!first) first = &m;
     }
@@ -250,7 +250,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
     try {
         form.stream = form_bool(field("stream", "false"), "stream");
         form.validate();
-        m = pick_model(models, &ModelCapabilities::transcription, form.model);
+        m = pick_model(models, Capability::Transcription, form.model);
         if (!m) throw ProtocolError("no model that transcribes audio is loaded", "model", "model_not_found", 404);
         client = m->client.get();
         try {
@@ -336,7 +336,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     ServedModel * m = nullptr;
     try {
         body = CreateSpeechRequest::from_json(req.body);
-        m    = pick_model(models, &ModelCapabilities::speech, body.model);
+        m    = pick_model(models, Capability::Speech, body.model);
         if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
@@ -419,7 +419,7 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         if (!client_event.empty()) body["event_id"] = client_event;
         return json{{"type", "error"}, {"error", body}};
     };
-    ServedModel * m = pick_model(models, &ModelCapabilities::realtime, req.get_param_value("model"));
+    ServedModel * m = pick_model(models, Capability::RealtimeTranscription, req.get_param_value("model"));
     if (!m) {
         send(error(ProtocolError("no model that transcribes live audio is loaded", "model", "model_not_found", 404)));
         ws.close();
