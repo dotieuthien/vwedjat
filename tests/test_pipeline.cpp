@@ -14,6 +14,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <stdexcept>
 #include <string>
 
@@ -33,6 +34,19 @@ using namespace vwedjat;
 
 // 2 text bytes -> 1 text token
 struct FakePreprocessing : ModelRunner {
+    // what each slot was admitted with, last; and how often
+    static std::map<int, std::map<std::string, std::string>> & admitted() {
+        static std::map<int, std::map<std::string, std::string>> m;
+        return m;
+    }
+    static int & admissions() {
+        static int n = 0;
+        return n;
+    }
+    void admit(int slot, const std::map<std::string, std::string> & params) override {
+        admitted()[slot] = params;
+        ++admissions();
+    }
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
@@ -380,6 +394,16 @@ int main() {
         CHECK(!client.get_status(id).has_value()); // forgotten after its last item
 
         CHECK(speech(client, "abcd").size() == 50);
+
+        // the entry stage's runner gets the parameters, once per request; none leak to the next
+        FakePreprocessing::admissions() = 0;
+        request.params = {{"voice", "lan"}};
+        const auto drain = [&](const std::string & r) { while (!client.recv(r).done) {} };
+        drain(client.submit(request));
+        CHECK(FakePreprocessing::admissions() == 1);
+        CHECK((FakePreprocessing::admitted() == std::map<int, std::map<std::string, std::string>>{{0, {{"voice", "lan"}}}}));
+        CHECK(speech(client, "abcd").size() == 50);
+        CHECK(FakePreprocessing::admissions() == 2 && FakePreprocessing::admitted().at(0).empty());
     }
 
     // a failing stage fails the request with its error; the pipeline keeps serving

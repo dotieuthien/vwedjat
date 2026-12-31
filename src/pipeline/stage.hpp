@@ -67,6 +67,8 @@ private:
     struct Waiting { // no free slot yet
         StagePayload data;
         bool         done = false;
+        bool         is_new = false; // from the Coordinator: this is the entry stage
+        std::map<std::string, std::string> params = {};
     };
 
     StageConfig                    config_;
