@@ -27,7 +27,7 @@
         <thead><tr><th>Endpoint</th><th></th></tr></thead>
         <tbody>
           <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
-          <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
+          <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>language</code> (Cohere), <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
           <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
           <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
           <tr><td><code>GET /v1/models</code>, <code>/model_info</code>, <code>/health</code></td><td>What is served, and whether it is up</td></tr>
@@ -40,10 +40,8 @@
       <pre><code class="language-bash">curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav  # JSON
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F response_format=text
 curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  # SSE</code></pre>
-      <p>Models that take whole utterances (the offline Zipformer) split a long upload at its quietest points into
-        chunks of up to 30 seconds. Each chunk is a request of its own, batched with the others, up to 8 of one
-        upload at once; silent chunks are skipped, and the texts are joined in order. An upload longer than an hour
-        is refused with <code>400</code>. These limits are the model's, not options.</p>
+      <p>For <a href="../models/cohere-transcribe-2/">Cohere</a>, add <code>-F language=ja</code> for Japanese, for example. If the language is missing or unsupported, the model detects it. The server returns the whole transcript when it is ready, even with <code>stream=true</code>.</p>
+      <p>For long uploads, the server looks for quiet points and splits the recording into chunks of up to 30 seconds for Zipformer or 35 seconds for Cohere. It processes up to eight chunks per upload at a time, skips silent chunks and joins the text in order. Uploads longer than one hour return HTTP 400.</p>
 
       <h2>Live transcription</h2>
       <p>Open a WebSocket to <code>/v1/realtime</code>, send <code>input_audio_buffer.append</code> (base64 PCM16, or

@@ -22,18 +22,28 @@
       <a href="../">All models</a>
       <h1>Nemotron 3.5 ASR Streaming 0.6B</h1>
       <p class="lead">Count all open microphone sessions, including pauses. Each stream holds a slot until it closes.</p>
-      <h2>Start the server</h2>
-      <p>Run one command below. Use <code>vwedjat devices</code> to check the names in your <a href="../../installation/">build</a>. Omit <code>--device</code> to let vwedjat choose a GPU or fall back to CPU.</p>
-      <h3 id="cuda">CUDA</h3>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
-  --device CUDA0 --port 8080</code></pre>
-      <h3 id="cpu">CPU</h3>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
-  --device CPU --port 8080</code></pre>
-      <h3 id="metal">Metal (Apple silicon)</h3>
-      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format gguf \
-  --device MTL0 --port 8080</code></pre>
-      <p>These commands use NVIDIA’s <a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">Q8 GGUF</a>. For FP32, replace <code>--load-format gguf</code> with <code>--load-format safetensors</code>.</p>
+      <h2 id="start">Start the server</h2>
+      <p>Choose one command. The first run downloads the weights to the Hugging Face cache. Later runs reuse the files. Both formats serve the same API on <a href="http://localhost:8080/">localhost:8080</a>.</p>
+      <h3 id="gguf">GGUF (Q8_0)</h3>
+      <p>For a smaller download, use the 8-bit weights. The tag selects the Q8_0 file in <a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">NVIDIA’s repository</a>.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0</code></pre>
+      <p>The repository currently has one GGUF file, so <code>--load-format gguf</code> without the tag also works.</p>
+      <h3 id="safetensors">Safetensors (FP32)</h3>
+      <p>For the original 32-bit weights, use the same repository and specify the format. The repository name alone is ambiguous.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors</code></pre>
+      <h3 id="device">Choose a device</h3>
+      <p>By default, vwedjat uses the first GPU it finds and falls back to the CPU. Run <code>vwedjat devices</code> to see the names available in <a href="../../installation/">your build</a>. Append one option to either command.</p>
+      <ul>
+        <li id="cuda">NVIDIA GPU — <code>--device CUDA0</code></li>
+        <li id="metal">Apple silicon — <code>--device MTL0</code></li>
+        <li id="cpu">CPU — <code>--device CPU</code></li>
+      </ul>
+      <h3 id="local">Use files already on disk</h3>
+      <p>Pass the GGUF file or the folder containing <code>config.json</code> and the safetensors weights. Omit <code>--load-format</code> for local paths.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf
+# Or use the safetensors folder
+vwedjat serve --model models/nemotron-3.5-asr-streaming-0.6b/</code></pre>
+      <p>Once the server starts, <a href="#check">send a WAV file</a> to check the result.</p>
       <h2 id="cuda-slots-and-batch-size">CUDA slots and batch size</h2>
       <p>Count the microphones you expect to have open at peak times. Set the request limit and the slot count to that number, plus any spare connections you want. For 64 or more streams on an RTX 4090, start with a batch limit of 64.</p>
       <h3>Example for 256 live streams</h3>
