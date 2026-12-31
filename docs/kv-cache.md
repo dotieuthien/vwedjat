@@ -171,6 +171,15 @@ order. The encoder computes the position scores oldest key first and picks them 
 `next()`. The convolution caches stay in the encoder, which gives the padding items rows of their own
 there too: they are not K/V.
 
+### A decoder that generates: CosyVoice3
+
+`CosyVoice3LlmKVCachePool` has one group: `Append`, all 24 layers of the speech-token LLM, 4096
+positions in blocks of 1, F16, K `DimFirst` and V `PositionFirst`. A step mixes items that prefill
+the prompt (any number of tokens) and items that decode one token. The decode items are one batch
+of the pool: each writes a position, and all read up to the longest of them, rounded up to 64 and
+masked per item. Each prefill item writes and reads on its own, as its number of tokens is its own.
+The sampled token enters the cache in the step that consumes it.
+
 ### An encoder-decoder
 
 A decoder with grouped K/V heads over text, and one K/V head per query head over the source.

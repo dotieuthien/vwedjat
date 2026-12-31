@@ -55,32 +55,25 @@ LlmWeights LlmWeights::declare(ModelLoader & ml, const Params & p) {
     return w;
 }
 
-Llm::Llm(const Shared & s, GraphRunner & gr, int max_slots) : s_(s), gr_(gr), slots_(size_t(max_slots)) {
-    const Params & p = s.p;
-    const int64_t hd = p.head_dim();
+CosyVoice3LlmKVCachePool::CosyVoice3LlmKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots, int64_t capacity)
+    : KVCachePool("cosyvoice-3-tts-streaming llm", device, max_slots, /*padding_slots =*/ 0, [&] {
+          KVGroupConfig c;
+          c.name     = "self-attention";
+          c.history  = KVHistory::Append;
+          c.n_layers = p.n_layer;
+          c.n_heads  = p.n_head_kv;
+          c.head_dim = p.head_dim();
+          c.capacity = capacity;
+          c.type     = GGML_TYPE_F16;
+          c.v_layout = KVLayout::PositionFirst;
+          return std::vector<KVGroupConfig>{c};
+      }()) {}
 
-    ggml_init_params ip = {ggml_tensor_overhead() * 2 * p.n_layer + 1024, nullptr, true};
-    cache_ctx_ = ggml_init(ip);
-    for (uint32_t l = 0; l < p.n_layer; ++l) {
-        k_cache_.push_back(ggml_new_tensor_4d(cache_ctx_, GGML_TYPE_F16, hd, kMaxContext, p.n_head_kv, max_slots));
-        v_cache_.push_back(ggml_new_tensor_4d(cache_ctx_, GGML_TYPE_F16, kMaxContext, hd, p.n_head_kv, max_slots));
-    }
-    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(s.device);
-    cache_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(cache_ctx_, buft);
-    if (!cache_buf_) {
-        throw std::runtime_error("cosyvoice-3-tts-streaming: cannot allocate the LLM's KV cache for " +
-                                 std::to_string(max_slots) + " slots on " + ggml_backend_dev_name(s.device));
-    }
-    ggml_backend_buffer_clear(cache_buf_, 0);
-    for (int i = 0; i < max_slots; ++i) reset_slot(i);
-}
-
-Llm::~Llm() {
-    if (cache_buf_) ggml_backend_buffer_free(cache_buf_);
-    if (cache_ctx_) ggml_free(cache_ctx_);
-}
+Llm::Llm(const Shared & s, GraphRunner & gr, int max_slots)
+    : s_(s), gr_(gr), slots_(size_t(max_slots)), kv_(s.p, s.device, max_slots, kMaxContext) {}
 
 void Llm::reset_slot(int slot) {
+    kv_.reset(slot);
     Slot & st = slots_.at(size_t(slot));
     const auto rng = st.rng;
     st = Slot{};
@@ -92,14 +85,16 @@ std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector
     const int n_items = int(batch.items.size());
     std::vector<int32_t> out(size_t(n_items), -1);
 
-    std::vector<Row> rows;
+    // decode rows first, so that they form one batch of the cache's reads and writes
+    std::vector<Row> decode, prefill;
     const size_t n = static_cast<size_t>(n_items);
-    std::vector<int>  last_row(n, -1), item_slot(n, 0);
+    std::vector<int>  last_decode(n, -1), last_prefill(n, -1), item_slot(n, 0);
     std::vector<bool> sample_now(n, false);
 
     for (int i = 0; i < n_items; ++i) {
         const BatchItem & item = batch.items[size_t(i)];
         Slot & st = slots_.at(size_t(item.slot));
+        const int n_kv = int(kv_.length(CosyVoice3LlmKVCachePool::kSelf, item.slot));
         item_slot[size_t(i)] = item.slot;
         if (item.phase == Phase::Prefill) {
             const std::vector<int32_t> & units = inputs[size_t(i)].tokens;
@@ -115,20 +110,20 @@ std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector
                 st.header_read = true;
                 first          = 1;
             }
+            const int n_new = int(units.size() - first);
+            if (n_kv + n_new > kMaxContext) {
+                throw std::runtime_error("cosyvoice-3-tts-streaming: LLM prompt of " + std::to_string(n_kv + n_new) +
+                                         " tokens, the context holds " + std::to_string(kMaxContext));
+            }
             for (size_t u = first; u < units.size(); ++u) {
                 const int32_t id = units[u];
                 if (id < 0 || uint32_t(id) >= p.n_text_vocab + p.n_speech_embd) {
                     throw std::runtime_error("cosyvoice-3-tts-streaming: LLM input id " + std::to_string(id) +
                                              ", expected < " + std::to_string(p.n_text_vocab + p.n_speech_embd));
                 }
-                rows.push_back({i, item.slot, id, st.n_kv + int(u - first)});
+                prefill.push_back({i, item.slot, id, n_kv + int(u - first)});
             }
-            const int n_new = int(units.size() - first);
-            if (st.n_kv + n_new > kMaxContext) {
-                throw std::runtime_error("cosyvoice-3-tts-streaming: LLM prompt of " + std::to_string(st.n_kv + n_new) +
-                                         " tokens, the context holds " + std::to_string(kMaxContext));
-            }
-            if (n_new > 0) last_row[size_t(i)] = int(rows.size()) - 1;
+            if (n_new > 0) last_prefill[size_t(i)] = int(prefill.size()) - 1;
         } else {
             if (st.logits.empty()) {
                 throw std::logic_error("cosyvoice-3-tts-streaming: decode step for slot " + std::to_string(item.slot) +
@@ -136,18 +131,26 @@ std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector
             }
             sample_now[size_t(i)] = true;
             if (st.pending >= 0) {
-                if (st.n_kv + 1 > kMaxContext) {
+                if (n_kv + 1 > kMaxContext) {
                     out[size_t(i)] = kEnd; // context full: the request ends here
                     sample_now[size_t(i)] = false;
                     continue;
                 }
-                rows.push_back({i, item.slot, LlmInput::speech(p, st.pending), st.n_kv});
-                last_row[size_t(i)] = int(rows.size()) - 1;
+                decode.push_back({i, item.slot, LlmInput::speech(p, st.pending), n_kv});
+                last_decode[size_t(i)] = int(decode.size()) - 1;
             }
         }
     }
 
-    if (!rows.empty()) run(rows, last_row, item_slot);
+    const int n_decode = int(decode.size());
+    std::vector<int> last_row(n, -1);
+    for (size_t i = 0; i < n; ++i) {
+        if (last_decode[i] >= 0) last_row[i] = last_decode[i];
+        if (last_prefill[i] >= 0) last_row[i] = n_decode + last_prefill[i];
+    }
+    std::vector<Row> rows = std::move(decode);
+    rows.insert(rows.end(), prefill.begin(), prefill.end());
+    if (!rows.empty()) run(rows, n_decode, last_row);
 
     for (int i = 0; i < n_items; ++i) {
         if (!sample_now[size_t(i)]) continue;
@@ -170,28 +173,39 @@ std::vector<int32_t> Llm::forward(const ScheduleBatch & batch, const std::vector
 }
 
 // One graph for the rows of the batch: every row through the projections and the MLP
-// together, attention per item over its slot's cache. Writes the new K / V into the
-// cache and the logits of each item's last row into its slot.
-// TODO: decode items in one attention over padded slots, and graphs kept per batch shape
-// (GraphRunner keys) so that CUDA replays them; the graph is rebuilt at every step now.
-void Llm::run(const std::vector<Row> & rows, const std::vector<int> & last_row_of_item,
-              const std::vector<int> & slots_of_item) {
+// together. The decode items attend in one batch over the cache, read up to the longest
+// of them and masked per item; each prefill item attends on its own. Every item writes its
+// new K / V before it reads, and the logits of its last row go to its slot.
+// TODO: graphs kept per batch shape (GraphRunner keys) so that CUDA replays them; the graph
+// is rebuilt at every step now.
+void Llm::run(const std::vector<Row> & rows, int n_decode, const std::vector<int> & last_row_of_item) {
     metrics::Span span("llm");
+    constexpr int kSelf = CosyVoice3LlmKVCachePool::kSelf;
+    // the decode read's length is part of the graph's shape: a few sizes, not one per step
+    constexpr int64_t kReadStep = 64;
     const Params &     p  = s_.p;
     const LlmWeights & w  = s_.llm;
     const int64_t      T  = int64_t(rows.size());
     const int64_t      d  = p.n_embd, hd = p.head_dim(), nh = p.n_head, nkv = p.n_head_kv;
     const int64_t      V  = p.n_speech_embd;
+    const int64_t      D  = n_decode;
 
-    // items with rows, in batch order: [first row, n rows)
+    // items with rows, decode ones first: [first row, n rows)
     struct Seg { int item, slot, first, n, n_past; };
     std::vector<Seg> segs;
     for (int r = 0; r < int(T); ++r) {
-        if (segs.empty() || segs.back().item != rows[size_t(r)].item) {
+        if (r < n_decode || segs.empty() || segs.back().item != rows[size_t(r)].item) {
             segs.push_back({rows[size_t(r)].item, rows[size_t(r)].slot, r, 0, rows[size_t(r)].pos});
         }
         segs.back().n++;
     }
+    std::vector<int> decode_slots;
+    int64_t n_read = 0;
+    for (int j = 0; j < n_decode; ++j) {
+        decode_slots.push_back(segs[size_t(j)].slot);
+        n_read = std::max(n_read, int64_t(segs[size_t(j)].n_past) + 1);
+    }
+    n_read = std::min((n_read + kReadStep - 1) / kReadStep * kReadStep, kv_.capacity(kSelf));
 
     // graph nodes: per layer ~20 for all rows plus ~16 per item
     const size_t max_nodes = 256 + size_t(p.n_layer) * (32 + 24 * segs.size());
@@ -203,25 +217,33 @@ void Llm::run(const std::vector<Row> & rows, const std::vector<int> & last_row_o
     ggml_tensor * pos        = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, T);
     ggml_tensor * out_rows   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, int64_t(segs.size()));
     for (ggml_tensor * t : {text_ids, speech_ids, is_speech, pos, out_rows}) ggml_set_input(t);
-    // causal mask per item, {n_past + n, n}: row i sees the cache up to n_past + i
-    std::vector<ggml_tensor *> masks;
-    for (const Seg & sg : segs) {
-        masks.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sg.n_past + sg.n, sg.n));
-        ggml_set_input(masks.back());
+
+    // the decode batch: a row per item, masked past its own length
+    KVReadRows  decode_read{};
+    KVWriteRows decode_write{};
+    ggml_tensor * decode_mask = nullptr;
+    if (D > 0) {
+        decode_read  = kv_.read_rows(ctx, kSelf, D, n_read);
+        decode_write = kv_.write_rows(ctx, kSelf, D, 1);
+        decode_mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n_read, 1, 1, D);
+        ggml_set_input(decode_mask);
+    }
+    // each prefill item: causal mask {n_past + n, n}, row i sees the cache up to n_past + i
+    std::vector<KVReadRows>    prefill_read;
+    std::vector<KVWriteRows>   prefill_write;
+    std::vector<ggml_tensor *> prefill_mask;
+    for (size_t j = size_t(n_decode); j < segs.size(); ++j) {
+        const Seg & sg = segs[j];
+        prefill_read.push_back(kv_.read_rows(ctx, kSelf, 1, sg.n_past + sg.n));
+        prefill_write.push_back(kv_.write_rows(ctx, kSelf, 1, sg.n));
+        prefill_mask.push_back(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, sg.n_past + sg.n, sg.n));
+        ggml_set_input(prefill_mask.back());
     }
 
     // the two tables give each row its embedding: is_speech picks one
     ggml_tensor * e_text   = ggml_get_rows(ctx, w.embed_text, text_ids);
     ggml_tensor * e_speech = ggml_get_rows(ctx, w.embed_speech, speech_ids);
     ggml_tensor * x = ggml_add(ctx, e_text, ggml_mul(ctx, ggml_sub(ctx, e_speech, e_text), is_speech));
-
-    // Nodes run in the order they enter the graph: each layer's cache writes enter it
-    // before the attention that reads the cache, which a view does not tell ggml.
-    ggml_cgraph * gf = nullptr;
-    auto expand = [&](ggml_tensor * t) {
-        if (!gf) gf = gr_.graph(t);
-        else ggml_build_forward_expand(gf, t);
-    };
 
     const float scale = 1.0f / std::sqrt(float(hd));
     for (uint32_t l = 0; l < p.n_layer; ++l) {
@@ -237,35 +259,32 @@ void Llm::run(const std::vector<Row> & rows, const std::vector<int> & last_row_o
                           p.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
         v = ggml_reshape_3d(ctx, v, hd, nkv, T);
 
-        ggml_tensor * kc = k_cache_[l];
-        ggml_tensor * vc = v_cache_[l];
-        for (const Seg & sg : segs) {
-            const int64_t n = sg.n;
-            ggml_tensor * k_new = ggml_view_3d(ctx, k, hd, nkv, n, k->nb[1], k->nb[2], size_t(sg.first) * k->nb[2]);
-            ggml_tensor * v_new = ggml_view_3d(ctx, v, hd, nkv, n, v->nb[1], v->nb[2], size_t(sg.first) * v->nb[2]);
-            // the slot's cache at n_past: K as {hd, n, nkv}, V transposed as {n, hd, nkv}
-            ggml_tensor * k_dst = ggml_view_3d(ctx, kc, hd, n, nkv, kc->nb[1], kc->nb[2],
-                                               size_t(sg.slot) * kc->nb[3] + size_t(sg.n_past) * kc->nb[1]);
-            ggml_tensor * v_dst = ggml_view_3d(ctx, vc, n, hd, nkv, vc->nb[1], vc->nb[2],
-                                               size_t(sg.slot) * vc->nb[3] + size_t(sg.n_past) * vc->nb[0]);
-            expand(ggml_cpy(ctx, ggml_permute(ctx, k_new, 0, 2, 1, 3), k_dst));
-            expand(ggml_cpy(ctx, ggml_permute(ctx, v_new, 1, 2, 0, 3), v_dst));
-        }
+        // rows [first, first + n) of a {hd, heads, T} projection, as the cache takes them
+        const auto rows_of = [&](ggml_tensor * t, int64_t first, int64_t n) {
+            return ggml_view_3d(ctx, t, hd, t->ne[1], n, t->nb[1], t->nb[2], size_t(first) * t->nb[2]);
+        };
+        // heads share a KV head in groups of nh / nkv: mul_mat broadcasts over dim 2
+        const auto attend = [&](const KVPair & all, ggml_tensor * Q, ggml_tensor * mask, int64_t n_q, int64_t n_b) {
+            ggml_tensor * kq = ggml_mul_mat(ctx, all.k, Q);                         // {n_ctx, n_q, nh, n_b}
+            kq = ggml_soft_max_ext(ctx, kq, mask, scale, 0.0f);
+            ggml_tensor * o = ggml_mul_mat(ctx, all.v, kq);                         // {hd, n_q, nh, n_b}
+            return ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3)), d, n_q * n_b);
+        };
 
         ggml_tensor * attn = nullptr;
-        for (size_t j = 0; j < segs.size(); ++j) {
-            const Seg & sg = segs[j];
-            const int64_t n = sg.n, n_ctx = sg.n_past + n;
-            ggml_tensor * q_it = ggml_view_3d(ctx, q, hd, nh, n, q->nb[1], q->nb[2], size_t(sg.first) * q->nb[2]);
-            ggml_tensor * K  = ggml_view_3d(ctx, kc, hd, n_ctx, nkv, kc->nb[1], kc->nb[2], size_t(sg.slot) * kc->nb[3]);
-            ggml_tensor * Vt = ggml_view_3d(ctx, vc, n_ctx, hd, nkv, vc->nb[1], vc->nb[2], size_t(sg.slot) * vc->nb[3]);
-
-            // heads share a KV head in groups of nh / nkv: mul_mat broadcasts over dim 2
-            ggml_tensor * Q  = ggml_permute(ctx, q_it, 0, 2, 1, 3);                 // {hd, n, nh}
-            ggml_tensor * kq = ggml_mul_mat(ctx, K, Q);                             // {n_ctx, n, nh}
-            kq = ggml_soft_max_ext(ctx, kq, masks[j], scale, 0.0f);
-            ggml_tensor * o = ggml_mul_mat(ctx, Vt, kq);                            // {hd, n, nh}
-            o = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3)), d, n);
+        if (D > 0) {
+            const KVPair now = kv_.write(ctx, decode_write, int(l), {rows_of(k, 0, D), rows_of(v, 0, D)});
+            const KVPair all = kv_.read(ctx, decode_read, now);                     // K {hd, n_read, nkv, D}
+            ggml_tensor * Q  = ggml_permute(ctx, ggml_reshape_4d(ctx, rows_of(q, 0, D), hd, nh, 1, D), 0, 2, 1, 3);
+            attn = attend(all, Q, decode_mask, 1, D);
+        }
+        for (size_t j = size_t(n_decode); j < segs.size(); ++j) {
+            const Seg &  sg  = segs[j];
+            const size_t i   = j - size_t(n_decode);
+            const KVPair now = kv_.write(ctx, prefill_write[i], int(l), {rows_of(k, sg.first, sg.n), rows_of(v, sg.first, sg.n)});
+            const KVPair all = kv_.read(ctx, prefill_read[i], now);                // K {hd, n_ctx, nkv, 1}
+            ggml_tensor * Q  = ggml_permute(ctx, rows_of(q, sg.first, sg.n), 0, 2, 1, 3); // {hd, n, nh}
+            ggml_tensor * o  = attend(all, Q, prefill_mask[i], sg.n, 1);
             attn = attn ? ggml_concat(ctx, attn, o, 1) : o;
         }
         x = ggml_add(ctx, x, ggml_mul_mat(ctx, L.wo, attn));
@@ -279,7 +298,7 @@ void Llm::run(const std::vector<Row> & rows, const std::vector<int> & last_row_o
     ggml_tensor * last   = ggml_get_rows(ctx, x, out_rows);
     ggml_tensor * logits = ggml_mul_mat(ctx, w.head, ggml_mul(ctx, ggml_rms_norm(ctx, last, p.rms_norm_eps), w.norm));
     ggml_set_output(logits);
-    expand(logits);
+    ggml_cgraph * gf = gr_.graph(logits);
     gr_.alloc(gf);
 
     const size_t nt = static_cast<size_t>(T);
@@ -300,22 +319,35 @@ void Llm::run(const std::vector<Row> & rows, const std::vector<int> & last_row_o
     ggml_backend_tensor_set(is_speech, sel.data(), 0, ggml_nbytes(is_speech));
     ggml_backend_tensor_set(pos, ps.data(), 0, ggml_nbytes(pos));
     ggml_backend_tensor_set(out_rows, last_rows.data(), 0, ggml_nbytes(out_rows));
-    for (size_t j = 0; j < segs.size(); ++j) {
-        const int64_t n_ctx = segs[j].n_past + segs[j].n;
-        std::vector<float> m(size_t(n_ctx * segs[j].n), 0.0f);
-        for (int64_t i = 0; i < segs[j].n; ++i) {
-            for (int64_t c = segs[j].n_past + i + 1; c < n_ctx; ++c) m[size_t(i * n_ctx + c)] = -INFINITY;
+    if (D > 0) {
+        kv_.set_rows(decode_read, decode_slots);
+        kv_.set_rows(decode_write, decode_slots);
+        std::vector<float> m(size_t(n_read * D), 0.0f);
+        for (int64_t j = 0; j < D; ++j) {
+            for (int64_t c = segs[size_t(j)].n_past + 1; c < n_read; ++c) m[size_t(j * n_read + c)] = -INFINITY;
         }
-        ggml_backend_tensor_set(masks[j], m.data(), 0, ggml_nbytes(masks[j]));
+        ggml_backend_tensor_set(decode_mask, m.data(), 0, ggml_nbytes(decode_mask));
+    }
+    for (size_t j = size_t(n_decode); j < segs.size(); ++j) {
+        const Seg &   sg    = segs[j];
+        const size_t  i     = j - size_t(n_decode);
+        const int64_t n_ctx = sg.n_past + sg.n;
+        kv_.set_rows(prefill_read[i], {sg.slot});
+        kv_.set_rows(prefill_write[i], {sg.slot});
+        std::vector<float> m(size_t(n_ctx * sg.n), 0.0f);
+        for (int64_t r = 0; r < sg.n; ++r) {
+            for (int64_t c = sg.n_past + r + 1; c < n_ctx; ++c) m[size_t(r * n_ctx + c)] = -INFINITY;
+        }
+        ggml_backend_tensor_set(prefill_mask[i], m.data(), 0, ggml_nbytes(prefill_mask[i]));
     }
     gr_.compute(gf);
 
     std::vector<float> all(size_t(V) * segs.size());
     ggml_backend_tensor_get(logits, all.data(), 0, ggml_nbytes(logits));
     for (size_t j = 0; j < segs.size(); ++j) {
-        Slot & st = slots_.at(size_t(slots_of_item[size_t(segs[j].item)]));
+        kv_.commit(kSelf, segs[j].slot, segs[j].n);
+        Slot & st = slots_.at(size_t(segs[j].slot));
         st.logits.assign(all.begin() + std::ptrdiff_t(j * size_t(V)), all.begin() + std::ptrdiff_t((j + 1) * size_t(V)));
-        st.n_kv = segs[j].n_past + segs[j].n;
         st.pending = -1;
     }
 }

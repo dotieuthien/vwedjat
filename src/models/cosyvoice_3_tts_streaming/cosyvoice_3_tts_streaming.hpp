@@ -10,6 +10,8 @@
 
 #include <vwedjat/model_runner.hpp>
 
+#include "core/kv_cache.hpp"
+
 #include <ggml-backend.h>
 #include <ggml.h>
 
@@ -221,6 +223,16 @@ struct LlmInput {
     static int32_t speech(const Params & p, int32_t id) { return int32_t(p.n_text_vocab) + id; }
 };
 
+// The LLM's keys and values, every layer: a slot's tokens appended one at a time, the prompt's
+// and the generated ones, up to `capacity`. K as the scores read it, V transposed for the
+// product with them.
+class CosyVoice3LlmKVCachePool : public KVCachePool {
+public:
+    static constexpr int kSelf = 0;
+
+    CosyVoice3LlmKVCachePool(const Params & p, ggml_backend_dev_t device, int max_slots, int64_t capacity);
+};
+
 // Qwen2 over mixed prefill / decode batches, a KV cache per slot, RAS sampling on the CPU.
 class Llm {
 public:
@@ -228,7 +240,6 @@ public:
     static constexpr int kMaxContext = 4096;
 
     Llm(const Shared & s, GraphRunner & gr, int max_slots);
-    ~Llm();
     Llm(const Llm &) = delete;
     Llm & operator=(const Llm &) = delete;
 
@@ -249,7 +260,6 @@ public:
 
 private:
     struct Slot {
-        int                  n_kv        = 0;     // positions in the cache
         bool                 header_read = false; // unit 0 of the input
         int                  min_len     = 0;
         int                  max_len     = 0;
@@ -267,17 +277,14 @@ private:
         int     pos;
     };
 
-    void    run(const std::vector<Row> & rows, const std::vector<int> & last_row_of_item,
-                const std::vector<int> & slots_of_item);
+    // rows: the decode items' first, one each, then each prefill item's in a run
+    void    run(const std::vector<Row> & rows, int n_decode, const std::vector<int> & last_row_of_item);
     int32_t sample(Slot & slot);
 
     const Shared &        s_;
     GraphRunner &         gr_;
     std::vector<Slot>     slots_;
-    ggml_context *        cache_ctx_ = nullptr;
-    ggml_backend_buffer_t cache_buf_ = nullptr;
-    std::vector<ggml_tensor *> k_cache_; // per layer {head_dim, kMaxContext, n_head_kv, max_slots}
-    std::vector<ggml_tensor *> v_cache_; // per layer {kMaxContext, head_dim, n_head_kv, max_slots}: transposed
+    CosyVoice3LlmKVCachePool kv_;
     bool                  greedy_ = false;
 };
 
