@@ -356,7 +356,8 @@ static void test_encoder_window(int chunk) {
 
     // 13 streams run as 16, 9 as 12: three rows fill the batch up, more than the ring of a
     // slot has blocks if the left context is short.
-    TinyEncoder many(uint32_t(chunk), uint32_t(chunk), 16), one(uint32_t(chunk), uint32_t(chunk), 1);
+    TinyEncoder many{uint32_t(chunk), uint32_t(chunk), 16};
+    TinyEncoder one{uint32_t(chunk), uint32_t(chunk), 1};
     one.enc->reset_slot(0);
     for (int c = 0; c < 6; ++c) {
         const std::vector<float> want = one.run({one.item(0, 1, c, c)});
