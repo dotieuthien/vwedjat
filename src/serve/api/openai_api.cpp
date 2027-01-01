@@ -1,9 +1,9 @@
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
 
-#include "serve/audio.hpp"
-#include "serve/openapi.hpp"
-#include "serve/protocol.hpp"
-#include "serve/webui.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/api/openapi.hpp"
+#include "serve/api/protocol.hpp"
+#include "serve/webui/webui.hpp"
 
 #include <vwedjat/metrics.hpp>
 

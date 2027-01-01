@@ -1,7 +1,7 @@
 // OpenAPI 3 description of the HTTP API, and the Swagger UI page that reads it
 // (FastAPI's /openapi.json and /docs in sglang-omni).
 
-#include "serve/openapi.hpp"
+#include "serve/api/openapi.hpp"
 
 namespace vwedjat::serve {
 

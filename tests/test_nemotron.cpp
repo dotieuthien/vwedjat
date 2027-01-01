@@ -24,7 +24,7 @@
 #include "models/nemotron_3_5_asr_streaming/nemotron_3_5_asr_streaming.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 #endif
 
 #include <algorithm>

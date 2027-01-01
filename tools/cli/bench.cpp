@@ -11,7 +11,7 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 #include "serve/model_source.hpp"
 
 #include <algorithm>

@@ -15,7 +15,7 @@
 #include <vwedjat/pipeline.hpp>
 
 #include "serve/admission.hpp"
-#include "serve/transcription_chunking.hpp"
+#include "serve/transcription/transcription_chunking.hpp"
 
 #include <memory>
 #include <vector>

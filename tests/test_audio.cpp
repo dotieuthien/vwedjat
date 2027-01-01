@@ -1,6 +1,6 @@
 // WAV encode / decode round trip.
 
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <cmath>
 #include <cstdio>

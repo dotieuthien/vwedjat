@@ -18,7 +18,7 @@ connected by ZMQ. vwedjat runs them in one process, one thread per stage, and a 
 hands its output straight to the next stage's inbox (sglang-omni's same-process path).
 
 ```
-HTTP threads (serve/openai_api)
+HTTP threads (serve/api/openai_api)
    │  Client::submit / open_session / append_session / recv
    ▼
 Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts_engine] ──► Stage[vocoder] ──┐
@@ -35,8 +35,8 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The core schedulers: which ready requests run together, and how long to wait for more. Each stage of a model runs the model's own subclass of one (`NemotronAsrSessionScheduler`; `NemotronSessionScheduler` in sglang-omni) |
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
-| `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
-| `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
+| `serve/api/openai_api`, `serve/api/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
+| `serve/transcription/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
 Each stage thread runs this loop:
@@ -85,7 +85,7 @@ Terms:
   client's last `StreamItem` carries the message and an `ErrorKind`: `BadRequest` for a
   request the runner refused, `NotImplemented` when the runner threw `NotImplemented`,
   `Internal` for any other exception, `Aborted` for an abort. The server answers 400, 501,
-  500 and 503 for them (`serve/protocol.hpp` lists every status and code it answers).
+  500 and 503 for them (`serve/api/protocol.hpp` lists every status and code it answers).
 
 ### Schedulers
 
@@ -212,9 +212,12 @@ src/
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
-  serve/                      launcher, openai_api, protocol, audio (WAV), model_source (Hugging Face
-                              downloads), webui/index.html (the page at GET /, embedded by
-                              cmake/embed.cmake)   (library vwedjat_serve)
+  serve/                      the HTTP server (library vwedjat_serve): launcher, admission, model_source
+                              (Hugging Face downloads)
+    api/                      openai_api (the routes), protocol (request and response schemas), openapi
+    audio/                    WAV, PCM and base64
+    transcription/            transcription_chunking (long uploads)
+    webui/                    index.html (the page at GET /, embedded by cmake/embed.cmake)
   models/
     registry.cpp              list of supported models
     <name>/

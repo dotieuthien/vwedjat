@@ -5,7 +5,7 @@
 #include <vwedjat/schedulers.hpp>
 
 #include "serve/model_source.hpp"
-#include "serve/openai_api.hpp"
+#include "serve/api/openai_api.hpp"
 
 #include <httplib.h>
 
