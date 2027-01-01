@@ -98,8 +98,8 @@ std::string Coordinator::submit(OmniRequest request, bool input_done) {
 
     // the stages hand the context on with the request's output
     std::shared_ptr<const RequestContext> context;
-    if (!request.params.empty()) {
-        context = std::make_shared<const RequestContext>(RequestContext{std::move(request.params)});
+    if (!request.params.empty() || request.speaker) {
+        context = std::make_shared<const RequestContext>(RequestContext{std::move(request.params), std::move(request.speaker)});
     }
     Stage * entry = stages_.front();
     entry->submit({id, IncomingMessage::Type::NewRequest, std::move(request.inputs), context});

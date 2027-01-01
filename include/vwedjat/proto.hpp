@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -77,6 +78,15 @@ double      number_param(const RequestParams & params, const ParamName & paramet
 int64_t     integer_param(const RequestParams & params, const ParamName & parameter, int64_t otherwise);
 bool        boolean_param(const RequestParams & params, const ParamName & parameter, bool otherwise);
 
+// A recording of the speaker a request is to sound like (voice cloning).
+struct SpeakerReference {
+    std::vector<float> pcm;  // mono, at the model's sample rate
+    std::string        text; // what the recording says; empty: not known
+    // The same id is the same recording and text, so a runner may keep what it computed
+    // from it for later requests (core/reference_encoder.hpp). Empty: nothing is kept.
+    std::string        id;
+};
+
 // What a client submits: the input of the entry stage, plus request parameters that the
 // model runners of every stage may read (BatchItem::params).
 struct OmniRequest {
@@ -85,6 +95,8 @@ struct OmniRequest {
     // also hand the client an item each time more of the input audio is through the
     // pipeline, text or not (StreamItem::audio_done)
     bool          report_progress = false;
+    // the voice to speak with (BatchItem::speaker); null: a voice of the model's own
+    std::shared_ptr<const SpeakerReference> speaker;
 
     // a parameter, as BatchItem has it
     std::string text(const ParamName & parameter, const std::string & otherwise = "") const { return text_param(params, parameter, otherwise); }

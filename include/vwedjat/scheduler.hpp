@@ -81,6 +81,10 @@ struct BatchItem {
     // batch no stage has run.
     const RequestParams * params = nullptr;
 
+    // the recording of the speaker the request is to sound like (OmniRequest::speaker), set
+    // as `params` is; null when there is none
+    const SpeakerReference * speaker = nullptr;
+
     // whether the request gives the parameter, for a model whose default is not one value
     bool has(const ParamName & parameter) const;
 

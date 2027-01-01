@@ -19,7 +19,8 @@ namespace vwedjat {
 
 // What stays the same over a request and every stage may read.
 struct RequestContext {
-    RequestParams params;
+    RequestParams                           params;
+    std::shared_ptr<const SpeakerReference> speaker;
 };
 
 // Into a stage's inbox, from the Coordinator or the previous stage.
@@ -33,7 +34,7 @@ struct IncomingMessage {
     std::string  request_id;
     Type         type;
     StagePayload data;
-    // The request's parameters; null when it has none. The Coordinator sends them with a
+    // The request's parameters and speaker; null when it has neither. The Coordinator sends them with a
     // NewRequest and a stage with all it routes, so that a stage has them with the first
     // message of the request it gets.
     std::shared_ptr<const RequestContext> context = nullptr;

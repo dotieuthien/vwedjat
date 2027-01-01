@@ -159,7 +159,9 @@ void Stage::run_batch(ScheduleBatch & batch) {
     for (BatchItem & item : batch.items) {
         inputs.push_back(item.phase == Phase::Prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
         const auto found = context_.find(item.id);
-        item.params = &(found == context_.end() ? no_context : *found->second).params;
+        const RequestContext & context = found == context_.end() ? no_context : *found->second;
+        item.params  = &context.params;
+        item.speaker = context.speaker.get();
     }
 
     const auto start = std::chrono::steady_clock::now();
