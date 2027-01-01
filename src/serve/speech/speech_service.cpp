@@ -1,6 +1,11 @@
 #include "serve/speech/speech_service.hpp"
 
+#include "serve/audio/audio.hpp"
+#include "serve/audio/resampler.hpp"
+#include "serve/speech/sha256.hpp"
+
 #include <algorithm>
+#include <exception>
 #include <iterator>
 #include <set>
 #include <stdexcept>
@@ -11,6 +16,27 @@ namespace vwedjat::serve {
 using nlohmann::json;
 
 namespace {
+
+// The recording in a "data:audio/wav;base64,..." URL. No other URL and no path is read: to
+// fetch one for a client would let it reach into the server's network and files.
+std::shared_ptr<const SpeakerReference> inline_reference(const CreateSpeechRequest & body, int sample_rate) {
+    const size_t comma = body.ref_audio.find(',');
+    const std::string head = body.ref_audio.substr(0, comma == std::string::npos ? 0 : comma);
+    if (head != "data:audio/wav;base64" && head != "data:audio/x-wav;base64" && head != "data:audio/wave;base64") {
+        throw ProtocolError("'ref_audio' must be a WAV as a data URL: data:audio/wav;base64,...", "ref_audio", "invalid_audio");
+    }
+    std::string wav;
+    try {
+        wav = decode_base64(body.ref_audio.substr(comma + 1));
+    } catch (const std::exception & e) {
+        throw ProtocolError(e.what(), "ref_audio", "invalid_audio");
+    }
+    const Audio audio = decode_reference(wav, "ref_audio");
+    return std::make_shared<const SpeakerReference>(
+        SpeakerReference{resample(audio.samples, audio.sample_rate, sample_rate), body.ref_text,
+                         // sent again, it is the same speaker to the model's cache
+                         "sha256:" + sha256_hex(sha256_hex(wav) + body.ref_text)});
+}
 
 constexpr int kSampleRates[] = {8000, 16000, 24000, 48000}; // and the model's
 
@@ -86,6 +112,23 @@ const std::string * find_voice(const std::vector<std::string> & voices, const st
     return (name.empty() || name == "default") && !voices.empty() ? &voices.front() : nullptr;
 }
 
+// Refuses a speaker that is not what the model needs; null: no recording.
+void check_speaker(const std::string & name, const VoiceCloning & needs, const RequestParams & params, const SpeakerReference * speaker) {
+    if (!speaker) {
+        if (!needs.speech_reference_required) return;
+        throw ProtocolError(name + " has no voice of its own: give a recording in 'ref_audio', or the name of an uploaded 'voice'",
+                            "ref_audio");
+    }
+    if (needs.speech_reference_text_required && speaker->text.empty()) {
+        throw ProtocolError(name + " needs to know what the recording says: give 'ref_text' with 'ref_audio', or upload the voice with it",
+                            "ref_text");
+    }
+    if (needs.speech_reference_text_excludes_instructions && !speaker->text.empty() &&
+        params.count(to_string(SpeechParameter::Instructions))) {
+        throw ProtocolError(name + " takes 'instructions' or the text of a recording, not both", "instructions");
+    }
+}
+
 } // namespace
 
 void check_speech_support(const std::string & name, const SpeechSupport & support) {
@@ -103,36 +146,88 @@ void check_speech_support(const std::string & name, const SpeechSupport & suppor
         if (p.name.empty() || !own.insert(p.name).second) wrong("the parameter '" + p.name + "' is empty or there twice");
         if (is_speech_field(p.name)) wrong("'" + p.name + "' is a field of the API, not a parameter of the model's own");
     }
+    if (support.voice_cloning && support.voice_cloning->speech_reference_required && !support.voices.empty()) {
+        wrong("speech_reference_required is for a model without voices of its own; it has " + joined(support.voices));
+    }
 }
+
+SpeechService::SpeechService(std::vector<ServedModel> & models, std::unique_ptr<SpeakerSampleStore> voices)
+    : models_(models), voices_(std::move(voices)) {}
 
 SpeechService::GenerateRequest SpeechService::build_generate_request(const CreateSpeechRequest & body) const {
     ServedModel & m = pick_speech_model(body.model);
-    const SpeechSupport support = m.model->speech_support();
+    const int           model_rate = int(m.model->sample_rate());
+    const SpeechSupport support    = m.model->speech_support();
 
     OmniRequest request;
     request.inputs.text = body.input;
     request.params      = supported_params(m.name, support, body);
-    check_sample_rate(body.sample_rate, int(m.model->sample_rate()));
+    check_sample_rate(body.sample_rate, model_rate);
 
-    if (const std::string * voice = find_voice(support.voices, body.voice)) {
+    if (!body.ref_audio.empty()) {
+        if (!support.voice_cloning) {
+            throw ProtocolError(m.name + " does not support 'ref_audio': it cannot clone a voice", "ref_audio", "unsupported_parameter");
+        }
+        request.speaker = inline_reference(body, model_rate);
+    } else if (const std::string * voice = find_voice(support.voices, body.voice)) {
         request.params[to_string(SpeechParameter::Voice)] = *voice;
     } else if (!body.voice.empty() && ascii_lower(body.voice) != "default") {
-        throw ProtocolError(m.name + " has no voice '" + body.voice + "'; " +
-                                (support.voices.empty() ? "it has no named voices" : "it has " + joined(support.voices)),
-                            "voice", "voice_not_found");
+        if (support.voice_cloning && voices_) request.speaker = voices_->resolve_reference(body.voice, model_rate);
+        if (!request.speaker) {
+            throw ProtocolError(m.name + " has no voice '" + body.voice + "'; " +
+                                    (support.voices.empty() ? "it has no named voices" : "it has " + joined(support.voices)) +
+                                    (support.voice_cloning && voices_ ? ", and those uploaded (GET /v1/audio/voices)" : ""),
+                                "voice", "voice_not_found");
+        }
     }
+    if (support.voice_cloning) check_speaker(m.name, *support.voice_cloning, request.params, request.speaker.get());
     return {&m, std::move(request)};
 }
 
 json SpeechService::list_voices(const std::string & model) const {
     const ServedModel & m = pick_speech_model(model);
-    return voice_list(m.name, m.model->speech_support());
+    return voice_list(m.name, m.model->speech_support(), uploaded_voices());
+}
+
+json SpeechService::upload_voice(const VoiceUpload & upload) {
+    SpeakerSampleStore & store = uploads();
+    const std::string name = ascii_lower(upload.name);
+    bool clones = false;
+    for (const ServedModel & m : models_) {
+        if (!m.model->capabilities().supports(Capability::Speech)) continue;
+        const SpeechSupport support = m.model->speech_support();
+        clones = clones || support.voice_cloning.has_value();
+        // a voice of a model's own comes first, so an upload of that name could not be asked for
+        if (std::any_of(support.voices.begin(), support.voices.end(), [&](const std::string & v) { return ascii_lower(v) == name; })) {
+            throw ProtocolError(m.name + " has a voice '" + upload.name + "' of its own", "name", "voice_exists", 409);
+        }
+    }
+    if (!clones) throw ProtocolError("no model that clones voices is loaded", nullptr, "model_not_found", 404);
+
+    const auto [voice, replaced] = store.upload(upload);
+    json answer = {{"object", "audio.voice"}, {"id", voice.name}, {"name", voice.name}, {"type", "audio_sample"}, {"created_at", voice.created_at}};
+    if (replaced) answer["warning"] = "Voice '" + voice.name + "' overwritten";
+    return answer;
+}
+
+json SpeechService::delete_voice(const std::string & id) {
+    if (!uploads().remove(id)) throw ProtocolError("there is no uploaded voice '" + id + "'", "id", "voice_not_found", 404);
+    return {{"id", id}, {"object", "audio.voice.deleted"}, {"deleted", true}};
+}
+
+SpeakerSampleStore & SpeechService::uploads() const {
+    if (!voices_) throw ProtocolError("this server keeps no voices: it was started without --voices-dir", nullptr, "uploads_disabled", 403);
+    return *voices_;
 }
 
 ServedModel & SpeechService::pick_speech_model(const std::string & name) const {
     ServedModel * m = pick_model(models_, Capability::Speech, name);
     if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
     return *m;
+}
+
+std::vector<UploadedVoice> SpeechService::uploaded_voices() const {
+    return voices_ ? voices_->list() : std::vector<UploadedVoice>();
 }
 
 } // namespace vwedjat::serve

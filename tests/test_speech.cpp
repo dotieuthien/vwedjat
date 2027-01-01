@@ -46,9 +46,11 @@ static std::string logic_error(F && f) {
 
 // contradictions in what a model declares are found when it is loaded
 static void test_check_speech_support() {
-    SpeechSupport good{{"lan", "minh"}, {SpeechParameter::Seed}, {"vi"}};
+    SpeechSupport good{{"lan", "minh"}, {SpeechParameter::Seed}, {"vi"}, VoiceCloning{}};
     check_speech_support("m", good);
     check_speech_support("m", {});
+    check_speech_support("m", {{}, {}, {}, VoiceCloning{true, true, true}});
+    CHECK(logic_error([] { check_speech_support("m", {{"lan"}, {}, {}, VoiceCloning{true}}); }).find("without voices") != std::string::npos);
     CHECK(!logic_error([] { check_speech_support("m", {{"lan", "Lan"}}); }).empty());
     CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Voice}}); }).empty());
     CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Language}}); }).empty());
@@ -62,8 +64,8 @@ static void test_check_speech_support() {
     CHECK(own({{"num_steps", ParamType::Integer}, {"cfg_scale", ParamType::Number}}).empty());
     CHECK(!own({{"", ParamType::Integer}}).empty());
     CHECK(own({{"a", ParamType::Integer}, {"a", ParamType::Number}}).find("there twice") != std::string::npos);
-    for (const char * field : {"model", "input", "voice", "response_format", "stream", "stream_format", "sample_rate", "language",
-                               "instructions", "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens", "speed"}) {
+    for (const char * field : {"model", "input", "voice", "response_format", "stream", "stream_format", "sample_rate", "language", "ref_audio",
+                               "ref_text", "instructions", "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens", "speed"}) {
         CHECK(own({{field, ParamType::Text}}).find("a field of the API") != std::string::npos);
     }
 }
@@ -307,14 +309,16 @@ int main() {
     {
         const auto r = cli.Get("/v1/audio/voices?model=voiced");
         CHECK(r && r->status == 200);
-        CHECK(json::parse(r->body) == json({{"model", "voiced"}, {"default_voice", "lan"}, {"voices", {"lan", "minh"}}}));
+        CHECK(json::parse(r->body) == json({{"model", "voiced"}, {"default_voice", "lan"}, {"voices", {"lan", "minh"}},
+                                            {"uploaded_voices", json::array()}}));
         const json plain = json::parse(cli.Get("/v1/audio/voices")->body); // the first model
         CHECK(plain.at("model") == "plain" && plain.at("default_voice") == "default" && plain.at("voices").empty());
         const json info = json::parse(cli.Get("/model_info")->body).at("models");
         CHECK(info.at(1).at("speech") == json({{"voices", {"lan", "minh"}}, {"default_voice", "lan"},
                                                {"parameters", {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}},
                                                {"model_parameters", json::array()},
-                                               {"languages", {"vi", "en-US"}}}));
+                                               {"languages", {"vi", "en-US"}}, {"voice_cloning", false}, {"speech_reference_required", false},
+                                               {"speech_reference_text_required", false}, {"speech_reference_text_excludes_instructions", false}}));
         CHECK(info.at(2).at("speech").at("model_parameters") ==
               json::array({{{"name", "num_steps"}, {"type", "integer"}}, {{"name", "cfg_scale"}, {"type", "number"}},
                            {{"name", "trim"}, {"type", "boolean"}}, {{"name", "caption"}, {"type", "string"}}}));

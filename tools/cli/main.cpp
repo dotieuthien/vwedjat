@@ -2,7 +2,7 @@
 //
 //   vwedjat serve --model M [--load-format F] [--served-model-name N] [--model M ...]
 //                 [--device D] [--host H] [--port P] [--max-running-requests N]
-//                 [--max-queued-requests N] [--enable-metrics] [ENGINE ARGS]
+//                 [--max-queued-requests N] [--voices-dir DIR] [--enable-metrics] [ENGINE ARGS]
 //   vwedjat transcribe --model M [--load-format F] [--device D] [ENGINE ARGS] AUDIO.wav
 //   vwedjat bench --model M [--load-format F] [--device D] [--streams N] [--rounds R]
 //                 [--realtime] [ENGINE ARGS] (AUDIO.wav | --text T)
@@ -54,6 +54,7 @@ static int usage(FILE * out, int code) {
         "        --max-running-requests N   requests of a model in its pipeline at once (default 256)\n"
         "        --max-queued-requests N    requests of a model waiting for a place; past them,\n"
         "                                   HTTP 503 at once (default 256)\n"
+        "        --voices-dir DIR           keep voices that clients upload here (default: refuse uploads)\n"
         "        --enable-metrics           Prometheus metrics at GET /metrics\n"
         "  transcribe --model M AUDIO.wav\n"
         "                                   stream a WAV file (at the model's rate) through an ASR model\n"
@@ -169,6 +170,7 @@ static int serve(int argc, char ** argv) {
         else if (a == "--port")          args.port = std::stoi(value());
         else if (a == "--max-running-requests") args.max_running_requests = std::stoi(value());
         else if (a == "--max-queued-requests")  args.max_queued_requests = std::stoi(value());
+        else if (a == "--voices-dir")    args.voices_dir = value();
         else if (a == "--enable-metrics") args.enable_metrics = true;
         else if (is_engine_flag(a))      set_engine_arg(args.engine, a, value());
         else throw std::invalid_argument("unknown option " + a);

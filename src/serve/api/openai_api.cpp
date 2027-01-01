@@ -482,12 +482,38 @@ void speech(const SpeechService & service, const httplib::Request & req, httplib
 }
 
 //
-// GET /v1/audio/voices
+// GET, POST /v1/audio/voices, DELETE /v1/audio/voices/{id}
 //
 
 void list_voices(const SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     try {
         send_json(res, service.list_voices(req.get_param_value("model")));
+    } catch (const ProtocolError & e) {
+        send_error(res, e);
+    }
+}
+
+void upload_voice(SpeechService & service, const httplib::Request & req, httplib::Response & res) {
+    try {
+        for (const auto & field : req.form.fields) {
+            if (field.first == "name" || field.first == "consent" || field.first == "ref_text") continue;
+            throw ProtocolError("this server does not support the field '" + field.first + "'", field.first.c_str(), "unsupported_parameter");
+        }
+        if (!req.form.has_file("audio_sample")) throw ProtocolError("'audio_sample' is required, a WAV file", "audio_sample");
+        VoiceUpload upload;
+        upload.name    = req.form.get_field("name");
+        upload.consent = req.form.get_field("consent");
+        upload.text    = req.form.get_field("ref_text");
+        upload.wav     = req.form.get_file("audio_sample").content;
+        send_json(res, service.upload_voice(upload));
+    } catch (const ProtocolError & e) {
+        send_error(res, e);
+    }
+}
+
+void delete_voice(SpeechService & service, const httplib::Request & req, httplib::Response & res) {
+    try {
+        send_json(res, service.delete_voice(req.path_params.at("id")));
     } catch (const ProtocolError & e) {
         send_error(res, e);
     }
@@ -647,8 +673,9 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
     ws.close();
 }
 
-void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
-    const auto speech_service = std::make_shared<SpeechService>(models); // the routes keep it
+void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics,
+                std::unique_ptr<SpeakerSampleStore> voices) {
+    const auto speech_service = std::make_shared<SpeechService>(models, std::move(voices)); // the routes keep it
 
     app.set_exception_handler([](const httplib::Request & req, httplib::Response & res, std::exception_ptr ep) {
         std::string what = "unknown error";
@@ -696,6 +723,12 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     });
     app.Get("/v1/audio/voices", [speech_service](const httplib::Request & req, httplib::Response & res) {
         list_voices(*speech_service, req, res);
+    });
+    app.Post("/v1/audio/voices", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        upload_voice(*speech_service, req, res);
+    });
+    app.Delete("/v1/audio/voices/:id", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        delete_voice(*speech_service, req, res);
     });
     app.Get("/openapi.json", [&models, enable_metrics](const httplib::Request &, httplib::Response & res) {
         send_json(res, openapi_spec(models, enable_metrics));

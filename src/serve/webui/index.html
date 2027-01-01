@@ -334,14 +334,14 @@ async function loadModels() {
 }
 fetch("/metrics", { method: "HEAD" }).then((r) => { $("metrics").hidden = !r.ok; }).catch(() => {});
 
-// the voices of the chosen model; one without any has only its default
+// the voices of the chosen model and those uploaded for it; one without any has only its default
 async function updateVoices() {
   const model = $("tts-model").value;
   let voices = [];
   if (model) {
     try {
       const v = await fetch("/v1/audio/voices?model=" + encodeURIComponent(model)).then((r) => r.json());
-      voices = v.voices;
+      voices = v.voices; // the uploaded ones too
       if (v.default_voice && !voices.includes(v.default_voice)) voices = [v.default_voice, ...voices];
     } catch {}
   }

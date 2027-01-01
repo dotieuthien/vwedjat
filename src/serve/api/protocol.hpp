@@ -14,6 +14,8 @@
 
 namespace vwedjat::serve {
 
+struct UploadedVoice;
+
 // An error answered to the client, with OpenAI's error object (error_object()). `code`
 // says what went wrong to a program, `param` which field when one is at fault.
 //   400 invalid_request   a field is missing or invalid, or the model refused its value (BadRequest)
@@ -21,8 +23,12 @@ namespace vwedjat::serve {
 //   400 audio_too_long    past the model's limit
 //   400 voice_not_found   the model has no such voice
 //   400 unsupported_parameter  the server, or the model, does not have this field
+//   403 uploads_disabled  the server keeps no voices (--voices-dir)
+//   404 voice_not_found   no uploaded voice to delete
 //   404 model_not_found   no loaded model serves this endpoint
 //   404 not_found         no such route
+//   409 voice_exists      an upload has the name of a model's own voice
+//   409 too_many_voices   the server keeps no more
 //   501 not_implemented   the model's code for it is not written yet
 //   500 internal_error    the model failed; the server log has the details
 //   503 server_busy       the model's running and queued requests are full (Retry-After)
@@ -51,6 +57,8 @@ struct CreateSpeechRequest {
     bool        sse             = false;  // stream_format "sse": as speech.audio.* events; implies stream
     int         sample_rate     = 0;      // of the audio sent; 0: the model's
     std::string language;                 // BCP 47; empty: the model's choice
+    std::string ref_audio;                // the speaker to clone, a base64 data URL; empty: none
+    std::string ref_text;                 // what it says
     RequestParams params;                 // the fields for SpeechSupport::parameters that are given
     // Those the API does not have: of SpeechSupport::model_parameters, or no model's. Which, and
     // their type, is known with the model (SpeechService).
@@ -83,7 +91,8 @@ std::string joined(const std::vector<std::string> & list);
 std::string ascii_lower(std::string text);
 
 // GET /v1/audio/voices
-nlohmann::json voice_list(const std::string & name, const SpeechSupport & support);
+nlohmann::json voice_list(const std::string & name, const SpeechSupport & support,
+                          const std::vector<UploadedVoice> & uploaded);
 
 // GET /v1/models, GET /model_info
 nlohmann::json model_card(const std::string & name, const Model & model);

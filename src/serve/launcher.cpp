@@ -14,6 +14,7 @@
 #include <csignal>
 #include <cstdio>
 #include <exception>
+#include <utility>
 
 namespace vwedjat {
 
@@ -23,9 +24,14 @@ httplib::Server * g_app = nullptr;
 
 int launch_server(const ServerArgs & args) {
     std::vector<serve::ServedModel> models;
+    std::unique_ptr<serve::SpeakerSampleStore> voices;
     try {
         if (args.models.empty()) {
             throw std::invalid_argument("no model given (--model)");
+        }
+        if (!args.voices_dir.empty()) {
+            voices = std::make_unique<serve::SpeakerSampleStore>(args.voices_dir);
+            std::printf("%zu uploaded voices in %s\n", voices->list().size(), args.voices_dir.c_str());
         }
         init_backends();
         for (const ServerModel & sm : args.models) {
@@ -82,7 +88,7 @@ int launch_server(const ServerArgs & args) {
         std::printf("%s %s -> %d\n", req.method.c_str(), req.path.c_str(), res.status);
         std::fflush(stdout);
     });
-    serve::create_app(app, models, args.enable_metrics);
+    serve::create_app(app, models, args.enable_metrics, std::move(voices));
 
     g_app = &app;
     std::signal(SIGINT,  [](int) { if (g_app) g_app->stop(); });

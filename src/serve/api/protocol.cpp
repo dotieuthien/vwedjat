@@ -1,6 +1,7 @@
 #include "serve/api/protocol.hpp"
 
 #include "serve/audio/audio_encoder.hpp"
+#include "serve/speech/speaker_sample_store.hpp"
 
 #include <vwedjat/schedulers.hpp>
 
@@ -30,7 +31,9 @@ bool is_blank(const std::string & text) {
     return text.find_first_not_of(" \t\r\n\f\v") == std::string::npos;
 }
 
-std::string default_voice(const SpeechSupport & support) {
+// null: the model has none, and every request names a recording
+json default_voice(const SpeechSupport & support) {
+    if (support.voice_cloning && support.voice_cloning->speech_reference_required) return nullptr;
     return support.voices.empty() ? "default" : support.voices.front();
 }
 
@@ -45,6 +48,8 @@ const std::map<std::string, ReadField> kFields = {
     {"input",           [](CreateSpeechRequest & req, const json & value) { req.input = text(value, "input"); }},
     {"response_format", [](CreateSpeechRequest & req, const json & value) { req.response_format = text(value, "response_format"); }},
     {"language",        [](CreateSpeechRequest & req, const json & value) { req.language = text(value, "language"); }},
+    {"ref_audio",       [](CreateSpeechRequest & req, const json & value) { req.ref_audio = text(value, "ref_audio"); }},
+    {"ref_text",        [](CreateSpeechRequest & req, const json & value) { req.ref_text = text(value, "ref_text"); }},
     {"stream",          [](CreateSpeechRequest & req, const json & value) { req.stream = std::get<bool>(to_param("stream", ParamType::Boolean, value)); }},
     {"stream_format",   [](CreateSpeechRequest & req, const json & value) {
         const std::string format = text(value, "stream_format");
@@ -130,6 +135,12 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
         throw ProtocolError((other_build ? "this server was built without " + req.response_format + "; " : std::string()) +
                                 "response_format must be one of " + joined(audio_formats()), "response_format");
     }
+    if (!req.ref_text.empty() && req.ref_audio.empty()) {
+        throw ProtocolError("'ref_text' is what 'ref_audio' says, which is not given", "ref_text");
+    }
+    if (!req.ref_audio.empty() && !req.voice.empty() && ascii_lower(req.voice) != "default") {
+        throw ProtocolError("give 'voice' or 'ref_audio', not both", "voice");
+    }
     if (req.sse) req.stream = true;
     return req;
 }
@@ -156,8 +167,19 @@ std::string ascii_lower(std::string text) {
     return text;
 }
 
-json voice_list(const std::string & name, const SpeechSupport & support) {
-    return {{"model", name}, {"default_voice", default_voice(support)}, {"voices", support.voices}};
+json voice_list(const std::string & name, const SpeechSupport & support, const std::vector<UploadedVoice> & uploaded) {
+    json voices = support.voices, details = json::array();
+    if (support.voice_cloning) { // they are no use to a model that cannot clone
+        for (const UploadedVoice & v : uploaded) {
+            voices.push_back(v.name);
+            json entry = {{"id", v.name}, {"name", v.name}, {"consent", v.consent}, {"created_at", v.created_at},
+                          {"file_size", v.file_size}, {"mime_type", "audio/wav"}};
+            if (!v.text.empty()) entry["ref_text"] = v.text;
+            details.push_back(std::move(entry));
+        }
+    }
+    return {{"model", name}, {"default_voice", default_voice(support)},
+            {"voices", voices}, {"uploaded_voices", details}};
 }
 
 json model_card(const std::string & name, const Model & model) {
@@ -177,12 +199,17 @@ json model_info(const std::string & name, const Model & model, const PipelineCon
                  {"capabilities", to_strings(model.capabilities())}, {"details", model.describe()}, {"stages", stages}};
     if (model.capabilities().supports(Capability::Speech)) {
         const SpeechSupport support = model.speech_support();
+        const VoiceCloning  cloning = support.voice_cloning.value_or(VoiceCloning{});
         json parameters = json::array();
         for (const SpeechParameter parameter : support.parameters) parameters.push_back(to_string(parameter));
         json model_parameters = json::array();
         for (const ModelParameter & p : support.model_parameters) model_parameters.push_back({{"name", p.name}, {"type", to_string(p.type)}});
         info["speech"] = {{"voices", support.voices}, {"default_voice", default_voice(support)},
-                          {"parameters", parameters}, {"model_parameters", model_parameters}, {"languages", support.languages}};
+                          {"parameters", parameters}, {"model_parameters", model_parameters}, {"languages", support.languages},
+                          {"voice_cloning", support.voice_cloning.has_value()},
+                          {"speech_reference_required", cloning.speech_reference_required},
+                          {"speech_reference_text_required", cloning.speech_reference_text_required},
+                          {"speech_reference_text_excludes_instructions", cloning.speech_reference_text_excludes_instructions}};
     }
     return info;
 }

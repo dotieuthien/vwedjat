@@ -3,6 +3,8 @@ add_library(vwedjat STATIC
     core/cpu.cpp
     core/graph.cpp
     core/kv_cache.cpp
+    core/reference_encoder.cpp
+    core/speaker_cache.cpp
     core/metrics.cpp
     core/model_loader.cpp
     core/gguf_loader.cpp
@@ -80,6 +82,9 @@ if (VWEDJAT_BUILD_SERVER)
         serve/audio/resampler.cpp
 
         serve/speech/speech_service.cpp
+        serve/speech/speaker_sample_store.cpp
+        serve/speech/voice_file.cpp
+        serve/speech/sha256.cpp
 
         serve/transcription/transcription_chunking.cpp
     )

@@ -125,6 +125,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"instructions", {{"type", "string"}, {"description", "The style of the delivery"}}},
                 {"language", {{"type", "string"}, {"description", "BCP 47 (vi, en-US), of those /model_info lists"}}},
                 {"sample_rate", {{"type", "integer"}, {"description", "8000, 16000, 24000, 48000 or the model's"}}},
+                {"ref_audio", {{"type", "string"}, {"description", "A recording of the speaker to sound like, for a model with voice_cloning: a WAV of 1 to 30 s as a data URL (data:audio/wav;base64,...)"}}},
+                {"ref_text", {{"type", "string"}, {"description", "What ref_audio says"}}},
             }},
         }}}}}}}},
         {"responses", {
@@ -140,7 +142,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
     speech["responses"].update(error_responses());
     speech["requestBody"]["content"]["application/json"]["schema"]["properties"].update(model_parameters(models));
 
-    json voices = get("List voices", "The voices of a TTS model. default_voice is the one a request without a voice gets.",
+    json voices = get("List voices", "The voices of a TTS model; the uploaded ones too, with their details in "
+                      "uploaded_voices. default_voice is the one a request without a voice gets; null: the model needs one.",
                       {{"description", "Voices"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}});
     voices["get"]["parameters"] = json::array({{
         {"name", "model"}, {"in", "query"}, {"required", false},
@@ -148,6 +151,40 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"schema", {{"type", "string"}}},
     }});
     voices["get"]["responses"]["404"] = error_responses()["404"];
+
+    const json error_body = {{"application/json", {{"schema", {{"$ref", "#/components/schemas/Error"}}}}}};
+    voices["post"] = {
+        {"summary", "Upload a voice"},
+        {"description", "Keeps a recording as a voice of the models that clone voices, for the voice field of "
+                        "/v1/audio/speech. A voice uploaded before under the same name is replaced, and the answer has a "
+                        "warning. Needs --voices-dir."},
+        {"requestBody", {{"required", true}, {"content", {{"multipart/form-data", {{"schema", {
+            {"type", "object"},
+            {"required", {"name", "audio_sample", "consent"}},
+            {"properties", {
+                {"name", {{"type", "string"}, {"pattern", "^[A-Za-z0-9_-]{1,64}$"}}},
+                {"audio_sample", {{"type", "string"}, {"format", "binary"}, {"description", "WAV, 1 to 30 s, up to 10 MiB"}}},
+                {"consent", {{"type", "string"}, {"description", "How the speaker agreed to this use; kept with the voice, not checked"}}},
+                {"ref_text", {{"type", "string"}, {"description", "What the recording says"}}},
+            }},
+        }}}}}}}},
+        {"responses", {
+            {"200", {{"description", "The voice; its id is its name"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}}},
+            {"400", {{"description", "invalid_request, invalid_audio, unsupported_parameter"}, {"content", error_body}}},
+            {"403", {{"description", "uploads_disabled: no --voices-dir"}, {"content", error_body}}},
+            {"404", {{"description", "model_not_found: no loaded model clones voices"}, {"content", error_body}}},
+            {"409", {{"description", "voice_exists: a model has a voice of this name; too_many_voices"}, {"content", error_body}}},
+        }},
+    };
+    const json delete_voice = {
+        {"summary", "Delete an uploaded voice"},
+        {"parameters", json::array({{{"name", "id"}, {"in", "path"}, {"required", true}, {"schema", {{"type", "string"}}}}})},
+        {"responses", {
+            {"200", {{"description", "Deleted"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}}},
+            {"403", {{"description", "uploads_disabled: no --voices-dir"}, {"content", error_body}}},
+            {"404", {{"description", "voice_not_found: a model's own voices cannot be deleted"}, {"content", error_body}}},
+        }},
+    };
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
     const json realtime = {
@@ -178,6 +215,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"/v1/realtime", {{"get", realtime}}},
         {"/v1/audio/speech", {{"post", speech}}},
         {"/v1/audio/voices", voices},
+        {"/v1/audio/voices/{id}", {{"delete", delete_voice}}},
         {"/v1/models", get("List models", "The served models: id is the served name (--served-model-name), arch the architecture.",
                            {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
         {"/model_info", get("Model details", "Task, sample rate and pipeline stages of each served model, and the voices and "
@@ -205,7 +243,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"param", {{"type", "string"}, {"nullable", true}, {"description", "The field at fault"}}},
                 {"code", {{"type", "string"}, {"description", "What went wrong, for a program: invalid_request, "
                           "invalid_audio, audio_too_long, voice_not_found, unsupported_parameter, "
-                          "model_not_found, not_found, not_implemented, "
+                          "model_not_found, not_found, uploads_disabled, voice_exists, too_many_voices, not_implemented, "
                           "internal_error, server_busy, request_aborted"}}}}}}}}},
         }}}}}},
     };

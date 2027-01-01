@@ -30,9 +30,10 @@ using namespace vwedjat::serve;
 
 constexpr int kRate = 24000;
 
-inline std::mutex    g_mu;
+inline std::mutex       g_mu;
 // what the runner was given for the last request
-inline RequestParams g_params;
+inline RequestParams    g_params;
+inline SpeakerReference g_speaker; // empty: none
 
 // Text in, a quarter of a second of audio per letter, one letter a step. A '!' fails, a '?' is refused.
 struct SpellerRunner : ModelRunner {
@@ -46,7 +47,8 @@ struct SpellerRunner : ModelRunner {
             if (item.phase == Phase::Prefill) {
                 text += inputs[i].text;
                 std::lock_guard<std::mutex> lock(g_mu);
-                g_params = *item.params;
+                g_params  = *item.params;
+                g_speaker = item.speaker ? *item.speaker : SpeakerReference{};
                 out.push_back({item.id, {}, false});
                 continue;
             }

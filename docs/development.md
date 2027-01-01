@@ -36,7 +36,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/api/openai_api`, `serve/api/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
-| `serve/speech/speech_service` | `SpeechService` | What the speech endpoints share: a request becomes an `OmniRequest`, checked against the model and with its voice |
+| `serve/speech/speech_service`, `serve/speech/speaker_sample_store` | `SpeechService`, `SpeakerSampleStore` | What the speech endpoints share: a request becomes an `OmniRequest`, checked against the model and with its speaker; the voices clients upload |
 | `serve/transcription/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
 | `serve/admission` | `max_running_requests`, `max_queued_requests` | Per model: requests in the pipeline at once, how many more wait in arrival order, HTTP 503 past both |
 
@@ -68,9 +68,9 @@ Terms:
   each of the type it has in the API.
 - **Refusals:** the server checks that a request is well formed and that the model takes its
   fields (`speech_support()`); whether the values make sense is the model's to say. Each rule is
-  in one place, by what it needs to know. What the request alone tells (a parameter out of
-  range) is for `Model::check_request()`, which the `Client` calls before the request enters
-  the pipeline, and the server, on every endpoint, before the request waits
+  in one place, by what it needs to know. What the request alone tells (a parameter out of range,
+  a recording that is too short) is for `Model::check_request()`, which the `Client` calls before
+  the request enters the pipeline, and the server, on every endpoint, before the request waits
   for a place (`--max-running-requests`): a request that can never succeed gets its 400 even when
   the server is full, not a 503. What only a stage finds out (a prompt that is too long once
   it is tokens) is for its runner, which sets `ModelRunnerOutput::error` for that request; the
@@ -210,7 +210,8 @@ include/vwedjat/            public API
   metrics.hpp                 Prometheus counters / gauges / histograms, Span, Chrome trace
 src/
   core/                       ModelLoader: hparams + weights from GGUF / safetensors, ggml devices, metrics,
-                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool
+                              the CPU count for compute threads (affinity and cgroup quota), GraphRunner, KVCachePool,
+                              ReferenceEncodeService (recordings of speakers, encoded once)
   layers/                     blocks shared by models: mel filterbank
   scheduling/                 the Scheduler (request lifecycle), one file per core scheduler, chunked_session.hpp
   pipeline/                   PipelineRunner, Coordinator, Stage, Client, StagePayload, messages
@@ -218,7 +219,7 @@ src/
                               model_source (Hugging Face downloads)
     api/                      openai_api (the routes), protocol (request and response schemas), openapi
     audio/                    WAV, PCM and base64, the encoders of the speech endpoint, the resampler
-    speech/                   SpeechService
+    speech/                   SpeechService, SpeakerSampleStore (uploaded voices), voice_file (one on disk)
     transcription/            transcription_chunking (long uploads)
     webui/                    index.html (the page at GET /, embedded by cmake/embed.cmake)
   models/
@@ -317,17 +318,22 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`RealtimeTranscription` only for a model
-       that decodes audio as it comes). A TTS model lists its voices, the parameters its
-       runners read and its languages in `speech_support()`: the server refuses any
+       that decodes audio as it comes). A TTS model lists its voices, the
+       parameters its runners read and its languages in `speech_support()`: the server refuses any
        other, and passes on the default voice when a request names none. A parameter that only this
        model has goes in `model_parameters`, with its type: `{"num_steps", ParamType::Integer}` is a
        field of the request like the others, and a runner reads it by name,
        `item.integer("num_steps", 32)`. Voices and languages that depend on the checkpoint are
-       read from it with the hparams, not written in the code.
+       read from it with the hparams, not written in the code. One with `voice_cloning`
+       reads the speaker's recording from `BatchItem::speaker` and encodes it through a
+       `ReferenceEncodeService` of its runner (`core/reference_encoder.hpp`), which does each
+       recording once and forgets those of a deleted voice. The fields of `VoiceCloning` say what the
+       model needs, so the server refuses the rest before a batch is made.
        `check_request()` refuses the values it cannot use, such as a `top_k` past its vocabulary;
        the server checks no range and no length of text itself.
-       An ASR model that takes whole utterances enables `audio_chunking` (and sets its limits),
-       so the server splits long uploads instead of running them whole;
+       An ASR model that takes whole utterances enables
+       `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
+       them whole;
      - `load_<name>()` at the end.
    - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
      that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`
