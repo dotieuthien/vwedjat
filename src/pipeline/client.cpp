@@ -13,10 +13,12 @@ const Model & Client::model() const {
 }
 
 std::string Client::submit(OmniRequest request) {
+    model().check_request(request);
     return runner_.coordinator().submit(std::move(request), /*input_done =*/ true);
 }
 
 std::string Client::open_session(OmniRequest request) {
+    model().check_request(request);
     return runner_.coordinator().submit(std::move(request), /*input_done =*/ false);
 }
 

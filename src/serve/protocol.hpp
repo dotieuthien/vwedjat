@@ -14,7 +14,7 @@ namespace vwedjat::serve {
 
 // An error answered to the client, with OpenAI's error object (error_object()). `code`
 // says what went wrong to a program, `param` which field when one is at fault.
-//   400 invalid_request   a field is missing or invalid
+//   400 invalid_request   a field is missing or invalid, or the model refused its value (BadRequest)
 //   400 invalid_audio     not a WAV file, a format or sample rate the model does not take
 //   400 audio_too_long    past the model's limit
 //   404 model_not_found   no loaded model serves this endpoint

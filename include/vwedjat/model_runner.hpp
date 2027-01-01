@@ -6,9 +6,8 @@
 #include <vwedjat/proto.hpp>
 #include <vwedjat/scheduler.hpp>
 
-#include <map>
+#include <optional>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace vwedjat {
@@ -29,6 +28,10 @@ struct ModelRunnerOutput {
     // Coordinator keeps the largest, never more than it received; a request that completes
     // has all of its audio done whatever its runner said.
     int64_t      audio_done = 0;
+    // Set: the model refuses this request, which ends with this error, and `data` is dropped;
+    // the rest of the batch goes on. For what only a stage finds out, such as a prompt that is
+    // too long once it is tokens. What the request alone tells is for Model::check_request().
+    std::optional<BadRequest> error = std::nullopt;
 };
 
 // Which request each slot holds, for a runner that keeps state per slot. The scheduler
@@ -51,18 +54,13 @@ class ModelRunner {
 public:
     virtual ~ModelRunner() = default;
 
-    // Entry stage only: a new request takes `slot`, with what the client asked for
-    // (OmniRequest::params, often empty). Called on the stage's thread before the request is in
-    // a batch. A model that needs a parameter in a later stage sends it there itself. An
-    // unknown key or value is not an error; must not throw.
-    virtual void admit(int /*slot*/, const std::map<std::string, std::string> & /*params*/) {}
-
     // inputs[i] holds the batch.items[i].n_units input units (empty for Decode items).
     // An item.id that item.slot did not hold before is a new request: reset that slot's
     // state first (SlotRequests). item.pos does not say so: it restarts in Decode.
-    // Return one output per item. Throwing fails the requests of the batch;
-    // NotImplemented means the code for it is not written yet; another std::logic_error,
-    // a batch the scheduler must not send.
+    // Return one output per item, with ModelRunnerOutput::error to refuse one request.
+    // Throwing fails every request of the batch, whatever the exception; NotImplemented
+    // means the code for it is not written yet; another std::logic_error, a batch the
+    // scheduler must not send.
     virtual std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch,
                                                      const std::vector<StagePayload> & inputs) = 0;
 };

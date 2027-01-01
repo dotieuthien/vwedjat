@@ -4,7 +4,10 @@
 
 #include <cstdint>
 #include <map>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 namespace vwedjat {
@@ -26,14 +29,77 @@ struct StagePayload {
     StagePayload take_front(int64_t n_units); // removes and returns the first n units
 };
 
-// What a client submits: the input of the entry stage, plus request parameters
-// (e.g. "voice", "language") that the entry stage's runner gets (ModelRunner::admit).
+// The value of a request's parameter, of the type it has in the API.
+using ParamValue = std::variant<bool, int64_t, double, std::string>;
+
+enum class ParamType { Boolean, Integer, Number, Text };
+
+// as JSON Schema names it: "boolean", "integer", "number", "string"
+const char * to_string(ParamType type);
+
+// Parameters of a request, by name (e.g. "voice", "language").
+using RequestParams = std::map<std::string, ParamValue>;
+
+// The parameters of /v1/audio/speech that a model may take, besides its own. A model reads
+// both with text(), number(), integer() and boolean(), of OmniRequest and of BatchItem. Which
+// values make sense is the model's to say (Model::check_request).
+enum class SpeechParameter {
+    Voice,             // text: a name
+    Language,          // text: BCP 47 ("vi", "en-US")
+    Instructions,      // text: the style of the delivery
+    Seed,              // integer
+    Temperature,       // number
+    TopP,              // number
+    TopK,              // integer
+    RepetitionPenalty, // number
+    MaxNewTokens,      // integer
+    Speed,             // number; 1 is the model's normal pace
+};
+
+// the name in the API and in RequestParams: "voice", "top_p"
+const char * to_string(SpeechParameter parameter);
+ParamType    type_of(SpeechParameter parameter);
+
+// Which parameter to read: one of the speech API, or one of the model's own by its name.
+struct ParamName {
+    ParamName(SpeechParameter parameter) : name(to_string(parameter)) {}
+    ParamName(const char * name) : name(name) {}
+    ParamName(std::string name) : name(std::move(name)) {}
+
+    std::string name;
+};
+
+// A parameter in `params`, or `otherwise` when it is not there. Reading one as what it is
+// not (a temperature as an integer) throws std::logic_error; an integer is a number too.
+std::string text_param(const RequestParams & params, const ParamName & parameter, const std::string & otherwise = "");
+double      number_param(const RequestParams & params, const ParamName & parameter, double otherwise);
+int64_t     integer_param(const RequestParams & params, const ParamName & parameter, int64_t otherwise);
+bool        boolean_param(const RequestParams & params, const ParamName & parameter, bool otherwise);
+
+// What a client submits: the input of the entry stage, plus request parameters that the
+// model runners of every stage may read (BatchItem::params).
 struct OmniRequest {
-    StagePayload                       inputs;
-    std::map<std::string, std::string> params;
+    StagePayload  inputs;
+    RequestParams params;
     // also hand the client an item each time more of the input audio is through the
     // pipeline, text or not (StreamItem::audio_done)
-    bool                               report_progress = false;
+    bool          report_progress = false;
+
+    // a parameter, as BatchItem has it
+    std::string text(const ParamName & parameter, const std::string & otherwise = "") const { return text_param(params, parameter, otherwise); }
+    double      number(const ParamName & parameter, double otherwise) const { return number_param(params, parameter, otherwise); }
+    int64_t     integer(const ParamName & parameter, int64_t otherwise) const { return integer_param(params, parameter, otherwise); }
+    bool        boolean(const ParamName & parameter, bool otherwise) const { return boolean_param(params, parameter, otherwise); }
+};
+
+// A request the model cannot serve as it is, for the client to correct (HTTP 400). A model
+// throws it from check_request(), or returns it for one item of a batch
+// (ModelRunnerOutput::error). The client reads the message: say what is wrong and what the
+// model takes, and nothing of the server's.
+struct BadRequest : std::runtime_error {
+    BadRequest(std::string param, const std::string & message) : std::runtime_error(message), param(std::move(param)) {}
+
+    std::string param; // the field at fault, as the API names it ("top_k"); empty: none
 };
 
 enum class RequestState { Pending, Running, Completed, Failed, Aborted };
@@ -44,6 +110,7 @@ const char * to_string(RequestState state);
 enum class ErrorKind {
     None,
     Aborted,        // Client::abort(), or the pipeline stopped
+    BadRequest,     // the model refused it (BadRequest)
     NotImplemented, // the model's code for it is not written yet (NotImplemented)
     Internal,       // any other exception from the model's code
 };
@@ -57,6 +124,7 @@ struct StreamItem {
     // PCM samples of the request's input audio through the whole pipeline so far; -1 unless
     // the request asked for it (OmniRequest::report_progress)
     int64_t      audio_done = -1;
+    std::string  error_param = ""; // BadRequest::param
 };
 
 } // namespace vwedjat
