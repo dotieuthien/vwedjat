@@ -67,18 +67,34 @@ endif()
 if (VWEDJAT_BUILD_SERVER)
     add_library(vwedjat_serve STATIC
         serve/launcher.cpp
-        serve/openai_api.cpp
-        serve/openapi.cpp
-        serve/protocol.cpp
-        serve/audio.cpp
         serve/model_source.cpp
-        serve/transcription_chunking.cpp
+        serve/served_model.cpp
         serve/admission.cpp
+
+        serve/api/openai_api.cpp
+        serve/api/openapi.cpp
+        serve/api/protocol.cpp
+
+        serve/audio/audio.cpp
+        serve/audio/audio_encoder.cpp
+        serve/audio/resampler.cpp
+
+        serve/speech/speech_service.cpp
+
+        serve/transcription/transcription_chunking.cpp
     )
     target_include_directories(vwedjat_serve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(vwedjat_serve
         PUBLIC  vwedjat
         PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
+    if (VWEDJAT_MP3)
+        target_link_libraries(vwedjat_serve PRIVATE vwedjat_mp3lame)
+        target_compile_definitions(vwedjat_serve PRIVATE VWEDJAT_HAS_MP3)
+    endif()
+    if (VWEDJAT_OPUS)
+        target_link_libraries(vwedjat_serve PRIVATE vwedjat_opus)
+        target_compile_definitions(vwedjat_serve PRIVATE VWEDJAT_HAS_OPUS)
+    endif()
     if (NOT MSVC)
         target_compile_options(vwedjat_serve PRIVATE -Wall -Wextra -Wpedantic $<$<BOOL:${VWEDJAT_FATAL_WARNINGS}>:-Werror>)
     endif()
@@ -95,5 +111,5 @@ if (VWEDJAT_BUILD_SERVER)
                 -P ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
         DEPENDS ${webui_html} ${PROJECT_SOURCE_DIR}/cmake/embed.cmake
         COMMENT "Embedding the web UI")
-    target_sources(vwedjat_serve PRIVATE serve/webui.cpp ${webui_cpp})
+    target_sources(vwedjat_serve PRIVATE serve/webui/webui.cpp ${webui_cpp})
 endif()

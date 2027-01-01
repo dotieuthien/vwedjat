@@ -17,7 +17,7 @@
 #include "models/cohere_transcribe_2/cohere_transcribe_2.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <nlohmann/json.hpp>
 #endif

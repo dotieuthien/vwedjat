@@ -1,7 +1,7 @@
 // GET /openapi.json and /docs: the OpenAPI description lists every route of the
 // server, and the Swagger UI page loads pinned, hash-checked assets.
 
-#include "serve/openapi.hpp"
+#include "serve/api/openapi.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,7 +22,7 @@ int main() {
     std::vector<ServedModel> none;
     const auto spec = openapi_spec(none, /*with_metrics =*/ true);
     CHECK(spec["openapi"] == "3.0.3");
-    for (const char * path : {"/v1/audio/transcriptions", "/v1/realtime", "/v1/audio/speech", "/v1/models", "/model_info", "/health", "/metrics"}) {
+    for (const char * path : {"/v1/audio/transcriptions", "/v1/realtime", "/v1/audio/speech", "/v1/audio/voices", "/v1/models", "/model_info", "/health", "/metrics"}) {
         CHECK(spec["paths"].contains(path));
     }
     const auto & form = spec["paths"]["/v1/audio/transcriptions"]["post"]["requestBody"]["content"]["multipart/form-data"]["schema"];
@@ -31,6 +31,10 @@ int main() {
     CHECK(form["properties"]["model"]["example"] == "whisper-1"); // no ASR model served
     CHECK(spec["paths"]["/v1/audio/transcriptions"]["post"]["responses"].contains("400"));
     CHECK(spec["paths"]["/v1/realtime"]["get"]["responses"].contains("101")); // a WebSocket upgrade
+    for (const char * path : {"/v1/realtime", "/v1/audio/voices"}) { // a list, as OpenAPI has it
+        const auto & parameters = spec["paths"][path]["get"]["parameters"];
+        CHECK(parameters.is_array() && parameters.size() == 1 && parameters[0]["name"] == "model");
+    }
     CHECK(spec["components"]["schemas"].contains("Error"));
     CHECK(!openapi_spec(none, /*with_metrics =*/ false)["paths"].contains("/metrics"));
 
