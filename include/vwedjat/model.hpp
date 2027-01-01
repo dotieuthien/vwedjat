@@ -85,6 +85,15 @@ public:
     // The scheduler of one stage: the model's own subclass of the core scheduler
     // stage.scheduler names, named <Model><Stage><Core> (schedulers.hpp).
     virtual std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const = 0;
+
+    // Refuses a request this model cannot serve, by throwing BadRequest: a value out of its
+    // range, or fields that do not go together. The Client calls it
+    // for every request, on the caller's thread and from several at once, before the request
+    // enters the pipeline, and the server also before the request waits for its place there: it
+    // is for what reading the request tells, not for work. The input of a session
+    // (Client::open_session) is still to come, so `inputs` can be empty. By default nothing is
+    // refused.
+    virtual void check_request(const OmniRequest & /*request*/) const {}
 };
 
 struct LoadOptions {

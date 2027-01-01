@@ -33,7 +33,7 @@ Coordinator ── NewRequest ──► Stage[preprocessing] ──► Stage[tts
 | `Stage` (`pipeline/stage.cpp`) | `Stage` | Inbox + scheduler + `ModelRunner` + event-loop thread; routes output to the next stage or the Coordinator |
 | `Scheduler` (`scheduler.hpp`, `scheduling/scheduler.cpp`) | the base of sglang-omni's schedulers | Request lifecycle, the same for every stage: slots, input received and closed, Prefill → Decode, finish / cancel / commit. Abstract: a subclass picks the batches |
 | `SimpleScheduler`, `SessionScheduler`, ... (`schedulers.hpp`, `scheduling/`) | the same names | The core schedulers: which ready requests run together, and how long to wait for more. Each stage of a model runs the model's own subclass of one (`NemotronAsrSessionScheduler`; `NemotronSessionScheduler` in sglang-omni) |
-| `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)`; on the entry stage also `admit(slot, params)`, the request's parameters (`language`, `voice`) |
+| `ModelRunner` | `ModelRunner` | Model code of one stage: `run_batch(batch, inputs)` |
 | `Client` (`pipeline/client.cpp`) | `Client` | What the server (or an app) calls: `submit`, `open_session` / `append_session` / `close_session`, `recv`, `abort` |
 | `serve/openai_api`, `serve/protocol`, `serve/launcher` | same | HTTP routes, request schemas, server lifecycle |
 | `serve/transcription_chunking` | same | Long uploads to `/v1/audio/transcriptions`: split at quiet points into chunks, each a request of its own, texts joined; for models whose `PipelineConfig::audio_chunking` is enabled, with its limits |
@@ -61,7 +61,19 @@ variable and wakes within microseconds of a new message, so an idle server uses 
 Terms:
 - **Request:** one client request. It flows through every stage. Each stage's output is
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
-  its own stages), which becomes the next stage's input.
+  its own stages), which becomes the next stage's input. Its parameters
+  (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
+  them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`, `boolean()`),
+  each of the type it has in the API.
+- **Refusals:** the server checks that a request is well formed; whether the values make sense is
+  the model's to say. Each rule is in one place, by what it needs to know. What the request
+  alone tells (a parameter out of range) is for `Model::check_request()`, which the `Client` calls before
+  the request enters the pipeline, and the server, on every endpoint, before the request waits
+  for a place (`--max-running-requests`): a request that can never succeed gets its 400 even when
+  the server is full, not a 503. What only a stage finds out (a prompt that is too long once
+  it is tokens) is for its runner, which sets `ModelRunnerOutput::error` for that request; the
+  others of the batch go on. Both use `BadRequest`, answered with HTTP 400, its
+  message and the field at fault.
 - **Slot:** a request owns a slot in each stage, which is the index of its state
   (KV cache, conv cache, LSTM state) in the model runner. A runner resets the slot when
   it sees a request id the slot did not hold before (`SlotRequests`). Attention keys and values
@@ -70,10 +82,10 @@ Terms:
   depending on the stage.
 - **Errors:** if a model runner throws, only the requests in that batch fail. The
   Coordinator aborts them in every stage, and the other requests keep running. The
-  client's last `StreamItem` carries the message and an `ErrorKind`: `NotImplemented`
-  when the runner threw `NotImplemented`, `Internal` for any other exception, `Aborted`
-  for an abort. The server answers 501, 500 and 503 for them (`serve/protocol.hpp` lists
-  every status and code it answers).
+  client's last `StreamItem` carries the message and an `ErrorKind`: `BadRequest` for a
+  request the runner refused, `NotImplemented` when the runner threw `NotImplemented`,
+  `Internal` for any other exception, `Aborted` for an abort. The server answers 400, 501,
+  500 and 503 for them (`serve/protocol.hpp` lists every status and code it answers).
 
 ### Schedulers
 
@@ -299,9 +311,10 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
      - the `Model` class, whose `pipeline_config()` lists the stages and their core schedulers,
        whose `create_scheduler()` and `create_model_runner()` build the stage's scheduler and runner,
        and whose `capabilities()` says which endpoints it serves (`RealtimeTranscription` only for a model
-       that decodes audio as it comes). An ASR model that takes whole utterances enables
-       `audio_chunking` (and sets its limits), so the server splits long uploads instead of running
-       them whole;
+       that decodes audio as it comes). `check_request()` refuses the values it cannot use, such as a
+       `top_k` past its vocabulary; the server checks no range. An ASR model that takes whole
+       utterances enables `audio_chunking` (and sets its limits), so the server splits long
+       uploads instead of running them whole;
      - `load_<name>()` at the end.
    - One set of tensor names, the GGUF's when there is a GGUF. A safetensors checkpoint
      that names them otherwise is mapped with `ml.rename(Format::Safetensors, rules)`
@@ -358,8 +371,9 @@ that the file was modified.
 
 - Follow sglang-omni's names for runtime concepts.
 - C++17. Build cleanly with `-Wall -Wextra -Wpedantic`.
-- Errors: throw `std::runtime_error` for bad input and checkpoints, `NotImplemented` for
-  code that is not written yet, and `std::logic_error` for a caller that breaks a contract.
+- Errors: throw `std::runtime_error` for bad input and checkpoints, `BadRequest` for a request
+  the model refuses, `NotImplemented` for code that is not written yet, and `std::logic_error`
+  for a caller that breaks a contract.
 - Every change keeps `ctest` green. Add tests next to the feature.
 - Unfinished code is a `// TODO:` that says what is missing.
 

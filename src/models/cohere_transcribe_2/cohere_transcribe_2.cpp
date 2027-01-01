@@ -355,12 +355,6 @@ class CohereAsrEncoderModelRunner : public ModelRunner {
 public:
     CohereAsrEncoderModelRunner(const Shared & s, LinkHolder link) : s_(s), holder_(std::move(link)) {}
 
-    void admit(int slot, const std::map<std::string, std::string> & params) override {
-        if (size_t(slot) >= languages_.size()) languages_.resize(size_t(slot) + 1, -1);
-        const auto it = params.find("language");
-        languages_[size_t(slot)] = it == params.end() ? -1 : find_language(s_, it->second);
-    }
-
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         if (!s_.device) throw std::runtime_error("cohere-transcribe-2: the model was loaded without weights");
         if (!*holder_) throw std::logic_error("cohere-transcribe-2: the encoder of a pipeline without a decoder");
@@ -383,13 +377,13 @@ public:
         if (order.empty()) return out;
 
         if (link.slots->available() == 0) { // the scheduler sends one then
-            send_with_ticket(link, inputs[order.at(0)].pcm, language(batch.items[order[0]].slot), out[order[0]].data);
+            send_with_ticket(link, inputs[order.at(0)].pcm, language(batch.items[order[0]]), out[order[0]].data);
             return out;
         }
         const std::vector<SlotLedger::Lease> leases = link.slots->reserve(int(order.size())); // in arrival order
         for (size_t k = 0; k < order.size(); ++k) {
             out[order[k]].data.tokens = {leases[k].id, int32_t(Params::encoder_frames(s_.p.mel_frames(int64_t(inputs[order[k]].pcm.size())))),
-                                         language(batch.items[order[k]].slot)};
+                                         language(batch.items[order[k]])};
         }
         const auto fits = [&](size_t n, int64_t samples) {
             return n <= Encoder::kPartClips && int64_t(n) * samples <= Encoder::kPartSeconds * int64_t(s_.p.sample_rate);
@@ -426,7 +420,10 @@ public:
     }
 
 private:
-    int32_t language(int slot) const { return size_t(slot) < languages_.size() ? languages_[size_t(slot)] : -1; }
+    // the language the request asks for: index in s_.languages, -1 to detect it
+    int32_t language(const BatchItem & item) const {
+        return item.has("language") ? find_language(s_, item.text("language")) : -1;
+    }
 
     void send_with_ticket(Link & link, const std::vector<float> & pcm, int32_t language, StagePayload & out) {
         const int64_t n_frames = Params::encoder_frames(s_.p.mel_frames(int64_t(pcm.size())));
@@ -437,7 +434,6 @@ private:
 
     const Shared &       s_;
     const LinkHolder     holder_;
-    std::vector<int32_t> languages_; // by slot of the stage: index in s_.languages, -1 to detect it
 };
 
 // Stage "decoder". A Prefill item is the lease of a request's slot, a Decode item its prompt

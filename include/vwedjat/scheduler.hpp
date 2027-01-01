@@ -21,10 +21,13 @@
 //
 // TODO: priorities / deadlines.
 
+#include <vwedjat/proto.hpp>
+
 #include <chrono>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace vwedjat {
@@ -72,6 +75,21 @@ struct BatchItem {
     Phase     phase;
     int64_t   pos;     // first unit of this item within the request
     int64_t   n_units;
+
+    // The request's parameters (OmniRequest::params). The stage sets it before run_batch,
+    // to an empty map for a request without any, and it holds for that call; null in a
+    // batch no stage has run.
+    const RequestParams * params = nullptr;
+
+    // whether the request gives the parameter, for a model whose default is not one value
+    bool has(const ParamName & parameter) const;
+
+    // A parameter, or `otherwise` when the request does not give it (text_param(),
+    // number_param(), integer_param(), boolean_param()).
+    std::string text(const ParamName & parameter, const std::string & otherwise = "") const;
+    double      number(const ParamName & parameter, double otherwise) const;
+    int64_t     integer(const ParamName & parameter, int64_t otherwise) const;
+    bool        boolean(const ParamName & parameter, bool otherwise) const;
 };
 
 struct ScheduleBatch {

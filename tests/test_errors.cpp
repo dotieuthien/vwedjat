@@ -4,8 +4,8 @@
 
 #include <vwedjat/vwedjat.hpp>
 
-#include "serve/audio.hpp"
 #include "serve/openai_api.hpp"
+#include "serve/audio.hpp"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -29,7 +29,7 @@ using nlohmann::json;
         }                                                                                 \
     } while (0)
 
-// 1600 samples transcribe, 3200 are not implemented yet, 4800 fail
+// 1600 samples transcribe, 3200 are not implemented yet, 4800 fail, the model refuses 6400
 struct PickyRunner : ModelRunner {
     std::vector<ModelRunnerOutput> run_batch(const ScheduleBatch & batch, const std::vector<StagePayload> & inputs) override {
         std::vector<ModelRunnerOutput> out;
@@ -55,6 +55,9 @@ struct PickyAsr : Model {
     uint32_t          sample_rate() const override { return 16000; }
     std::string       describe() const override { return ""; }
     ModelCapabilities capabilities() const override { return {Capability::Transcription}; }
+    void              check_request(const OmniRequest & request) const override {
+        if (request.inputs.pcm.size() == 6400) throw BadRequest("file", "picky: 'file' is too long");
+    }
     PipelineConfig    pipeline_config() const override { return {{{"asr", SchedulerKind::Simple, SchedulerParams{}, ""}}}; }
     std::unique_ptr<Scheduler> create_scheduler(const StageConfig & stage) const override {
         return std::make_unique<PickyAsrSimpleScheduler>(stage.params);
@@ -145,6 +148,12 @@ int main() {
     const Answer failed = transcribe(4800);
     check(failed, 500, "internal_error");
     CHECK(failed.error.at("message").get<std::string>().find("secret") == std::string::npos);
+    // what the model refuses is the client's to correct: 400, with its message
+    for (const char * stream : {"false", "true"}) {
+        const Answer refused = transcribe(6400, 16000, stream);
+        check(refused, 400, "invalid_request", "file");
+        CHECK(refused.error.at("message") == "picky: 'file' is too long");
+    }
     // the same failure as a server-sent event: the first item fails before the response starts
     check(transcribe(4800, 16000, "true"), 500, "internal_error");
 

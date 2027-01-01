@@ -10,12 +10,17 @@
 #include <condition_variable>
 #include <deque>
 #include <iterator>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 namespace vwedjat {
+
+// What stays the same over a request and every stage may read.
+struct RequestContext {
+    RequestParams params;
+};
 
 // Into a stage's inbox, from the Coordinator or the previous stage.
 struct IncomingMessage {
@@ -28,7 +33,10 @@ struct IncomingMessage {
     std::string  request_id;
     Type         type;
     StagePayload data;
-    std::map<std::string, std::string> params = {}; // NewRequest: OmniRequest::params
+    // The request's parameters; null when it has none. The Coordinator sends them with a
+    // NewRequest and a stage with all it routes, so that a stage has them with the first
+    // message of the request it gets.
+    std::shared_ptr<const RequestContext> context = nullptr;
 };
 
 // From the terminal stage to the Coordinator: a chunk of output.
@@ -46,6 +54,7 @@ struct CompleteMessage {
     bool        success = true;
     std::string error;
     ErrorKind   error_kind = ErrorKind::None;
+    std::string error_param = ""; // BadRequest::param
 };
 
 // Unbounded multi-producer queue with one consumer (a stage thread).

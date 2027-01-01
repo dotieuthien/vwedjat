@@ -28,7 +28,8 @@ namespace {
 
 void send_json(httplib::Response & res, const json & body, int status = 200) {
     res.status = status;
-    res.set_content(body.dump(), "application/json");
+    // a message can quote what a client sent, UTF-8 or not
+    res.set_content(body.dump(-1, ' ', false, json::error_handler_t::replace), "application/json");
 }
 
 void send_error(httplib::Response & res, const ProtocolError & e) {
@@ -36,10 +37,18 @@ void send_error(httplib::Response & res, const ProtocolError & e) {
     send_json(res, error_response(e), e.status);
 }
 
+// What the client is told of a request the model refused: the message is written for it.
+ProtocolError refusal(const std::string & message, const std::string & param) {
+    return ProtocolError(message, param.c_str());
+}
+
 // What the client is told of a request that failed in the engine. The model's own
 // message stays in the server log: it can hold paths and library internals.
-ProtocolError failure(const std::string & request_id, const std::string & error, ErrorKind kind) {
-    switch (kind) {
+ProtocolError failure(const std::string & request_id, const StreamItem & item) {
+    const std::string & error = item.error;
+    switch (item.error_kind) {
+        case ErrorKind::BadRequest:
+            return refusal(error, item.error_param);
         case ErrorKind::NotImplemented:
             return ProtocolError(error, nullptr, "not_implemented", 501);
         case ErrorKind::Aborted:
@@ -51,8 +60,19 @@ ProtocolError failure(const std::string & request_id, const std::string & error,
     }
 }
 
+// Throws what the client is told when the model refuses the request. For before admit(): the
+// Client checks too, but only once the request has its place, and one that can never succeed
+// should not wait for it, keep others from waiting, or be told to retry (503).
+void check_request(const ServedModel & m, const OmniRequest & request, const std::string & where = "") {
+    try {
+        m.model->check_request(request);
+    } catch (const BadRequest & e) {
+        throw refusal(where + e.what(), e.param);
+    }
+}
+
 void send_failure(httplib::Response & res, const std::string & request_id, const StreamItem & item) {
-    send_error(res, failure(request_id, item.error, item.error_kind));
+    send_error(res, failure(request_id, item));
 }
 
 // "true" / "false" (any case), "1" / "0"
@@ -133,7 +153,7 @@ struct ChunkedTranscription {
 
     // the text of the next chunk; `failed` is set when it failed, and the rest is aborted
     std::string next(std::optional<ProtocolError> & failed) {
-        fill();
+        if (!fill(failed)) return "";
         const size_t i = next_read++;
         if (!spans[i].has_speech) return "";
         const std::string id = in_flight.front().second;
@@ -142,18 +162,29 @@ struct ChunkedTranscription {
         for (;;) {
             StreamItem item = client->recv(id);
             if (!item.error.empty()) {
-                char where[96];
-                std::snprintf(where, sizeof where, "chunk %zu (%.1fs-%.1fs): ", i,
-                              double(spans[i].start) / sample_rate, double(spans[i].end) / sample_rate);
-                failed = failure(id, where + item.error, item.error_kind);
+                item.error = where(i) + item.error;
+                failed = failure(id, item);
                 abort();
                 return "";
             }
             out += item.data.text;
             if (item.done) break;
         }
-        fill();
-        return out;
+        return fill(failed) ? out : "";
+    }
+
+    OmniRequest request(size_t i) const {
+        OmniRequest request;
+        request.inputs.pcm.assign(pcm.begin() + spans[i].start, pcm.begin() + spans[i].end);
+        if (!language.empty()) request.params["language"] = language;
+        return request;
+    }
+
+    std::string where(size_t i) const {
+        char text[96];
+        std::snprintf(text, sizeof text, "chunk %zu (%.1fs-%.1fs): ", i,
+                      double(spans[i].start) / sample_rate, double(spans[i].end) / sample_rate);
+        return text;
     }
 
     void abort() {
@@ -161,18 +192,22 @@ struct ChunkedTranscription {
         in_flight.clear();
     }
 
-    // submits chunks in order while fewer than max_in_flight are
-    void fill() {
+    // Submits chunks in order while fewer than max_in_flight are. When the model refuses one,
+    // `failed` is set, the rest is aborted and this is false.
+    bool fill(std::optional<ProtocolError> & failed) {
         while (next_submit < spans.size() && int(in_flight.size()) < max_in_flight) {
-            const ChunkSpan & s = spans[next_submit];
-            if (s.has_speech) {
-                OmniRequest request;
-                request.inputs.pcm.assign(pcm.begin() + s.start, pcm.begin() + s.end);
-                if (!language.empty()) request.params["language"] = language;
-                in_flight.emplace_back(next_submit, client->submit(std::move(request)));
+            if (spans[next_submit].has_speech) {
+                try {
+                    in_flight.emplace_back(next_submit, client->submit(request(next_submit)));
+                } catch (const BadRequest & e) {
+                    failed = refusal(where(next_submit) + e.what(), e.param);
+                    abort();
+                    return false;
+                }
             }
             ++next_submit;
         }
+        return true;
     }
 };
 
@@ -245,9 +280,10 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 
     ServedModel *          m      = nullptr;
     Client *               client = nullptr;
-    Audio                  audio;
-    std::vector<ChunkSpan> spans;
+    OmniRequest            request;
+    std::shared_ptr<ChunkedTranscription> chunks; // of a long upload, instead of `request`
     try {
+        Audio audio;
         form.stream = form_bool(field("stream", "false"), "stream");
         form.validate();
         m = pick_model(models, Capability::Transcription, form.model);
@@ -265,7 +301,20 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
         const double duration = double(audio.samples.size()) / audio.sample_rate;
         if (needs_chunking(duration, m->chunking)) {
             check_total_duration(duration, m->chunking);
-            spans = plan_audio_chunks(audio.samples, audio.sample_rate, m->chunking);
+            chunks                = std::make_shared<ChunkedTranscription>();
+            chunks->client        = client;
+            chunks->spans         = plan_audio_chunks(audio.samples, audio.sample_rate, m->chunking);
+            chunks->pcm           = std::move(audio.samples);
+            chunks->sample_rate   = audio.sample_rate;
+            chunks->language      = form.language;
+            chunks->max_in_flight = m->chunking.max_concurrent_chunks;
+            for (size_t i = 0; i < chunks->spans.size(); ++i) { // all, before the first is transcribed
+                if (chunks->spans[i].has_speech) check_request(*m, chunks->request(i), chunks->where(i));
+            }
+        } else {
+            request.inputs.pcm = std::move(audio.samples);
+            if (!form.language.empty()) request.params["language"] = form.language;
+            check_request(*m, request);
         }
     } catch (const ProtocolError & e) {
         return send_error(res, e);
@@ -273,22 +322,18 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 
     std::shared_ptr<void> place = admit(*m, &res);
     if (!place) return;
-    if (!spans.empty()) {
-        auto st           = std::make_shared<ChunkedTranscription>();
-        st->client        = client;
-        st->pcm           = std::move(audio.samples);
-        st->sample_rate   = audio.sample_rate;
-        st->spans         = std::move(spans);
-        st->language      = form.language;
-        st->max_in_flight = m->chunking.max_concurrent_chunks;
-        st->place         = std::move(place);
-        return transcribe_chunks(st, form.stream, form.response_format, res);
+    if (chunks) {
+        chunks->place = std::move(place);
+        return transcribe_chunks(chunks, form.stream, form.response_format, res);
     }
 
-    OmniRequest request;
-    request.inputs.pcm = std::move(audio.samples);
-    if (!form.language.empty()) request.params["language"] = form.language;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
+    std::string request_id;
+    try {
+        request_id = client->submit(std::move(request));
+    } catch (const BadRequest & e) {
+        return send_error(res, refusal(e.what(), e.param));
+    }
+    auto st = std::make_shared<OpenStream>(OpenStream{client, request_id, {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->request_id, st->first);
@@ -316,7 +361,7 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
             if (item.done) {
                 out += item.error.empty()
                            ? sse({{"type", "transcript.text.done"}, {"text", st->text}})
-                           : sse({{"type", "error"}, {"error", error_object(failure(st->request_id, item.error, item.error_kind))}});
+                           : sse({{"type", "error"}, {"error", error_object(failure(st->request_id, item))}});
             }
             if (!out.empty() && !sink.write(out.data(), out.size())) return false;
             if (item.done) sink.done();
@@ -334,10 +379,14 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 void speech(std::vector<ServedModel> & models, const httplib::Request & req, httplib::Response & res) {
     CreateSpeechRequest body;
     ServedModel * m = nullptr;
+    OmniRequest request;
     try {
         body = CreateSpeechRequest::from_json(req.body);
         m    = pick_model(models, Capability::Speech, body.model);
         if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
+        request.inputs.text = body.input;
+        if (!body.voice.empty()) request.params["voice"] = body.voice;
+        check_request(*m, request);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
     }
@@ -345,10 +394,13 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
     std::shared_ptr<void> place = admit(*m, &res);
     if (!place) return;
 
-    OmniRequest request;
-    request.inputs.text = body.input;
-    if (!body.voice.empty()) request.params["voice"] = body.voice;
-    auto st = std::make_shared<OpenStream>(OpenStream{client, client->submit(std::move(request)), {}, true, "", std::move(place)});
+    std::string request_id;
+    try {
+        request_id = client->submit(std::move(request));
+    } catch (const BadRequest & e) {
+        return send_error(res, refusal(e.what(), e.param));
+    }
+    auto st = std::make_shared<OpenStream>(OpenStream{client, request_id, {}, true, "", std::move(place)});
     st->first = client->recv(st->request_id);
     if (!st->first.error.empty()) {
         return send_failure(res, st->request_id, st->first);
@@ -378,7 +430,7 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
         [st](size_t, httplib::DataSink & sink) {
             const StreamItem item = st->next();
             if (!item.error.empty()) { // headers are sent: log it and cut the stream
-                failure(st->request_id, item.error, item.error_kind);
+                failure(st->request_id, item);
                 return false;
             }
             const std::string bytes = encode_pcm16(item.data.pcm);
@@ -401,8 +453,9 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
 //           as text is decoded; ...completed with the whole transcript; error
 // Every server event has an event_id; an error names the client event it answers. A
 // request error (a bad event) leaves the session open; a server error (busy, the model
-// failed) ends it. PCM16 is mono at the model's sample rate (session.created says which),
-// not OpenAI's 24 kHz, as the server does not resample yet. One utterance per connection.
+// failed) ends it, and so does the model's refusal of the request. PCM16 is mono at the
+// model's sample rate (session.created says which), not OpenAI's 24 kHz, as the server does
+// not resample yet. One utterance per connection.
 // With ?progress=true the server also says how far it is, text or not (not OpenAI's):
 //   server  vwedjat.input_audio.processed {audio_end_ms}: that much of the session's audio,
 //           from its start, is through the model (for a load test to see a server fall behind)
@@ -425,6 +478,17 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         ws.close();
         return;
     }
+    const auto refuse = [&](const ProtocolError & e) {
+        send(error(e));
+        ws.close(httplib::ws::CloseStatus::PolicyViolation, "the model refused the request");
+    };
+    OmniRequest request;
+    request.report_progress = req.get_param_value("progress") == "true";
+    try {
+        check_request(*m, request);
+    } catch (const ProtocolError & e) {
+        return refuse(e);
+    }
     const std::shared_ptr<void> place = admit(*m, nullptr);
     if (!place) {
         send(error(ProtocolError(busy_message(*m), nullptr, "server_busy", 503)));
@@ -432,9 +496,12 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
         return;
     }
     Client &          client  = *m->client;
-    OmniRequest request;
-    request.report_progress   = req.get_param_value("progress") == "true";
-    const std::string id      = client.open_session(request);
+    std::string id;
+    try {
+        id = client.open_session(request);
+    } catch (const BadRequest & e) {
+        return refuse(refusal(e.what(), e.param));
+    }
     const double      rate    = double(m->model->sample_rate());
     const std::string item    = "item_" + id;
     const json        session = {{"model", m->name}, {"input_audio_format", "pcm16"}, {"input_sample_rate", m->model->sample_rate()}};
@@ -447,8 +514,12 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
             const StreamItem it = client.recv(id);
             if (!it.error.empty()) {
                 // the session is over: say why, then close, which ends the read below
-                send(error(failure(id, it.error, it.error_kind)));
-                ws.close(httplib::ws::CloseStatus::InternalError, "the model failed");
+                send(error(failure(id, it)));
+                if (it.error_kind == ErrorKind::BadRequest) {
+                    ws.close(httplib::ws::CloseStatus::PolicyViolation, "the model refused the request");
+                } else {
+                    ws.close(httplib::ws::CloseStatus::InternalError, "the model failed");
+                }
                 break;
             }
             if (!it.data.text.empty()) {
