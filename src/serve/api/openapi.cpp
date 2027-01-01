@@ -3,6 +3,13 @@
 
 #include "serve/api/openapi.hpp"
 
+#include "serve/api/protocol.hpp"
+#include "serve/audio/audio_encoder.hpp"
+
+#include <map>
+#include <string>
+#include <vector>
+
 namespace vwedjat::serve {
 
 using nlohmann::json;
@@ -14,8 +21,10 @@ json error_responses() {
     const json retry = {{"Retry-After", {{"description", "Seconds to wait before trying again"},
                                           {"schema", {{"type", "integer"}}}}}};
     return {
-        {"400", {{"description", "invalid_request: a missing or invalid field; invalid_audio: not a WAV file, or a "
-                                 "format or sample rate the model does not take; audio_too_long"}, {"content", body}}},
+        {"400", {{"description", "invalid_request: a missing or invalid field, or a value the model does not take; invalid_audio: not a WAV file, or a "
+                                 "format or sample rate the model does not take; audio_too_long; "
+                                 "voice_not_found; unsupported_parameter: a field the server or the "
+                                 "model does not have"}, {"content", body}}},
         {"404", {{"description", "model_not_found: no loaded model serves this endpoint"}, {"content", body}}},
         {"500", {{"description", "internal_error: the model failed; the server log has the details"}, {"content", body}}},
         {"501", {{"description", "not_implemented: the model's code is not written yet"}, {"content", body}}},
@@ -31,6 +40,25 @@ json model_ids(const std::vector<ServedModel> & models, Capability capability) {
         if (m.model->capabilities().supports(capability)) ids.push_back(m.name);
     }
     return ids;
+}
+
+// The parameters that only some models have (SpeechSupport::model_parameters), as properties of the request.
+json model_parameters(const std::vector<ServedModel> & models) {
+    std::map<std::string, std::map<std::string, std::string>> fields; // name -> type -> the models that have it
+    for (const auto & m : models) {
+        if (!m.model->capabilities().supports(Capability::Speech)) continue;
+        for (const ModelParameter & p : m.model->speech_support().model_parameters) {
+            std::string & of = fields[p.name][to_string(p.type)];
+            of += (of.empty() ? "" : ", ") + m.name;
+        }
+    }
+    json properties = json::object();
+    for (const auto & [name, types] : fields) {
+        json any = json::array();
+        for (const auto & [type, of] : types) any.push_back({{"type", type}, {"description", "Only for " + of}});
+        properties[name] = any.size() == 1 ? any[0] : json::object({{"anyOf", any}});
+    }
+    return properties;
 }
 
 json get(const char * summary, const char * description, json response) {
@@ -72,27 +100,54 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
 
     json speech = {
         {"summary", "Synthesize speech"},
-        {"description", "OpenAI-compatible. With stream=true the body is raw 16-bit mono PCM, sent as it is "
-                        "generated; X-Sample-Rate gives the rate."},
+        {"description", "OpenAI-compatible. The audio is mono, at the model's rate unless sample_rate asks for "
+                        "another; X-Sample-Rate gives it. With stream=true it is sent as it is generated (a streamed WAV has 0xFFFFFFFF as its "
+                        "sizes). With stream_format=sse it comes in server-sent events: speech.audio.delta, whose audio "
+                        "is the next bytes of the file in base64, then speech.audio.done, or error. A field the server or "
+                        "the model does not support is refused, not ignored: /model_info lists what each model takes."},
         {"requestBody", {{"required", true}, {"content", {{"application/json", {{"schema", {
             {"type", "object"},
             {"required", {"input"}},
             {"properties", {
-                {"input", {{"type", "string"}, {"example", "Xin chào"}}},
+                {"input", {{"type", "string"}, {"minLength", 1}, {"example", "Xin chào"}}},
                 {"model", {{"type", "string"}, {"example", tts_models.empty() ? json("tts-1") : tts_models[0]}}},
-                {"voice", {{"type", "string"}, {"example", "default"}}},
-                {"response_format", {{"type", "string"}, {"enum", {"wav", "pcm"}}, {"default", "wav"}}},
+                {"voice", {{"type", "string"}, {"default", "default"}, {"description", "A name from /v1/audio/voices, also as {\"id\": name}"}}},
+                {"response_format", {{"type", "string"}, {"enum", audio_formats()}, {"default", "wav"}}},
                 {"stream", {{"type", "boolean"}, {"default", false}}},
+                {"stream_format", {{"type", "string"}, {"enum", {"audio", "sse"}}, {"default", "audio"}, {"description", "sse implies stream"}}},
+                {"seed", {{"type", "integer"}, {"description", "Per model, as the fields below: which it takes, and their range"}}},
+                {"temperature", {{"type", "number"}}},
+                {"top_p", {{"type", "number"}}},
+                {"top_k", {{"type", "integer"}}},
+                {"repetition_penalty", {{"type", "number"}}},
+                {"max_new_tokens", {{"type", "integer"}}},
+                {"speed", {{"type", "number"}, {"description", "1 is the normal pace"}}},
+                {"instructions", {{"type", "string"}, {"description", "The style of the delivery"}}},
+                {"language", {{"type", "string"}, {"description", "BCP 47 (vi, en-US), of those /model_info lists"}}},
+                {"sample_rate", {{"type", "integer"}, {"description", "8000, 16000, 24000, 48000 or the model's"}}},
             }},
         }}}}}}}},
         {"responses", {
             {"200", {{"description", "The audio"}, {"content", {
                 {"audio/wav", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
                 {"audio/pcm", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
+                {"audio/mpeg", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
+                {"audio/ogg", {{"schema", {{"type", "string"}, {"format", "binary"}}}}},
+                {"text/event-stream", {{"schema", {{"type", "string"}}}}},
             }}}},
         }},
     };
     speech["responses"].update(error_responses());
+    speech["requestBody"]["content"]["application/json"]["schema"]["properties"].update(model_parameters(models));
+
+    json voices = get("List voices", "The voices of a TTS model. default_voice is the one a request without a voice gets.",
+                      {{"description", "Voices"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}});
+    voices["get"]["parameters"] = json::array({{
+        {"name", "model"}, {"in", "query"}, {"required", false},
+        {"description", "A served TTS model (its served name or architecture); default: the first one"},
+        {"schema", {{"type", "string"}}},
+    }});
+    voices["get"]["responses"]["404"] = error_responses()["404"];
 
     // OpenAPI has no WebSocket: the upgrade request, with the protocol in the description
     const json realtime = {
@@ -122,9 +177,11 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         {"/v1/audio/transcriptions", {{"post", transcription}}},
         {"/v1/realtime", {{"get", realtime}}},
         {"/v1/audio/speech", {{"post", speech}}},
+        {"/v1/audio/voices", voices},
         {"/v1/models", get("List models", "The served models: id is the served name (--served-model-name), arch the architecture.",
                            {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
-        {"/model_info", get("Model details", "Task, sample rate and pipeline stages of each served model.",
+        {"/model_info", get("Model details", "Task, sample rate and pipeline stages of each served model, and the voices and "
+                            "parameters of one that speaks.",
                             {{"description", "Models"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
         {"/health", get("Health", "200 while the server runs.",
                         {{"description", "OK"}, {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}})},
@@ -147,7 +204,8 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
                 {"type", {{"type", "string"}, {"enum", {"invalid_request_error", "server_error"}}}},
                 {"param", {{"type", "string"}, {"nullable", true}, {"description", "The field at fault"}}},
                 {"code", {{"type", "string"}, {"description", "What went wrong, for a program: invalid_request, "
-                          "invalid_audio, audio_too_long, model_not_found, not_found, not_implemented, "
+                          "invalid_audio, audio_too_long, voice_not_found, unsupported_parameter, "
+                          "model_not_found, not_found, not_implemented, "
                           "internal_error, server_busy, request_aborted"}}}}}}}}},
         }}}}}},
     };

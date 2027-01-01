@@ -1,14 +1,18 @@
 #include "serve/api/openai_api.hpp"
 
-#include "serve/audio/audio.hpp"
 #include "serve/api/openapi.hpp"
 #include "serve/api/protocol.hpp"
+#include "serve/audio/audio.hpp"
+#include "serve/audio/audio_encoder.hpp"
+#include "serve/audio/resampler.hpp"
+#include "serve/speech/speech_service.hpp"
 #include "serve/webui/webui.hpp"
 
 #include <vwedjat/metrics.hpp>
 
 #include <httplib.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -86,20 +90,6 @@ bool form_bool(const std::string & value, const char * param) {
 
 std::string sse(const json & event) {
     return "data: " + event.dump() + "\n\n";
-}
-
-// The model named in the request (by its served name or its architecture) when it
-// declares this capability, otherwise the first one that does, so clients sending
-// "whisper-1" or "tts-1" still work.
-ServedModel * pick_model(std::vector<ServedModel> & models, Capability capability,
-                         const std::string & name) {
-    ServedModel * first = nullptr;
-    for (auto & m : models) {
-        if (!m.model->capabilities().supports(capability)) continue;
-        if (name == m.name || name == m.model->arch()) return &m;
-        if (!first) first = &m;
-    }
-    return first;
 }
 
 // A place among the model's running requests (Admission), waiting for one while the
@@ -376,23 +366,43 @@ void transcriptions(std::vector<ServedModel> & models, const httplib::Request & 
 // POST /v1/audio/speech
 //
 
-void speech(std::vector<ServedModel> & models, const httplib::Request & req, httplib::Response & res) {
+// The model's audio on its way out: at the rate of the response, then in its format.
+struct SpeechOutput {
+    std::unique_ptr<AudioEncoder> encoder;
+    Resampler                     resampler; // from the model's rate to the encoder's
+
+    SpeechOutput(std::unique_ptr<AudioEncoder> enc, int model_rate)
+        : encoder(std::move(enc)), resampler(model_rate, encoder->sample_rate()) {}
+
+    std::string encode(const std::vector<float> & pcm, bool last) {
+        std::string out = encoder->encode(resampler.process(pcm));
+        if (last) out += encoder->encode(resampler.finish()) + encoder->finish();
+        return out;
+    }
+};
+
+void speech(const SpeechService & service, const httplib::Request & req, httplib::Response & res) {
     CreateSpeechRequest body;
     ServedModel * m = nullptr;
     OmniRequest request;
     try {
         body = CreateSpeechRequest::from_json(req.body);
-        m    = pick_model(models, Capability::Speech, body.model);
-        if (!m) throw ProtocolError("no model that speaks text is loaded", "model", "model_not_found", 404);
-        request.inputs.text = body.input;
-        if (!body.voice.empty()) request.params["voice"] = body.voice;
+        SpeechService::GenerateRequest built = service.build_generate_request(body);
+        m       = built.model;
+        request = std::move(built.request);
         check_request(*m, request);
     } catch (const ProtocolError & e) {
         return send_error(res, e);
     }
+    const int model_rate = int(m->model->sample_rate());
     Client * client = m->client.get();
     std::shared_ptr<void> place = admit(*m, &res);
     if (!place) return;
+
+    const std::string format = body.response_format;
+    // before the request is in: a failure here leaves nothing running
+    auto output = std::make_shared<SpeechOutput>(make_audio_encoder(format, body.sample_rate ? body.sample_rate : model_rate), model_rate);
+    const int sample_rate = output->encoder->sample_rate();
 
     std::string request_id;
     try {
@@ -401,11 +411,19 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
         return send_error(res, refusal(e.what(), e.param));
     }
     auto st = std::make_shared<OpenStream>(OpenStream{client, request_id, {}, true, "", std::move(place)});
-    st->first = client->recv(st->request_id);
+    res.set_header("X-Request-Id", st->request_id);
+    do { // to the first audio: a failure before it still gets a status code
+        st->first = client->recv(st->request_id);
+    } while (st->first.data.pcm.empty() && !st->first.done);
     if (!st->first.error.empty()) {
         return send_failure(res, st->request_id, st->first);
     }
-    const int sample_rate = int(client->model().sample_rate());
+
+    auto describe_audio = [&] {
+        res.set_header("X-Sample-Rate", std::to_string(sample_rate));
+        res.set_header("X-Channels", "1");
+        if (format == "wav" || format == "pcm") res.set_header("X-Bit-Depth", "16");
+    };
 
     if (!body.stream) {
         std::vector<float> pcm;
@@ -415,32 +433,64 @@ void speech(std::vector<ServedModel> & models, const httplib::Request & req, htt
             pcm.insert(pcm.end(), item.data.pcm.begin(), item.data.pcm.end());
             if (item.done) break;
         }
-        if (body.response_format == "pcm") {
-            res.set_header("X-Sample-Rate", std::to_string(sample_rate));
-            res.set_content(encode_pcm16(pcm), "audio/pcm");
-        } else {
-            res.set_content(encode_wav(pcm, sample_rate), "audio/wav");
-        }
+        // the length of a complete WAV is known
+        std::string bytes = format == "wav" ? encode_wav(resample(pcm, model_rate, sample_rate), sample_rate) : output->encode(pcm, true);
+        describe_audio();
+        res.set_content(std::move(bytes), audio_content_type(format));
         return;
     }
 
-    // stream: raw 16-bit little-endian mono PCM, chunk by chunk
-    res.set_header("X-Sample-Rate", std::to_string(sample_rate));
-    res.set_chunked_content_provider("audio/pcm",
-        [st](size_t, httplib::DataSink & sink) {
-            const StreamItem item = st->next();
-            if (!item.error.empty()) { // headers are sent: log it and cut the stream
-                failure(st->request_id, item);
-                return false;
+    // The audio as it is generated: the bytes of the file, or the same bytes in
+    // speech.audio.delta events, then speech.audio.done.
+    describe_audio();
+    res.set_chunked_content_provider(body.sse ? "text/event-stream" : audio_content_type(format),
+        [st, output, model_rate, sse_events = body.sse, samples = size_t(0)](size_t, httplib::DataSink & sink) mutable {
+            StreamItem  item = st->next();
+            std::string bytes;
+            if (item.error.empty()) {
+                samples += item.data.pcm.size();
+                try {
+                    bytes = output->encode(item.data.pcm, item.done);
+                } catch (const std::exception & e) { // the encoder: the request ends as a failed one does
+                    if (!item.done) st->client->abort(st->request_id);
+                    item.error      = e.what();
+                    item.error_kind = ErrorKind::Internal;
+                    item.done       = true;
+                }
             }
-            const std::string bytes = encode_pcm16(item.data.pcm);
-            if (!bytes.empty() && !sink.write(bytes.data(), bytes.size())) return false;
+            std::string out;
+            if (!item.error.empty()) {
+                const ProtocolError e = failure(st->request_id, item);
+                if (!sse_events) return false; // the headers are sent: cut the stream
+                out = sse({{"type", "error"}, {"error", error_object(e)}});
+            } else if (!sse_events) {
+                out = std::move(bytes);
+            } else {
+                if (!bytes.empty()) out = sse({{"type", "speech.audio.delta"}, {"audio", encode_base64(bytes)}});
+                // TODO: usage and finish_reason, once the engine reports them
+                if (item.done) {
+                    out += sse({{"type", "speech.audio.done"}, {"duration", double(samples) / model_rate}, {"usage", nullptr}});
+                }
+            }
+            if (!out.empty() && !sink.write(out.data(), out.size())) return false;
             if (item.done) sink.done();
             return true;
         },
         [st](bool success) {
-            if (!success) st->client->abort(st->request_id);
+            if (!success) st->client->abort(st->request_id); // client went away
         });
+}
+
+//
+// GET /v1/audio/voices
+//
+
+void list_voices(const SpeechService & service, const httplib::Request & req, httplib::Response & res) {
+    try {
+        send_json(res, service.list_voices(req.get_param_value("model")));
+    } catch (const ProtocolError & e) {
+        send_error(res, e);
+    }
 }
 
 } // namespace
@@ -598,6 +648,8 @@ void realtime(std::vector<ServedModel> & models, const httplib::Request & req, h
 }
 
 void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool enable_metrics) {
+    const auto speech_service = std::make_shared<SpeechService>(models); // the routes keep it
+
     app.set_exception_handler([](const httplib::Request & req, httplib::Response & res, std::exception_ptr ep) {
         std::string what = "unknown error";
         try {
@@ -639,8 +691,11 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
     app.Post("/v1/audio/transcriptions", [&models](const httplib::Request & req, httplib::Response & res) {
         transcriptions(models, req, res);
     });
-    app.Post("/v1/audio/speech", [&models](const httplib::Request & req, httplib::Response & res) {
-        speech(models, req, res);
+    app.Post("/v1/audio/speech", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        speech(*speech_service, req, res);
+    });
+    app.Get("/v1/audio/voices", [speech_service](const httplib::Request & req, httplib::Response & res) {
+        list_voices(*speech_service, req, res);
     });
     app.Get("/openapi.json", [&models, enable_metrics](const httplib::Request &, httplib::Response & res) {
         send_json(res, openapi_spec(models, enable_metrics));
@@ -660,7 +715,7 @@ void create_app(httplib::Server & app, std::vector<ServedModel> & models, bool e
             res.set_content(metrics::render(), "text/plain; version=0.0.4; charset=utf-8");
         });
     }
-    // TODO: /v1/audio/speech/stream (WebSocket), /v1/audio/voices
+    // TODO: /v1/audio/speech/stream (WebSocket)
 }
 
 } // namespace vwedjat::serve

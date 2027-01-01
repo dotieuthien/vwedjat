@@ -51,6 +51,7 @@ include(ggml)
 include(json)
 if (VWEDJAT_BUILD_SERVER)
     include(httplib)
+    include(codecs)
 endif()
 
 add_subdirectory(src)

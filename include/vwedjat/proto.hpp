@@ -40,12 +40,13 @@ const char * to_string(ParamType type);
 // Parameters of a request, by name (e.g. "voice", "language").
 using RequestParams = std::map<std::string, ParamValue>;
 
-// The parameters of /v1/audio/speech that a model may take, besides its own. A model reads
-// both with text(), number(), integer() and boolean(), of OmniRequest and of BatchItem. Which
-// values make sense is the model's to say (Model::check_request).
+// The parameters of /v1/audio/speech that a model may take (SpeechSupport), besides those of
+// its own (SpeechSupport::model_parameters). A model reads both with text(), number(),
+// integer() and boolean(), of OmniRequest and of BatchItem. The server passes on any value of
+// the type: which ones make sense is the model's to say (Model::check_request).
 enum class SpeechParameter {
-    Voice,             // text: a name
-    Language,          // text: BCP 47 ("vi", "en-US")
+    Voice,             // text: one of SpeechSupport::voices
+    Language,          // text: one of SpeechSupport::languages
     Instructions,      // text: the style of the delivery
     Seed,              // integer
     Temperature,       // number

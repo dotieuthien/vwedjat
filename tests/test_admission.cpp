@@ -4,8 +4,8 @@
 #include <vwedjat/vwedjat.hpp>
 
 #include "serve/admission.hpp"
-#include "serve/audio/audio.hpp"
 #include "serve/api/openai_api.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <httplib.h>
 
