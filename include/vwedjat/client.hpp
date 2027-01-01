@@ -28,6 +28,9 @@ public:
 
     const Model & model() const;
 
+    // Both throw BadRequest, and no request is made, when the model refuses it
+    // (Model::check_request).
+
     // whole input at once; returns the request id
     std::string submit(OmniRequest request);
 

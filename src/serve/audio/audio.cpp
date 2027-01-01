@@ -1,4 +1,4 @@
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,6 +27,26 @@ void write_le(std::string & out, uint32_t value, int bytes) {
 int16_t to_pcm16(float x) {
     x = std::clamp(x, -1.0f, 1.0f);
     return int16_t(std::lrint(x * 32767.0f));
+}
+
+// everything of a mono 16-bit PCM WAV file before its samples
+std::string wav_header(int sample_rate, uint32_t riff_bytes, uint32_t data_bytes) {
+    if (sample_rate <= 0) {
+        throw std::invalid_argument("invalid sample rate");
+    }
+    std::string out = "RIFF";
+    write_le(out, riff_bytes, 4);
+    out += "WAVEfmt ";
+    write_le(out, 16, 4);                        // fmt chunk size
+    write_le(out, 1, 2);                         // PCM
+    write_le(out, 1, 2);                         // mono
+    write_le(out, uint32_t(sample_rate), 4);
+    write_le(out, uint32_t(sample_rate) * 2, 4); // byte rate
+    write_le(out, 2, 2);                         // block align
+    write_le(out, 16, 2);                        // bits per sample
+    out += "data";
+    write_le(out, data_bytes, 4);
+    return out;
 }
 
 } // namespace
@@ -133,27 +153,31 @@ std::string decode_base64(const std::string & text) {
     return out;
 }
 
+std::string encode_base64(const std::string & bytes) {
+    static const char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    for (size_t i = 0; i < bytes.size(); i += 3) {
+        const size_t n = std::min<size_t>(3, bytes.size() - i);
+        uint32_t group = 0;
+        for (size_t k = 0; k < 3; ++k) group = (group << 8) | (k < n ? uint8_t(bytes[i + k]) : 0u);
+        for (size_t k = 0; k < 4; ++k) out += k <= n ? kAlphabet[(group >> (18 - 6 * k)) & 63] : '=';
+    }
+    return out;
+}
+
 std::string encode_wav(const std::vector<float> & samples, int sample_rate) {
     constexpr auto max_size = std::numeric_limits<uint32_t>::max();
-    if (sample_rate <= 0 || samples.size() > (max_size - 36) / 2) {
-        throw std::invalid_argument("invalid PCM size or sample rate");
+    if (samples.size() > (max_size - 36) / 2) {
+        throw std::invalid_argument("invalid PCM size");
     }
     const auto data_bytes = uint32_t(samples.size() * 2);
+    return wav_header(sample_rate, 36 + data_bytes, data_bytes) + encode_pcm16(samples);
+}
 
-    std::string out = "RIFF";
-    write_le(out, 36 + data_bytes, 4);
-    out += "WAVEfmt ";
-    write_le(out, 16, 4);                        // fmt chunk size
-    write_le(out, 1, 2);                         // PCM
-    write_le(out, 1, 2);                         // mono
-    write_le(out, uint32_t(sample_rate), 4);
-    write_le(out, uint32_t(sample_rate) * 2, 4); // byte rate
-    write_le(out, 2, 2);                         // block align
-    write_le(out, 16, 2);                        // bits per sample
-    out += "data";
-    write_le(out, data_bytes, 4);
-    out += encode_pcm16(samples);
-    return out;
+std::string wav_stream_header(int sample_rate) {
+    constexpr auto unknown = std::numeric_limits<uint32_t>::max();
+    return wav_header(sample_rate, unknown, unknown);
 }
 
 } // namespace vwedjat

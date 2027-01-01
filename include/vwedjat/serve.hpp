@@ -28,6 +28,7 @@ struct ServerArgs {
     int                      max_running_requests = 256;
     int                      max_queued_requests  = 256;
     TaskEngineArgs           engine;                // --asr.engine.*, --tts.engine.*: every stage of the models of a task
+    std::string              voices_dir;            // where uploaded voices are kept; empty = uploads are refused
     bool                     enable_metrics = false; // GET /metrics, Prometheus text format
 };
 

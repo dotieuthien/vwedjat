@@ -15,7 +15,7 @@
 #include "models/zipformer_asr_offline/zipformer_asr_offline.hpp"
 
 #ifdef VWEDJAT_TEST_HAS_WAV
-#include "serve/audio.hpp"
+#include "serve/audio/audio.hpp"
 #endif
 
 #include <algorithm>

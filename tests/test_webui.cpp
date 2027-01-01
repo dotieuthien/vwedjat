@@ -1,7 +1,7 @@
 // GET /: the embedded web UI page, served by create_app.
 
-#include "serve/openai_api.hpp"
-#include "serve/webui.hpp"
+#include "serve/api/openai_api.hpp"
+#include "serve/webui/webui.hpp"
 
 #include <httplib.h>
 

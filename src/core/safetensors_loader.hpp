@@ -4,9 +4,21 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <istream>
 #include <map>
+#include <string>
 
 namespace vwedjat {
+
+// What a .safetensors file starts with: u64 little-endian size, then JSON.
+struct SafetensorsHeader {
+    nlohmann::json tensors;    // by name, and "__metadata__"
+    uint64_t       data_start; // where in the file the data_offsets count from
+};
+
+// `file`: the name, for the messages. Throws std::exception when it is not such a file.
+SafetensorsHeader read_safetensors_header(std::istream & in, const std::string & file);
 
 // HF-style checkpoint: config.json for hparams, one or more *.safetensors for tensors.
 // Reads headers only, no weights.

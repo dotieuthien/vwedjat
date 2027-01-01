@@ -126,12 +126,9 @@ bool Stage::process_input_requests(std::vector<IncomingMessage> & messages) {
             waiting_queue_.push_back({rid, {}});
             w = waiting_queue_.end() - 1;
         }
-        if (msg.type == IncomingMessage::Type::NewRequest) {
-            w->second.is_new = true;
-            w->second.params = std::move(msg.params);
-        }
         w->second.data.append(std::move(msg.data));
         w->second.done = w->second.done || done;
+        if (msg.context) w->second.context = std::move(msg.context);
     }
     return changed;
 }
@@ -147,7 +144,7 @@ bool Stage::admit_waiting() {
         id_of_[rid]      = id;
         request_of_[id]  = rid;
         input_[id]       = std::move(w.data);
-        if (w.is_new) model_runner_->admit(scheduler_->find(id)->slot, w.params);
+        if (w.context) context_[id] = std::move(w.context);
         scheduler_->push_input(id, input_[id].n_units(), w.done);
         waiting_queue_.pop_front();
         admitted = true;
@@ -155,11 +152,16 @@ bool Stage::admit_waiting() {
     return admitted;
 }
 
-void Stage::run_batch(const ScheduleBatch & batch) {
+void Stage::run_batch(ScheduleBatch & batch) {
     // Prefill items consume their input in order; Decode items take none
+    static const RequestContext no_context;
     std::vector<StagePayload> inputs;
-    for (const BatchItem & item : batch.items) {
+    for (BatchItem & item : batch.items) {
         inputs.push_back(item.phase == Phase::Prefill ? input_[item.id].take_front(item.n_units) : StagePayload{});
+        const auto found = context_.find(item.id);
+        const RequestContext & context = found == context_.end() ? no_context : *found->second;
+        item.params  = &context.params;
+        item.speaker = context.speaker.get();
     }
 
     const auto start = std::chrono::steady_clock::now();
@@ -183,11 +185,16 @@ void Stage::run_batch(const ScheduleBatch & batch) {
 
     try {
         for (ModelRunnerOutput & out : model_runner_->run_batch(batch, inputs)) {
+            if (out.error) { // this request only
+                scheduler_->cancel(out.id);
+                fail(request_of_.at(out.id), out.error->what(), ErrorKind::BadRequest, out.error->param);
+                continue;
+            }
             if (out.finished) {
                 scheduler_->finish(out.id); // applied at commit
             }
             if (!out.data.empty() || out.audio_done > 0) {
-                route(request_of_.at(out.id), std::move(out.data), false, out.audio_done);
+                route(out.id, std::move(out.data), false, out.audio_done);
             }
         }
     } catch (const std::exception & e) {
@@ -204,25 +211,29 @@ void Stage::run_batch(const ScheduleBatch & batch) {
 bool Stage::retire_done() {
     bool any = false;
     for (const Request & req : scheduler_->pop_done()) {
+        if (!req.cancelled) {
+            route(req.id, {}, true);
+        }
         const std::string rid = request_of_.at(req.id);
         request_of_.erase(req.id);
         id_of_.erase(rid);
         input_.erase(req.id);
-        if (!req.cancelled) {
-            route(rid, {}, true);
-        }
+        context_.erase(req.id);
         any = true;
     }
     return any;
 }
 
-void Stage::route(const std::string & request_id, StagePayload data, bool done, int64_t audio_done) {
+void Stage::route(RequestId id, StagePayload data, bool done, int64_t audio_done) {
+    const std::string & request_id = request_of_.at(id);
     if (next_) {
+        const auto found = context_.find(id);
+        const std::shared_ptr<const RequestContext> context = found == context_.end() ? nullptr : found->second;
         if (!data.empty()) {
-            next_->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(data)});
+            next_->submit({request_id, IncomingMessage::Type::StreamChunk, std::move(data), context});
         }
         if (done) {
-            next_->submit({request_id, IncomingMessage::Type::StreamDone, {}});
+            next_->submit({request_id, IncomingMessage::Type::StreamDone, {}, context});
         }
         return;
     }
@@ -234,8 +245,8 @@ void Stage::route(const std::string & request_id, StagePayload data, bool done, 
     }
 }
 
-void Stage::fail(const std::string & request_id, const std::string & error, ErrorKind kind) {
-    coordinator_.handle_completion({request_id, name(), false, error, kind});
+void Stage::fail(const std::string & request_id, const std::string & error, ErrorKind kind, const std::string & param) {
+    coordinator_.handle_completion({request_id, name(), false, error, kind, param});
 }
 
 } // namespace vwedjat

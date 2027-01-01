@@ -29,7 +29,9 @@
           <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
           <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>language</code> (Cohere), <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
           <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
-          <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
+          <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>, and <code>mp3</code>, <code>opus</code> in a build that has them), <code>sample_rate</code>, <code>stream</code>, <code>stream_format</code> (<code>audio</code>, <code>sse</code>), <code>ref_audio</code>, and what the model takes</td></tr>
+          <tr><td><code>GET /v1/audio/voices</code></td><td>The voices of a TTS model (<code>?model=</code>) and its default</td></tr>
+          <tr><td><code>POST /v1/audio/voices</code>, <code>DELETE /v1/audio/voices/{id}</code></td><td>Upload and delete voices, with <code>--voices-dir</code></td></tr>
           <tr><td><code>GET /v1/models</code>, <code>/model_info</code>, <code>/health</code></td><td>What is served, and whether it is up</td></tr>
           <tr><td><code>GET /metrics</code></td><td>Prometheus, with <code>--enable-metrics</code></td></tr>
           <tr><td><code>GET /docs</code>, <code>/openapi.json</code></td><td>Swagger UI and the OpenAPI description</td></tr>
@@ -71,8 +73,13 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
           <tr><td>400</td><td><code>invalid_request</code></td><td>A field is missing or invalid; <code>param</code> names it</td></tr>
           <tr><td>400</td><td><code>invalid_audio</code></td><td>Not a WAV file, or a format or sample rate the model does not take</td></tr>
           <tr><td>400</td><td><code>audio_too_long</code></td><td>Longer than the model accepts (an hour for the offline Zipformer)</td></tr>
+          <tr><td>400</td><td><code>voice_not_found</code></td><td>The model has no such voice; the message lists those it has</td></tr>
+          <tr><td>400</td><td><code>unsupported_parameter</code></td><td>A speech field the server or the model does not have</td></tr>
+          <tr><td>403</td><td><code>uploads_disabled</code></td><td>The server was started without <code>--voices-dir</code></td></tr>
+          <tr><td>404</td><td><code>voice_not_found</code></td><td>No uploaded voice of this name to delete</td></tr>
           <tr><td>404</td><td><code>model_not_found</code></td><td>No loaded model serves this endpoint</td></tr>
           <tr><td>404</td><td><code>not_found</code></td><td>No such route</td></tr>
+          <tr><td>409</td><td><code>voice_exists</code>, <code>too_many_voices</code></td><td>The name of an upload is taken, or the server keeps its 1000 voices</td></tr>
           <tr><td>500</td><td><code>internal_error</code></td><td>The model failed; the server log has the details, under the request id the message gives</td></tr>
           <tr><td>501</td><td><code>not_implemented</code></td><td>The model's code for it is not written yet</td></tr>
           <tr><td>503</td><td><code>server_busy</code></td><td>Its running and queued requests are full; <code>Retry-After</code> says when to try again</td></tr>
@@ -88,6 +95,30 @@ curl localhost:8080/v1/audio/transcriptions -F file=@speech.wav -F stream=true  
       <h2>Text to speech</h2>
       <pre><code class="language-bash">curl localhost:8080/v1/audio/speech -H &#x27;content-type: application/json&#x27; \
     -d &#x27;{&quot;model&quot;: &quot;cosyvoice-3-tts-streaming&quot;, &quot;input&quot;: &quot;Hello!&quot;, &quot;response_format&quot;: &quot;wav&quot;}&#x27; -o hello.wav</code></pre>
+      <p>The audio is mono at the model's rate, or at the <code>sample_rate</code> asked for (8000, 16000, 24000,
+        48000); the <code>X-Sample-Rate</code> header gives it.
+        With <code>&quot;stream&quot;: true</code> it is sent as it is generated: <code>pcm</code> is samples only, and
+        <code>wav</code> starts with a header that does not know the length. With <code>&quot;stream_format&quot;: &quot;sse&quot;</code>
+        the same bytes come in base64 as <code>speech.audio.delta</code> events, then <code>speech.audio.done</code> with the
+        <code>duration</code> in seconds, or an <code>error</code> event.</p>
+      <p>A <code>voice</code> is a name from <code>GET /v1/audio/voices</code>, in any letter case; without one the model uses its default.
+        <code>seed</code>, <code>temperature</code>, <code>top_p</code>, <code>top_k</code>, <code>repetition_penalty</code> and
+        <code>max_new_tokens</code>, <code>speed</code>, <code>instructions</code> and <code>language</code> are taken by the
+        models that list them under <code>speech</code> in <code>GET /model_info</code>. Nothing is ignored: a field or a voice that would not be applied is a <code>400</code>.</p>
+      <p><code>mp3</code> and <code>opus</code> (in Ogg) need a build with <code>-DVWEDJAT_MP3=ON</code> and
+        <code>-DVWEDJAT_OPUS=ON</code>, and LAME and libopus installed.</p>
+
+      <h3>Voice cloning</h3>
+      <p>A model with <code>voice_cloning</code> in <code>/model_info</code> speaks with the voice of a recording: a WAV of
+        1 to 30 seconds, up to 10 MiB. Send it with the request, as a data URL in <code>ref_audio</code> (and what it says in
+        <code>ref_text</code>), or upload it once and use its name as the <code>voice</code>:</p>
+      <pre><code class="language-bash">vwedjat serve --model MODEL --voices-dir voices
+curl localhost:8080/v1/audio/voices -F name=lan -F audio_sample=@lan.wav -F ref_text=&quot;Xin chào.&quot; \
+    -F consent=&quot;signed 2026-12-30&quot;
+curl -X DELETE localhost:8080/v1/audio/voices/lan</code></pre>
+      <p>Use only recordings whose speaker agreed: <code>consent</code> is required and kept with the voice, not checked.
+        A name in use is refused, not replaced. Deleting a voice also drops what models computed from it. The server has no accounts, so whoever reaches it can add and delete
+        voices; without <code>--voices-dir</code> it refuses uploads. No model served today clones voices.</p>
       <div class="callout warning"><div class="callout-title">In progress</div>
         <p>CosyVoice3 is not complete yet; the endpoint is there for when it is.</p></div>
       <nav class="pager" data-docs-pager></nav>
