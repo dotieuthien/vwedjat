@@ -222,7 +222,7 @@ static void test_speech_service(std::vector<ServedModel> & models, const std::st
 
     body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "lan"}}).dump());
     const auto own = service.build_generate_request(body);
-    CHECK(!own.request.speaker && own.request.params.at("voice") == "lan");
+    CHECK(!own.request.speaker && own.request.text("voice") == "lan");
 
     service.delete_voice("Mai");
     body = CreateSpeechRequest::from_json(json({{"model", "cloner"}, {"input", "abc"}, {"voice", "mai"}}).dump());
@@ -419,7 +419,7 @@ int main() {
         CHECK(s.speak({{"input", "a"}, {"voice", "LAN"}})->status == 200);
         {
             std::lock_guard<std::mutex> lock(g_mu);
-            CHECK(g_params.at("voice") == "lan"); // as the model spells it
+            CHECK(text_param(g_params, "voice") == "lan"); // as the model spells it
         }
 
         // the name again: replaced, and the client is told

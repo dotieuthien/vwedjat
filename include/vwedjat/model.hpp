@@ -51,6 +51,12 @@ struct VoiceCloning {
     bool speech_reference_text_excludes_instructions = false; // takes that text or Instructions, not both
 };
 
+// A parameter that only this model has: a field of the request, next to those of the API.
+struct ModelParameter {
+    std::string name; // "num_steps"
+    ParamType   type;
+};
+
 // What a client may ask of a model that serves speech. The server refuses the rest before
 // the request enters the pipeline, so a model lists only what its runners read.
 struct SpeechSupport {
@@ -64,6 +70,9 @@ struct SpeechSupport {
     std::vector<std::string> languages = {};
     // speaks with the voice of a recording: BatchItem::speaker
     std::optional<VoiceCloning> voice_cloning = std::nullopt;
+    // Its own, beside `parameters`. The server checks their type. A name the API has already
+    // (SpeechParameter, "input", ...) is refused when the model is loaded.
+    std::vector<ModelParameter> model_parameters = {};
 };
 
 // Every model implements this. Implementations live in src/models/<name>/:

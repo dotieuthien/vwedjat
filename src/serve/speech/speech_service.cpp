@@ -56,6 +56,14 @@ bool contains(const std::vector<SpeechParameter> & list, const std::string & nam
     return std::any_of(list.begin(), list.end(), [&](SpeechParameter p) { return name == to_string(p); });
 }
 
+ProtocolError unsupported(const std::string & name, const SpeechSupport & support, const std::string & field) {
+    std::vector<std::string> takes;
+    for (const SpeechParameter p : support.parameters) takes.push_back(to_string(p));
+    for (const ModelParameter & p : support.model_parameters) takes.push_back(p.name);
+    return ProtocolError(name + " does not support '" + field + "'" + (takes.empty() ? "" : "; it takes " + joined(takes)),
+                         field.c_str(), "unsupported_parameter");
+}
+
 // The parameters for the model, but the voice, the language as the model spells it.
 RequestParams supported_params(const std::string & name, const SpeechSupport & support, const CreateSpeechRequest & body) {
     RequestParams params;
@@ -66,10 +74,13 @@ RequestParams supported_params(const std::string & name, const SpeechSupport & s
         }
         // the normal pace, which clients send as a default, is what a model without the parameter has
         if (param.first == to_string(SpeechParameter::Speed) && number_param(body.params, SpeechParameter::Speed, 0) == 1.0) continue;
-        std::vector<std::string> takes;
-        for (const SpeechParameter p : support.parameters) takes.push_back(to_string(p));
-        throw ProtocolError(name + " does not support '" + param.first + "'" + (takes.empty() ? "" : "; it takes " + joined(takes)),
-                            param.first.c_str(), "unsupported_parameter");
+        throw unsupported(name, support, param.first);
+    }
+    for (const auto & [field, value] : body.model_params) {
+        const auto own = std::find_if(support.model_parameters.begin(), support.model_parameters.end(),
+                                      [&, &wanted = field](const ModelParameter & p) { return p.name == wanted; });
+        if (own == support.model_parameters.end()) throw unsupported(name, support, field);
+        params[field] = to_param(field, own->type, value);
     }
     if (!body.language.empty()) {
         if (support.languages.empty()) {
@@ -129,6 +140,11 @@ void check_speech_support(const std::string & name, const SpeechSupport & suppor
     for (const SpeechParameter p : support.parameters) {
         if (p == SpeechParameter::Voice)    wrong("list the voices in `voices`, not Voice in `parameters`");
         if (p == SpeechParameter::Language) wrong("list the languages in `languages`, not Language in `parameters`");
+    }
+    std::set<std::string> own;
+    for (const ModelParameter & p : support.model_parameters) {
+        if (p.name.empty() || !own.insert(p.name).second) wrong("the parameter '" + p.name + "' is empty or there twice");
+        if (is_speech_field(p.name)) wrong("'" + p.name + "' is a field of the API, not a parameter of the model's own");
     }
     if (support.voice_cloning && support.voice_cloning->speech_reference_required && !support.voices.empty()) {
         wrong("speech_reference_required is for a model without voices of its own; it has " + joined(support.voices));

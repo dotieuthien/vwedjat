@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vwedjat {
@@ -29,13 +30,21 @@ struct StagePayload {
     StagePayload take_front(int64_t n_units); // removes and returns the first n units
 };
 
-// Parameters of a request, by name (e.g. "voice", "language").
-using RequestParams = std::map<std::string, std::string>;
+// The value of a request's parameter, of the type it has in the API.
+using ParamValue = std::variant<bool, int64_t, double, std::string>;
 
-// The parameters of /v1/audio/speech that a model may take (SpeechSupport). A model reads
-// them with text(), number() and integer(), of OmniRequest and of BatchItem. The server
-// passes on any value of the type: which ones make sense is the model's to say
-// (Model::check_request).
+enum class ParamType { Boolean, Integer, Number, Text };
+
+// as JSON Schema names it: "boolean", "integer", "number", "string"
+const char * to_string(ParamType type);
+
+// Parameters of a request, by name (e.g. "voice", "language").
+using RequestParams = std::map<std::string, ParamValue>;
+
+// The parameters of /v1/audio/speech that a model may take (SpeechSupport), besides those of
+// its own (SpeechSupport::model_parameters). A model reads both with text(), number(),
+// integer() and boolean(), of OmniRequest and of BatchItem. The server passes on any value of
+// the type: which ones make sense is the model's to say (Model::check_request).
 enum class SpeechParameter {
     Voice,             // text: one of SpeechSupport::voices
     Language,          // text: one of SpeechSupport::languages
@@ -51,12 +60,23 @@ enum class SpeechParameter {
 
 // the name in the API and in RequestParams: "voice", "top_p"
 const char * to_string(SpeechParameter parameter);
+ParamType    type_of(SpeechParameter parameter);
+
+// Which parameter to read: one of the speech API, or one of the model's own by its name.
+struct ParamName {
+    ParamName(SpeechParameter parameter) : name(to_string(parameter)) {}
+    ParamName(const char * name) : name(name) {}
+    ParamName(std::string name) : name(std::move(name)) {}
+
+    std::string name;
+};
 
 // A parameter in `params`, or `otherwise` when it is not there. Reading one as what it is
-// not (a temperature as an integer) throws std::logic_error.
-std::string text_param(const RequestParams & params, SpeechParameter parameter, const std::string & otherwise = "");
-double      number_param(const RequestParams & params, SpeechParameter parameter, double otherwise);
-int64_t     integer_param(const RequestParams & params, SpeechParameter parameter, int64_t otherwise);
+// not (a temperature as an integer) throws std::logic_error; an integer is a number too.
+std::string text_param(const RequestParams & params, const ParamName & parameter, const std::string & otherwise = "");
+double      number_param(const RequestParams & params, const ParamName & parameter, double otherwise);
+int64_t     integer_param(const RequestParams & params, const ParamName & parameter, int64_t otherwise);
+bool        boolean_param(const RequestParams & params, const ParamName & parameter, bool otherwise);
 
 // A recording of the speaker a request is to sound like (voice cloning).
 struct SpeakerReference {
@@ -78,10 +98,11 @@ struct OmniRequest {
     // the voice to speak with (BatchItem::speaker); null: a voice of the model's own
     std::shared_ptr<const SpeakerReference> speaker;
 
-    // the parameters of the speech API, as BatchItem has them
-    std::string text(SpeechParameter parameter, const std::string & otherwise = "") const { return text_param(params, parameter, otherwise); }
-    double      number(SpeechParameter parameter, double otherwise) const { return number_param(params, parameter, otherwise); }
-    int64_t     integer(SpeechParameter parameter, int64_t otherwise) const { return integer_param(params, parameter, otherwise); }
+    // a parameter, as BatchItem has it
+    std::string text(const ParamName & parameter, const std::string & otherwise = "") const { return text_param(params, parameter, otherwise); }
+    double      number(const ParamName & parameter, double otherwise) const { return number_param(params, parameter, otherwise); }
+    int64_t     integer(const ParamName & parameter, int64_t otherwise) const { return integer_param(params, parameter, otherwise); }
+    bool        boolean(const ParamName & parameter, bool otherwise) const { return boolean_param(params, parameter, otherwise); }
 };
 
 // A request the model cannot serve as it is, for the client to correct (HTTP 400). A model

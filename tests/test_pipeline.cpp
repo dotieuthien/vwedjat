@@ -46,7 +46,8 @@ struct FakePreprocessing : ModelRunner {
 };
 
 // prefill emits nothing; each decode step emits 1 speech token; stops after 5, or after
-// as many as the request's "steps". Refuses the request at the step "refuse_at".
+// as many as the request's "steps". Refuses the request at the step "refuse_at". One with
+// "until_refusal" goes on, silent, until another was refused: the two share that batch.
 std::atomic<size_t> g_refused_among{0}; // requests in the batch of the last refusal
 
 struct FakeTtsEngine : ModelRunner {
@@ -55,9 +56,8 @@ struct FakeTtsEngine : ModelRunner {
         for (size_t i = 0; i < batch.items.size(); ++i) {
             const auto & item = batch.items[i];
             CHECK(item.params);
-            const std::string * steps = item.param("steps");
-            const std::string * refuse_at = item.param("refuse_at"); // 0: the prefill
-            if (refuse_at && std::stoi(*refuse_at) == (item.phase == Phase::Prefill ? 0 : item.pos + 1)) {
+            // "refuse_at" 0: the prefill
+            if (item.has("refuse_at") && item.integer("refuse_at", 0) == (item.phase == Phase::Prefill ? 0 : item.pos + 1)) {
                 g_refused_among = batch.items.size();
                 out.push_back({item.id});
                 out.back().error = BadRequest("input", "'input' is too long");
@@ -67,9 +67,10 @@ struct FakeTtsEngine : ModelRunner {
                 CHECK(int64_t(inputs[i].tokens.size()) == item.n_units);
                 out.push_back({item.id, {}, false});
             } else {
+                const int64_t steps = item.integer("steps", 5);
                 StagePayload speech;
-                speech.tokens = {int32_t(item.pos)};
-                out.push_back({item.id, speech, item.pos + 1 == (steps ? std::stoi(*steps) : 5)});
+                if (item.pos < steps) speech.tokens = {int32_t(item.pos)};
+                out.push_back({item.id, speech, item.pos + 1 >= steps && (g_refused_among > 0 || !item.boolean("until_refusal", false))});
             }
         }
         return out;
@@ -85,9 +86,8 @@ struct FakeVocoder : ModelRunner {
         std::vector<ModelRunnerOutput> out;
         for (size_t i = 0; i < batch.items.size(); ++i) {
             CHECK(batch.items[i].params);
-            const std::string * voice = batch.items[i].param("voice");
             StagePayload audio;
-            audio.pcm.assign(inputs[i].tokens.size() * 10, voice && *voice == "loud" ? 1.0f : 0.5f);
+            audio.pcm.assign(inputs[i].tokens.size() * 10, batch.items[i].text(SpeechParameter::Voice) == "loud" ? 1.0f : 0.5f);
             out.push_back({batch.items[i].id, audio, false});
         }
         return out;
@@ -117,8 +117,7 @@ struct FakeTts : Model {
     std::string  describe() const override { return ""; }
     ModelCapabilities capabilities() const override { return {false, false, true}; }
     void check_request(const OmniRequest & request) const override {
-        const auto steps = request.params.find("steps");
-        if (steps != request.params.end() && steps->second == "0") throw BadRequest("steps", "'steps' must be from 1");
+        if (request.integer("steps", 5) < 1) throw BadRequest("steps", "'steps' must be from 1");
     }
     PipelineConfig pipeline_config() const override {
         SchedulerParams tts, voc;
@@ -162,9 +161,8 @@ struct FakeAsrRunner : ModelRunner {
                 continue;
             }
             CHECK(!inputs[i].pcm.empty());
-            const std::string * letters = batch.items[i].param("case"); // the request's: "upper"
             StagePayload text;
-            text.text = std::string(1, char((letters && *letters == "upper" ? 'A' : 'a') + batch.items[i].pos / 4));
+            text.text = std::string(1, char((batch.items[i].boolean("upper", false) ? 'A' : 'a') + batch.items[i].pos / 4));
             out.push_back({batch.items[i].id, text, false});
         }
         return out;
@@ -415,8 +413,8 @@ int main() {
         runner.start();
         Client client(runner);
 
-        struct Case { const char * steps, * voice; size_t samples; float value; };
-        const Case cases[] = {{"3", "loud", 30, 1.0f}, {nullptr, nullptr, 50, 0.5f}, {"7", nullptr, 70, 0.5f}, {nullptr, "loud", 50, 1.0f}};
+        struct Case { int steps; const char * voice; size_t samples; float value; };
+        const Case cases[] = {{3, "loud", 30, 1.0f}, {0, nullptr, 50, 0.5f}, {7, nullptr, 70, 0.5f}, {0, "loud", 50, 1.0f}};
         std::vector<std::string> ids;
         for (const Case & c : cases) {
             OmniRequest request;
@@ -461,27 +459,27 @@ int main() {
 
     // A runner refuses one request, in its prefill or later: that one ends with the reason and
     // the field, those of the same batch go on, and its slots are free again.
-    for (const char * refuse_at : {"0", "2"}) {
+    for (const int refuse_at : {0, 2}) {
         FakeTts model;
         model.slots = 2;
         PipelineRunner runner(model);
         Client client(runner);
-        const auto submit = [&](const char * at) {
+        const auto submit = [&](const char * name, ParamValue value) {
             OmniRequest request;
-            request.inputs.text = "abcd";
-            if (at) request.params["refuse_at"] = at;
+            request.inputs.text  = "abcd";
+            request.params[name] = std::move(value);
             return client.submit(request);
         };
         g_refused_among = 0;
-        const std::string refused = submit(refuse_at), other = submit(nullptr); // before the start: in one batch
         runner.start();
+        const std::string other = submit("until_refusal", true), refused = submit("refuse_at", refuse_at);
         StreamItem item = client.recv(refused);
         while (!item.done) item = client.recv(refused);
         CHECK(item.error == "'input' is too long" && item.error_kind == ErrorKind::BadRequest && item.error_param == "input");
         CHECK(collect(client, other).pcm.size() == 50);
         CHECK(g_refused_among == 2);
         for (int i = 0; i < 3; ++i) {
-            const std::string again = submit(refuse_at);
+            const std::string again = submit("refuse_at", refuse_at);
             while (!client.recv(again).done) {}
         }
         CHECK(speech(client, "abcd").size() == 50);
@@ -495,7 +493,7 @@ int main() {
         Client client(runner);
         OmniRequest request;
         request.inputs.text     = "abcd";
-        request.params["steps"] = "0";
+        request.params["steps"] = 0;
         for (const bool session : {false, true}) {
             std::string param;
             try {
@@ -506,7 +504,7 @@ int main() {
             }
             CHECK(param == "steps");
         }
-        request.params["steps"] = "1";
+        request.params["steps"] = 1;
         CHECK(collect(client, client.submit(request)).pcm.size() == 10);
     }
 
@@ -541,7 +539,7 @@ int main() {
 
         // a session's parameters are those it was opened with
         OmniRequest upper;
-        upper.params["case"] = "upper";
+        upper.params["upper"] = true;
         const std::string c = client.open_session(upper);
         client.append_session(c, pcm(4));
         client.append_session(c, pcm(4));

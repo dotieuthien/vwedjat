@@ -85,18 +85,15 @@ struct BatchItem {
     // as `params` is; null when there is none
     const SpeakerReference * speaker = nullptr;
 
-    // the request's parameter `key`; null when the request does not give it
-    const std::string * param(const std::string & key) const {
-        if (!params) return nullptr;
-        const auto it = params->find(key);
-        return it == params->end() ? nullptr : &it->second;
-    }
+    // whether the request gives the parameter, for a model whose default is not one value
+    bool has(const ParamName & parameter) const;
 
-    // A parameter of the speech API, or `otherwise` when the request does not give it
-    // (text_param(), number_param(), integer_param()).
-    std::string text(SpeechParameter parameter, const std::string & otherwise = "") const;
-    double      number(SpeechParameter parameter, double otherwise) const;
-    int64_t     integer(SpeechParameter parameter, int64_t otherwise) const;
+    // A parameter, or `otherwise` when the request does not give it (text_param(),
+    // number_param(), integer_param(), boolean_param()).
+    std::string text(const ParamName & parameter, const std::string & otherwise = "") const;
+    double      number(const ParamName & parameter, double otherwise) const;
+    int64_t     integer(const ParamName & parameter, int64_t otherwise) const;
+    bool        boolean(const ParamName & parameter, bool otherwise) const;
 };
 
 struct ScheduleBatch {

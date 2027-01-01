@@ -16,6 +16,7 @@
 #include <cmath>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using nlohmann::json;
@@ -45,7 +46,8 @@ static std::string logic_error(F && f) {
 
 // what a runner reads of a request
 static void test_typed_parameters() {
-    const RequestParams params{{"voice", "lan"}, {"seed", "9223372036854775807"}, {"temperature", "1e-05"}, {"top_k", "20"}, {"speed", "1.5"}};
+    const RequestParams params{{"voice", "lan"}, {"seed", 9223372036854775807}, {"temperature", 1e-5}, {"top_k", 20}, {"speed", 1.5},
+                               {"num_steps", 32}, {"trim", true}}; // and two of the model's own
     BatchItem item{};
     CHECK(item.integer(SpeechParameter::Seed, 7) == 7 && item.text(SpeechParameter::Voice).empty()); // no request
     item.params = &params;
@@ -55,6 +57,10 @@ static void test_typed_parameters() {
     CHECK(item.number(SpeechParameter::TopK, 0) == 20.0);
     CHECK(logic_error([&] { item.integer(SpeechParameter::Speed, 1); }).find("speed is '1.5'") != std::string::npos);
     CHECK(!logic_error([&] { item.number(SpeechParameter::Voice, 1); }).empty());
+    CHECK(item.integer("num_steps", 10) == 32 && item.boolean("trim", false) && item.boolean("denoise", true) && item.number("cfg_scale", 3.5) == 3.5);
+    CHECK(item.has("trim") && !item.has("denoise") && item.has(SpeechParameter::TopK) && !item.has(SpeechParameter::TopP));
+    CHECK(logic_error([&] { item.text("trim"); }).find("trim is 'true', read as string") != std::string::npos);
+    CHECK(!logic_error([&] { item.integer("trim", 1); }).empty() && !logic_error([&] { item.boolean("num_steps", true); }).empty());
 
     OmniRequest request; // what Model::check_request reads: the same
     CHECK(request.integer(SpeechParameter::TopK, 5) == 5);
@@ -62,6 +68,7 @@ static void test_typed_parameters() {
     CHECK(request.text(SpeechParameter::Voice) == "lan" && request.integer(SpeechParameter::TopK, 5) == 20);
     CHECK(request.number(SpeechParameter::Speed, 1) == 1.5);
     CHECK(!logic_error([&] { request.integer(SpeechParameter::Speed, 1); }).empty());
+    CHECK(request.integer("num_steps", 10) == 32 && request.boolean("trim", false));
 }
 
 // contradictions in what a model declares are found when it is loaded
@@ -74,6 +81,20 @@ static void test_check_speech_support() {
     CHECK(!logic_error([] { check_speech_support("m", {{"lan", "Lan"}}); }).empty());
     CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Voice}}); }).empty());
     CHECK(!logic_error([] { check_speech_support("m", {{}, {SpeechParameter::Language}}); }).empty());
+
+    // a parameter of the model's own has a name of its own
+    const auto own = [](std::vector<ModelParameter> parameters) {
+        SpeechSupport support;
+        support.model_parameters = std::move(parameters);
+        return logic_error([&] { check_speech_support("m", support); });
+    };
+    CHECK(own({{"num_steps", ParamType::Integer}, {"cfg_scale", ParamType::Number}}).empty());
+    CHECK(!own({{"", ParamType::Integer}}).empty());
+    CHECK(own({{"a", ParamType::Integer}, {"a", ParamType::Number}}).find("there twice") != std::string::npos);
+    for (const char * field : {"model", "input", "voice", "response_format", "stream", "stream_format", "sample_rate", "language", "ref_audio",
+                               "ref_text", "instructions", "seed", "temperature", "top_p", "top_k", "repetition_penalty", "max_new_tokens", "speed"}) {
+        CHECK(own({{field, ParamType::Text}}).find("a field of the API") != std::string::npos);
+    }
 }
 
 // the rules of the model "strict", which the server does not know
@@ -83,6 +104,7 @@ static void strict_check(const OmniRequest & request) {
     if (request.number(SpeechParameter::Temperature, 1) == 0 && request.number(SpeechParameter::TopP, 1) != 1) {
         throw BadRequest("", "a 'temperature' of 0 leaves nothing for 'top_p'");
     }
+    if (request.integer("num_steps", 1) < 1) throw BadRequest("num_steps", "'num_steps' must be from 1");
 }
 
 int main() {
@@ -94,7 +116,9 @@ int main() {
     models.push_back(serve_speller("voiced", {{"lan", "minh"}, {SpeechParameter::Seed, SpeechParameter::Temperature, SpeechParameter::TopP,
                                                                  SpeechParameter::TopK, SpeechParameter::Speed, SpeechParameter::Instructions},
                                              {"vi", "en-US"}}));
-    models.push_back(serve_speller("strict", {{}, {SpeechParameter::Temperature, SpeechParameter::TopP, SpeechParameter::TopK}}, strict_check));
+    SpeechSupport strict{{}, {SpeechParameter::Temperature, SpeechParameter::TopP, SpeechParameter::TopK}};
+    strict.model_parameters = {{"num_steps", ParamType::Integer}, {"cfg_scale", ParamType::Number}, {"trim", ParamType::Boolean}, {"caption", ParamType::Text}};
+    models.push_back(serve_speller("strict", strict, strict_check));
 
     httplib::Server app;
     create_app(app, models);
@@ -194,14 +218,14 @@ int main() {
     }
     // its own rules, before a runner sees the request
     CHECK(speak({{"model", "strict"}, {"input", "a"}, {"top_k", 6561}})->status == 200);
-    CHECK(params() == (RequestParams{{"top_k", "6561"}}));
+    CHECK(params() == (RequestParams{{"top_k", 6561}}));
     CHECK(refused({{"model", "strict"}, {"input", "b"}, {"top_k", 6562}}, "invalid_request", "top_k") == "'top_k' must be from 1 to 6561");
     refused({{"model", "strict"}, {"input", "b"}, {"top_k", -1}, {"stream", true}}, "invalid_request", "top_k");
     {
         const auto r = speak({{"model", "strict"}, {"input", "b"}, {"temperature", 0}, {"top_p", 0.5}}); // no one field at fault
         CHECK(r && r->status == 400 && json::parse(r->body).at("error").at("param").is_null());
     }
-    CHECK(params() == (RequestParams{{"top_k", "6561"}}));
+    CHECK(params() == (RequestParams{{"top_k", 6561}}));
     {
         // also when the server is full: a 503 would have the client send it again
         models[2].admission = Admission::create(1, 0);
@@ -211,9 +235,30 @@ int main() {
         CHECK(r && r->status == 503);
     }
 
+    // The model's own parameters: of the type it gives them, next to the others. It alone has them.
+    {
+        models[2].admission = nullptr;
+        const auto strict_speak = [&](json more) {
+            more.update({{"model", "strict"}, {"input", "a"}});
+            return more;
+        };
+        CHECK(speak(strict_speak({{"num_steps", 32}, {"cfg_scale", 3}, {"trim", false}, {"caption", "calm"}, {"top_k", 5}}))->status == 200);
+        CHECK(params() == (RequestParams{{"num_steps", 32}, {"cfg_scale", 3.0}, {"trim", false}, {"caption", "calm"}, {"top_k", 5}}));
+        CHECK(speak(strict_speak({{"num_steps", nullptr}}))->status == 200 && params().empty()); // as if absent
+        CHECK(refused(strict_speak({{"num_steps", 2.5}}), "invalid_request", "num_steps") == "'num_steps' must be an integer of 64 bits");
+        refused(strict_speak({{"num_steps", "32"}}), "invalid_request", "num_steps");
+        refused(strict_speak({{"num_steps", true}}), "invalid_request", "num_steps");
+        refused(strict_speak({{"cfg_scale", "high"}}), "invalid_request", "cfg_scale");
+        CHECK(refused(strict_speak({{"trim", 1}}), "invalid_request", "trim") == "'trim' must be a boolean");
+        refused(strict_speak({{"caption", json::array({"calm"})}}), "invalid_request", "caption");
+        CHECK(refused(strict_speak({{"num_steps", 0}}), "invalid_request", "num_steps") == "'num_steps' must be from 1"); // its check_request()
+        CHECK(refused(strict_speak({{"num_step", 1}}), "unsupported_parameter", "num_step").find("top_k, num_steps, cfg_scale") != std::string::npos);
+        refused({{"model", "voiced"}, {"input", "a"}, {"num_steps", 32}}, "unsupported_parameter", "num_steps");
+    }
+
     // the voice and the sampling fields reach the runner
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", "minh"}, {"seed", 9223372036854775807}, {"temperature", 0.7}, {"top_k", 20}})->status == 200);
-    CHECK(params() == (RequestParams{{"voice", "minh"}, {"seed", "9223372036854775807"}, {"temperature", "0.7"}, {"top_k", "20"}}));
+    CHECK(params() == (RequestParams{{"voice", "minh"}, {"seed", 9223372036854775807}, {"temperature", 0.7}, {"top_k", 20}}));
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", {{"id", "lan"}}}})->status == 200);
     CHECK(params() == (RequestParams{{"voice", "lan"}}));
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"voice", "default"}})->status == 200);
@@ -237,9 +282,9 @@ int main() {
 
     // speed, instructions and language, for a model that lists them
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1.5}, {"instructions", "whisper"}, {"language", "vi-VN"}})->status == 200);
-    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", "1.5"}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", 1.5}, {"instructions", "whisper"}, {"language", "vi"}})); // as the model names it
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"speed", 1}, {"language", "EN-us"}})->status == 200);
-    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", "1"}, {"language", "en-US"}})); // told that it was asked for
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"speed", 1.0}, {"language", "en-US"}})); // told that it was asked for
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "en"}}, "invalid_request", "language"); // of which region?
     refused({{"model", "voiced"}, {"input", "a"}, {"language", "fr"}}, "invalid_request", "language");
     refused({{"model", "plain"}, {"input", "a"}, {"language", "vi"}}, "unsupported_parameter", "language");
@@ -278,7 +323,7 @@ int main() {
     refused({{"model", "voiced"}, {"input", "a"}, {"temperature", "hot"}}, "invalid_request", "temperature");
     refused({{"model", "voiced"}, {"input", "a"}, {"top_k", 2.5}}, "invalid_request", "top_k");
     CHECK(speak({{"model", "voiced"}, {"input", "a"}, {"seed", -1}, {"temperature", 2.5}, {"top_p", 0}, {"speed", 9}})->status == 200);
-    CHECK(params() == (RequestParams{{"voice", "lan"}, {"seed", "-1"}, {"temperature", "2.5"}, {"top_p", "0"}, {"speed", "9"}}));
+    CHECK(params() == (RequestParams{{"voice", "lan"}, {"seed", -1}, {"temperature", 2.5}, {"top_p", 0.0}, {"speed", 9.0}}));
     refused({{"input", "a"}, {"response_format", "flac"}}, "invalid_request", "response_format");
     refused({{"input", "a"}, {"stream_format", "json"}}, "invalid_request", "stream_format");
     refused({{"input", ""}}, "invalid_request", "input");
@@ -299,8 +344,15 @@ int main() {
         const json info = json::parse(cli.Get("/model_info")->body).at("models");
         CHECK(info.at(1).at("speech") == json({{"voices", {"lan", "minh"}}, {"default_voice", "lan"},
                                                {"parameters", {"seed", "temperature", "top_p", "top_k", "speed", "instructions"}},
+                                               {"model_parameters", json::array()},
                                                {"languages", {"vi", "en-US"}}, {"voice_cloning", false}, {"speech_reference_required", false},
                                                {"speech_reference_text_required", false}, {"speech_reference_text_excludes_instructions", false}}));
+        CHECK(info.at(2).at("speech").at("model_parameters") ==
+              json::array({{{"name", "num_steps"}, {"type", "integer"}}, {{"name", "cfg_scale"}, {"type", "number"}},
+                           {{"name", "trim"}, {"type", "boolean"}}, {{"name", "caption"}, {"type", "string"}}}));
+        const json fields = json::parse(cli.Get("/openapi.json")->body)
+                                .at("paths").at("/v1/audio/speech").at("post").at("requestBody").at("content").at("application/json").at("schema").at("properties");
+        CHECK(fields.at("num_steps") == json({{"type", "integer"}, {"description", "Only for strict"}}) && fields.at("top_k").at("type") == "integer");
     }
 
     app.stop();

@@ -64,7 +64,8 @@ Terms:
   a `StagePayload` (PCM, tokens, text, or features: frames a model passes between two of
   its own stages), which becomes the next stage's input. Its parameters
   (`OmniRequest::params`: a voice, a language) go with it to every stage: a runner reads
-  them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`).
+  them from the items of its batches (`BatchItem::text()`, `number()`, `integer()`, `boolean()`),
+  each of the type it has in the API.
 - **Refusals:** the server checks that a request is well formed and that the model takes its
   fields (`speech_support()`); whether the values make sense is the model's to say. Each rule is
   in one place, by what it needs to know. What the request alone tells (a parameter out of range,
@@ -299,7 +300,9 @@ The `streaming` / `offline` part tells which kind of scheduling the model needs.
        and whose `capabilities()` says which endpoints it serves (`realtime` only for a model
        that decodes audio as it comes). A TTS model lists its voices, the
        parameters its runners read and its languages in `speech_support()`: the server refuses any
-       other, and passes on the default voice when a request names none. Voices and languages that
+       other, and passes on the default voice when a request names none. A parameter that only this
+       model has goes in `model_parameters`, with its type: `{"num_steps", ParamType::Integer}` is a
+       field of the request like the others, and a runner reads it by name, `item.integer("num_steps", 32)`. Voices and languages that
        depend on the checkpoint are read from it with the hparams, not written in the code. One with `voice_cloning`
        reads the speaker's recording from `BatchItem::speaker` and encodes it through a
        `ReferenceEncodeService` of its runner (`core/reference_encoder.hpp`), which does each

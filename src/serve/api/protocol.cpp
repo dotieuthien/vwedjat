@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <utility>
 
 namespace vwedjat::serve {
 
@@ -16,34 +17,11 @@ using nlohmann::json;
 
 namespace {
 
-// The numbers a client may set, when the model lists them (SpeechSupport::parameters). Their
-// range is the model's to check (Model::check_request).
-struct NumberField {
-    SpeechParameter parameter;
-    bool            integer;
+// the fields that are parameters of the model; "voice" and "language" are found by the SpeechService
+const SpeechParameter kParameterFields[] = {
+    SpeechParameter::Seed,              SpeechParameter::Temperature,  SpeechParameter::TopP,  SpeechParameter::TopK,
+    SpeechParameter::RepetitionPenalty, SpeechParameter::MaxNewTokens, SpeechParameter::Speed, SpeechParameter::Instructions,
 };
-
-const NumberField kNumberFields[] = {
-    {SpeechParameter::Seed,              true},
-    {SpeechParameter::Temperature,       false},
-    {SpeechParameter::TopP,              false},
-    {SpeechParameter::TopK,              true},
-    {SpeechParameter::RepetitionPenalty, false},
-    {SpeechParameter::MaxNewTokens,      true},
-    {SpeechParameter::Speed,             false},
-};
-
-// The value as OmniRequest::params holds it. Throws ProtocolError.
-std::string to_param(const NumberField & f, const json & value) {
-    const char * name = to_string(f.parameter);
-    if (!f.integer) {
-        if (!value.is_number()) throw ProtocolError(std::string("'") + name + "' must be a number", name);
-    } else if (!value.is_number_integer() ||
-               (value.is_number_unsigned() && value.get<uint64_t>() > uint64_t(std::numeric_limits<int64_t>::max()))) {
-        throw ProtocolError(std::string("'") + name + "' must be an integer of 64 bits", name);
-    }
-    return value.dump();
-}
 
 bool contains(const std::vector<std::string> & list, const std::string & value) {
     return std::find(list.begin(), list.end(), value) != list.end();
@@ -59,7 +37,70 @@ json default_voice(const SpeechSupport & support) {
     return support.voices.empty() ? "default" : support.voices.front();
 }
 
+std::string text(const json & value, const char * field) {
+    return std::get<std::string>(to_param(field, ParamType::Text, value));
+}
+
+// What each field of the request does, but those of kParameterFields.
+using ReadField = void (*)(CreateSpeechRequest & req, const json & value);
+const std::map<std::string, ReadField> kFields = {
+    {"model",           [](CreateSpeechRequest & req, const json & value) { req.model = text(value, "model"); }},
+    {"input",           [](CreateSpeechRequest & req, const json & value) { req.input = text(value, "input"); }},
+    {"response_format", [](CreateSpeechRequest & req, const json & value) { req.response_format = text(value, "response_format"); }},
+    {"language",        [](CreateSpeechRequest & req, const json & value) { req.language = text(value, "language"); }},
+    {"ref_audio",       [](CreateSpeechRequest & req, const json & value) { req.ref_audio = text(value, "ref_audio"); }},
+    {"ref_text",        [](CreateSpeechRequest & req, const json & value) { req.ref_text = text(value, "ref_text"); }},
+    {"stream",          [](CreateSpeechRequest & req, const json & value) { req.stream = std::get<bool>(to_param("stream", ParamType::Boolean, value)); }},
+    {"stream_format",   [](CreateSpeechRequest & req, const json & value) {
+        const std::string format = text(value, "stream_format");
+        if (format != "audio" && format != "sse") {
+            throw ProtocolError("stream_format must be audio or sse", "stream_format");
+        }
+        req.sse = format == "sse";
+    }},
+    {"voice",           [](CreateSpeechRequest & req, const json & value) {
+        const bool object = value.is_object() && value.size() == 1 && value.contains("id") && value["id"].is_string();
+        if (!object && !value.is_string()) throw ProtocolError("'voice' must be a string or {\"id\": string}", "voice");
+        req.voice = (object ? value["id"] : value).get<std::string>();
+    }},
+    {"sample_rate",     [](CreateSpeechRequest & req, const json & value) {
+        if (!value.is_number_integer() || value.get<double>() < 1 || value.get<double>() > 1e6) {
+            throw ProtocolError("'sample_rate' must be a rate in Hz", "sample_rate");
+        }
+        req.sample_rate = value.get<int>();
+    }},
+};
+
+const SpeechParameter * find_parameter_field(const std::string & name) {
+    const auto * found = std::find_if(std::begin(kParameterFields), std::end(kParameterFields),
+                                      [&](SpeechParameter p) { return name == to_string(p); });
+    return found == std::end(kParameterFields) ? nullptr : found;
+}
+
 } // namespace
+
+ParamValue to_param(const std::string & name, ParamType type, const json & value) {
+    switch (type) {
+        case ParamType::Boolean:
+            if (value.is_boolean()) return value.get<bool>();
+            break;
+        case ParamType::Integer:
+            if (value.is_number_integer() &&
+                !(value.is_number_unsigned() && value.get<uint64_t>() > uint64_t(std::numeric_limits<int64_t>::max()))) return value.get<int64_t>();
+            throw ProtocolError("'" + name + "' must be an integer of 64 bits", name.c_str());
+        case ParamType::Number:
+            if (value.is_number()) return value.get<double>();
+            break;
+        case ParamType::Text:
+            if (value.is_string()) return value.get<std::string>();
+            break;
+    }
+    throw ProtocolError("'" + name + "' must be a " + to_string(type), name.c_str());
+}
+
+bool is_speech_field(const std::string & name) {
+    return kFields.count(name) > 0 || find_parameter_field(name);
+}
 
 CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     json j;
@@ -73,50 +114,16 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     }
 
     CreateSpeechRequest req;
-    auto text = [](const std::string & key, const json & value) {
-        if (!value.is_string()) throw ProtocolError("'" + key + "' must be a string", key.c_str());
-        return value.get<std::string>();
-    };
-    std::string stream_format = "audio";
     for (const auto & [key, value] : j.items()) {
         if (value.is_null()) continue; // as if absent
-        if (key == "model") {
-            req.model = text(key, value);
-        } else if (key == "input") {
-            req.input = text(key, value);
-        } else if (key == "voice") {
-            const bool object = value.is_object() && value.size() == 1 && value.contains("id") && value["id"].is_string();
-            if (!object && !value.is_string()) throw ProtocolError("'voice' must be a string or {\"id\": string}", "voice");
-            req.voice = (object ? value["id"] : value).get<std::string>();
-        } else if (key == "response_format") {
-            req.response_format = text(key, value);
-        } else if (key == "stream") {
-            if (!value.is_boolean()) throw ProtocolError("'stream' must be a boolean", "stream");
-            req.stream = value.get<bool>();
-        } else if (key == "stream_format") {
-            stream_format = text(key, value);
-        } else if (key == "sample_rate") {
-            if (!value.is_number_integer() || value.get<double>() < 1 || value.get<double>() > 1e6) {
-                throw ProtocolError("'sample_rate' must be a rate in Hz", "sample_rate");
-            }
-            req.sample_rate = value.get<int>();
-        } else if (key == "language") {
-            req.language = text(key, value);
-        } else if (key == "instructions") {
-            const std::string instructions = text(key, value);
-            if (!instructions.empty()) req.params[key] = instructions;
-        } else if (key == "ref_audio") {
-            req.ref_audio = text(key, value);
-        } else if (key == "ref_text") {
-            req.ref_text = text(key, value);
+        const auto field = kFields.find(key);
+        if (field != kFields.end()) {
+            field->second(req, value);
+        } else if (const SpeechParameter * parameter = find_parameter_field(key)) {
+            ParamValue param = to_param(key, type_of(*parameter), value);
+            if (param != ParamValue(std::string())) req.params[key] = std::move(param); // empty instructions are none
         } else {
-            const auto * field = std::find_if(std::begin(kNumberFields), std::end(kNumberFields),
-                                              [&, &name = key](const NumberField & f) { return name == to_string(f.parameter); });
-            if (field != std::end(kNumberFields)) {
-                req.params[key] = to_param(*field, value);
-            } else {
-                throw ProtocolError("this server does not support the field '" + key + "'", key.c_str(), "unsupported_parameter");
-            }
+            req.model_params[key] = value;
         }
     }
 
@@ -134,10 +141,6 @@ CreateSpeechRequest CreateSpeechRequest::from_json(const std::string & body) {
     if (!req.ref_audio.empty() && !req.voice.empty() && ascii_lower(req.voice) != "default") {
         throw ProtocolError("give 'voice' or 'ref_audio', not both", "voice");
     }
-    if (stream_format != "audio" && stream_format != "sse") {
-        throw ProtocolError("stream_format must be audio or sse", "stream_format");
-    }
-    req.sse = stream_format == "sse";
     if (req.sse) req.stream = true;
     return req;
 }
@@ -199,8 +202,10 @@ json model_info(const std::string & name, const Model & model, const PipelineCon
         const VoiceCloning  cloning = support.voice_cloning.value_or(VoiceCloning{});
         json parameters = json::array();
         for (const SpeechParameter parameter : support.parameters) parameters.push_back(to_string(parameter));
+        json model_parameters = json::array();
+        for (const ModelParameter & p : support.model_parameters) model_parameters.push_back({{"name", p.name}, {"type", to_string(p.type)}});
         info["speech"] = {{"voices", support.voices}, {"default_voice", default_voice(support)},
-                          {"parameters", parameters}, {"languages", support.languages},
+                          {"parameters", parameters}, {"model_parameters", model_parameters}, {"languages", support.languages},
                           {"voice_cloning", support.voice_cloning.has_value()},
                           {"speech_reference_required", cloning.speech_reference_required},
                           {"speech_reference_text_required", cloning.speech_reference_text_required},

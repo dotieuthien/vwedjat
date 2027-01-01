@@ -9,17 +9,30 @@
 namespace vwedjat {
 namespace {
 
+// for messages
+std::string shown(const ParamValue & value) {
+    std::ostringstream out;
+    out.imbue(std::locale::classic()); // "0.5" whatever the locale of the process
+    out << std::boolalpha;
+    std::visit([&](const auto & v) { out << v; }, value);
+    return out.str();
+}
+
+const ParamValue * find(const RequestParams & params, const ParamName & parameter) {
+    const auto found = params.find(parameter.name);
+    return found == params.end() ? nullptr : &found->second;
+}
+
+[[noreturn]] void wrong_type(const ParamName & parameter, const ParamValue & value, ParamType read_as) {
+    throw std::logic_error("parameter " + parameter.name + " is '" + shown(value) + "', read as " + to_string(read_as));
+}
+
 template <typename T>
-T read_as(const RequestParams & params, SpeechParameter parameter, T otherwise, const char * type) {
-    const auto found = params.find(to_string(parameter));
-    if (found == params.end()) return otherwise;
-    std::istringstream in(found->second);
-    in.imbue(std::locale::classic()); // "0.5" whatever the locale of the process
-    T out{};
-    if (!(in >> out) || in.peek() != std::istringstream::traits_type::eof()) {
-        throw std::logic_error(std::string("parameter ") + to_string(parameter) + " is '" + found->second + "', read as " + type);
-    }
-    return out;
+T read(const RequestParams & params, const ParamName & parameter, const T & otherwise, ParamType type) {
+    const ParamValue * value = find(params, parameter);
+    if (!value) return otherwise;
+    if (const T * v = std::get_if<T>(value)) return *v;
+    wrong_type(parameter, *value, type);
 }
 
 } // namespace
@@ -40,17 +53,48 @@ const char * to_string(SpeechParameter parameter) {
     return "?";
 }
 
-std::string text_param(const RequestParams & params, SpeechParameter parameter, const std::string & otherwise) {
-    const auto found = params.find(to_string(parameter));
-    return found == params.end() ? otherwise : found->second;
+ParamType type_of(SpeechParameter parameter) {
+    switch (parameter) {
+        case SpeechParameter::Voice:
+        case SpeechParameter::Language:
+        case SpeechParameter::Instructions:      return ParamType::Text;
+        case SpeechParameter::Seed:
+        case SpeechParameter::TopK:
+        case SpeechParameter::MaxNewTokens:      return ParamType::Integer;
+        case SpeechParameter::Temperature:
+        case SpeechParameter::TopP:
+        case SpeechParameter::RepetitionPenalty:
+        case SpeechParameter::Speed:             return ParamType::Number;
+    }
+    return ParamType::Text;
 }
 
-double number_param(const RequestParams & params, SpeechParameter parameter, double otherwise) {
-    return read_as(params, parameter, otherwise, "a number");
+const char * to_string(ParamType type) {
+    switch (type) {
+        case ParamType::Boolean: return "boolean";
+        case ParamType::Integer: return "integer";
+        case ParamType::Number:  return "number";
+        case ParamType::Text:    return "string";
+    }
+    return "?";
 }
 
-int64_t integer_param(const RequestParams & params, SpeechParameter parameter, int64_t otherwise) {
-    return read_as(params, parameter, otherwise, "an integer");
+std::string text_param(const RequestParams & params, const ParamName & parameter, const std::string & otherwise) {
+    return read<std::string>(params, parameter, otherwise, ParamType::Text);
+}
+
+double number_param(const RequestParams & params, const ParamName & parameter, double otherwise) {
+    const ParamValue * value = find(params, parameter);
+    if (value && std::holds_alternative<int64_t>(*value)) return double(std::get<int64_t>(*value));
+    return read<double>(params, parameter, otherwise, ParamType::Number);
+}
+
+int64_t integer_param(const RequestParams & params, const ParamName & parameter, int64_t otherwise) {
+    return read<int64_t>(params, parameter, otherwise, ParamType::Integer);
+}
+
+bool boolean_param(const RequestParams & params, const ParamName & parameter, bool otherwise) {
+    return read<bool>(params, parameter, otherwise, ParamType::Boolean);
 }
 
 void StagePayload::append(const StagePayload & other) {

@@ -60,9 +60,18 @@ struct CreateSpeechRequest {
     std::string ref_audio;                // the speaker to clone, a base64 data URL; empty: none
     std::string ref_text;                 // what it says
     RequestParams params;                 // the fields for SpeechSupport::parameters that are given
+    // Those the API does not have: of SpeechSupport::model_parameters, or no model's. Which, and
+    // their type, is known with the model (SpeechService).
+    std::map<std::string, nlohmann::json> model_params;
 
     static CreateSpeechRequest from_json(const std::string & body);
 };
+
+// The value of the field `name` as the engine takes it. Throws ProtocolError when it is not of the type.
+ParamValue to_param(const std::string & name, ParamType type, const nlohmann::json & value);
+
+// Whether CreateSpeechRequest has a field of this name, which a parameter of a model's own cannot take.
+bool is_speech_field(const std::string & name);
 
 // POST /v1/audio/transcriptions, multipart form
 struct SpeechToTextForm {

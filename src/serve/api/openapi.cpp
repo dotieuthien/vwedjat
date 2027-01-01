@@ -6,6 +6,10 @@
 #include "serve/api/protocol.hpp"
 #include "serve/audio/audio_encoder.hpp"
 
+#include <map>
+#include <string>
+#include <vector>
+
 namespace vwedjat::serve {
 
 using nlohmann::json;
@@ -36,6 +40,25 @@ json model_ids(const std::vector<ServedModel> & models, bool ModelCapabilities::
         if (m.model->capabilities().*capability) ids.push_back(m.name);
     }
     return ids;
+}
+
+// The parameters that only some models have (SpeechSupport::model_parameters), as properties of the request.
+json model_parameters(const std::vector<ServedModel> & models) {
+    std::map<std::string, std::map<std::string, std::string>> fields; // name -> type -> the models that have it
+    for (const auto & m : models) {
+        if (!m.model->capabilities().speech) continue;
+        for (const ModelParameter & p : m.model->speech_support().model_parameters) {
+            std::string & of = fields[p.name][to_string(p.type)];
+            of += (of.empty() ? "" : ", ") + m.name;
+        }
+    }
+    json properties = json::object();
+    for (const auto & [name, types] : fields) {
+        json any = json::array();
+        for (const auto & [type, of] : types) any.push_back({{"type", type}, {"description", "Only for " + of}});
+        properties[name] = any.size() == 1 ? any[0] : json::object({{"anyOf", any}});
+    }
+    return properties;
 }
 
 json get(const char * summary, const char * description, json response) {
@@ -117,6 +140,7 @@ json openapi_spec(const std::vector<ServedModel> & models, bool with_metrics) {
         }},
     };
     speech["responses"].update(error_responses());
+    speech["requestBody"]["content"]["application/json"]["schema"]["properties"].update(model_parameters(models));
 
     json voices = get("List voices", "The voices of a TTS model; the uploaded ones too, with their details in "
                       "uploaded_voices. default_voice is the one a request without a voice gets; null: the model needs one.",

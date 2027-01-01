@@ -104,16 +104,24 @@ const RequestParams & params_of(const BatchItem & item) {
 
 } // namespace
 
-std::string BatchItem::text(SpeechParameter parameter, const std::string & otherwise) const {
+bool BatchItem::has(const ParamName & parameter) const {
+    return params_of(*this).count(parameter.name) > 0;
+}
+
+std::string BatchItem::text(const ParamName & parameter, const std::string & otherwise) const {
     return text_param(params_of(*this), parameter, otherwise);
 }
 
-double BatchItem::number(SpeechParameter parameter, double otherwise) const {
+double BatchItem::number(const ParamName & parameter, double otherwise) const {
     return number_param(params_of(*this), parameter, otherwise);
 }
 
-int64_t BatchItem::integer(SpeechParameter parameter, int64_t otherwise) const {
+int64_t BatchItem::integer(const ParamName & parameter, int64_t otherwise) const {
     return integer_param(params_of(*this), parameter, otherwise);
+}
+
+bool BatchItem::boolean(const ParamName & parameter, bool otherwise) const {
+    return boolean_param(params_of(*this), parameter, otherwise);
 }
 
 int64_t ScheduleBatch::n_units() const {
