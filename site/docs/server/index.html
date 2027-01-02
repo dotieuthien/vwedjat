@@ -26,7 +26,7 @@
       <div class="table-scroll"><table>
         <thead><tr><th>Endpoint</th><th></th></tr></thead>
         <tbody>
-          <tr><td><code>GET /</code></td><td>Web UI: upload audio, or record and watch the text appear as you speak; text to speech when a TTS model is served.</td></tr>
+          <tr><td><code>GET /</code></td><td>Web UI: upload audio or record it. A streaming model shows the text as you speak, an offline model once you stop; text to speech when a TTS model is served.</td></tr>
           <tr><td><code>POST /v1/audio/transcriptions</code></td><td>multipart <code>file</code> (WAV at the model's rate), <code>model</code>, <code>language</code> (Cohere), <code>response_format</code> (<code>json</code>, <code>text</code>), <code>stream</code> (SSE <code>transcript.text.delta</code> events)</td></tr>
           <tr><td><code>GET /v1/realtime</code> (WebSocket)</td><td>Live transcription with OpenAI Realtime events</td></tr>
           <tr><td><code>POST /v1/audio/speech</code></td><td>JSON <code>input</code>, <code>model</code>, <code>voice</code>, <code>response_format</code> (<code>wav</code>, <code>pcm</code>), <code>stream</code></td></tr>
