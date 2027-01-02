@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Zipformer · vwedjat</title>
+  <meta name="description" content="Chạy Zipformer để nhận dạng tiếng Anh offline và ước lượng số file đến cùng lúc.">
+  <link rel="icon" href="../../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../../assets/site.js"></script>
+</head>
+<body data-root="../../../../" data-doc="zipformer">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <a href="../">Danh sách mô hình</a>
+      <h1>Zipformer</h1>
+      <p class="lead">Zipformer nhận dạng tiếng Anh từ file WAV. Kết quả là văn bản viết hoa, không có dấu câu.</p>
+      <h2 id="start">Khởi động server</h2>
+      <h3 id="safetensors">Safetensors (FP32)</h3>
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors</code></pre>
+      <p>Dùng <a href="https://huggingface.co/dotieuthien/zipformer-en">bản tiếng Anh trên Hugging Face</a> hoặc nạp mô hình từ máy.</p>
+      <details id="device"><summary>Chọn thiết bị hoặc dùng file có sẵn</summary>
+      <p>Dùng <a href="../../cli/#devices">vwedjat devices</a> để xem tên thiết bị. Thêm <code id="cuda">--device CUDA0</code>, <code id="metal">--device MTL0</code> hoặc <code id="cpu">--device CPU</code> vào cuối lệnh.</p>
+      <p id="local">Với file trên máy, bỏ <code>--load-format</code> và dùng đường dẫn như sau.</p>
+      <p>Thư mục cần có <code>config.json</code>, <code>model.safetensors</code> và <code>bpe.model</code>.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/zipformer-en/</code></pre>
+      </details>
+      <h2 id="check">Thử với file tiếng Anh</h2>
+      <p>Tải file WAV mono 16 kHz lên <a href="http://127.0.0.1:8080/">giao diện web</a> hoặc chạy lệnh sau ở terminal khác.</p>
+      <pre><code class="language-bash">curl http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text</code></pre>
+      <p>Mỗi file dài tối đa một giờ. Server tự chia bản ghi dài thành các đoạn tối đa 30 giây.</p>
+      <h2 id="cuda-burst-size">Hiệu năng trên CUDA</h2>
+      <p>Mặc định, mỗi stage có 128 slot. Encoder xử lý tối đa 32 file mỗi batch, decoder xử lý tối đa 64. Để nhận 512 file cùng lúc, tăng giới hạn của server và giữ nguyên số slot.</p>
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors \
+  --device CUDA0 --port 8080 \
+  --max-running-requests 512</code></pre>
+      <h3>Bộ nhớ và độ trễ theo số file cùng lúc</h3>
+      <p>Mỗi mức tải gồm 5 đợt gửi file trên một RTX 4090. P95 tính từ lúc bắt đầu gửi từng file đến khi nhận kết quả. Cột VRAM ghi mức cao nhất của hai bộ dữ liệu.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Số file</th><th>Đoạn 10 s, P95</th><th>Độ dài hỗn hợp, P95</th><th>VRAM đỉnh</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16</th><td>65 ms</td><td>103 ms</td><td>2.12 GiB</td></tr>
+          <tr><th scope="row">64</th><td>162 ms</td><td>193 ms</td><td>2.13 GiB</td></tr>
+          <tr><th scope="row">128</th><td>273 ms</td><td>276 ms</td><td>2.13 GiB</td></tr>
+          <tr><th scope="row">256</th><td>517 ms</td><td>454 ms</td><td>2.22 GiB</td></tr>
+          <tr><th scope="row">512</th><td>804 ms</td><td>726 ms</td><td>2.24 GiB</td></tr>
+          <tr><th scope="row">640</th><td>937 ms</td><td>845 ms</td><td>2.24 GiB</td></tr>
+          <tr><th scope="row">672</th><td>1013 ms</td><td>895 ms</td><td>2.24 GiB</td></tr>
+        </tbody>
+      </table></div>
+      <p>Bài đo dùng giới hạn 2,200 yêu cầu. Với cấu hình mẫu ở trên, server nhận 512 yêu cầu vào xử lý và cho phép 256 yêu cầu chờ. Khi cả hai nhóm đầy, yêu cầu mới nhận HTTP 503.</p>
+      <p>Nếu cần P95 dưới một giây, hãy <a href="../../benchmarking/#files">thử với 512 file</a> trước. Ở mức 672 file, P95 của nhóm bản ghi 10 giây đã vượt ngưỡng dù VRAM gần như không đổi.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

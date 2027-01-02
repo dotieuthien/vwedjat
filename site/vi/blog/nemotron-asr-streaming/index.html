@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tối ưu Nemotron ASR streaming · vwedjat</title>
+  <meta name="description" content="Một RTX 4090 xử lý kịp 1,024 luồng trong 60 giây, nhưng người dùng vẫn phải đợi hơn một giây để thấy chữ đầu tiên ở P95.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&family=Oswald:wght@600&family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <link rel="stylesheet" href="../../../assets/blog.css">
+  <script src="../../../assets/site.js"></script>
+  <script src="../../../assets/blog.js"></script>
+  <script src="../../../blog/nemotron-asr-streaming/figures.js"></script>
+</head>
+<body data-root="../../../" data-section="blog">
+<header data-site-header></header>
+
+<main class="wrap">
+  <div class="article">
+    <aside class="docs-nav" data-blog-nav></aside>
+    <div>
+      <header class="article-head">
+        <div class="chips"><span class="chip">Nemotron</span><span class="chip">Streaming</span><span class="chip">ggml</span><span class="chip">Hiệu năng</span></div>
+        <h1>Tối ưu Nemotron ASR streaming trong vwedjat</h1>
+        <div class="byline">
+          <div><span>Tác giả</span>vwedjat</div>
+          <div><span>vwedjat</span><a href="https://github.com/dotieuthien/vwedjat/releases/tag/v0.0.2">v0.0.2</a></div>
+          <div><span>Ngày đăng</span>26/12/2026</div>
+          <div><span>Cập nhật</span>28/12/2026</div>
+          <div><span>Thời gian đọc</span>9 phút</div>
+        </div>
+      </header>
+
+      <article class="prose">
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs><pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="5" height="5" fill="var(--surface)"/><path d="M0 0 V5" stroke="var(--muted)" stroke-width="1.4"/></pattern></defs></svg>
+<h2 id="introduction">1. Mở đầu</h2>
+<p><strong>Nemotron 3.5 ASR Streaming 0.6B</strong> <a class="cite" href="#ref-2">[2]</a> của NVIDIA có thể hiển thị văn bản ngay trong lúc người dùng nói. Mô hình hỗ trợ 40 ngôn ngữ và biến thể vùng miền.</p>
+<p>Với bản Q8 trên một RTX 4090, vwedjat xử lý kịp <strong>1,024 luồng âm thanh liên tục trong 60 giây</strong>. Tuy vậy, thời gian chờ chữ đầu tiên vẫn vượt mục tiêu một giây.</p>
+<ul>
+<li>Từ lúc bắt đầu gửi âm thanh đến khi thấy chữ đầu tiên, P95 là <strong>1,368 ms</strong>.</li>
+<li>Từ lúc nói xong đến khi nhận đủ văn bản, P95 là <strong>135 ms</strong>.</li>
+</ul>
+
+<h2 id="hardware">2. Cấu hình máy</h2>
+<div class="machine">
+  <p class="machine-head">Máy Linux dùng chung, thuê qua <a href="https://vkong.tli-tech.com">VKong</a></p>
+  <dl>
+    <div>
+      <dt>GPU</dt>
+      <dd><strong>GeForce RTX 4090</strong>24 GB VRAM · PCIe 4.0 ×16</dd>
+      <dd class="machine-limit">Giới hạn công suất <strong>450 W</strong></dd>
+    </div>
+    <div>
+      <dt>CPU</dt>
+      <dd><strong>2 × AMD EPYC 7742</strong>Toàn máy có 128 lõi, 256 luồng · 1,008 GiB RAM</dd>
+      <dd class="machine-limit">Hạn mức CPU <strong>30.6 lõi</strong></dd>
+    </div>
+  </dl>
+  <p class="machine-detail" id="software">Xung tối đa 2.25 GHz. Máy chạy CUDA Toolkit 12.8 và driver NVIDIA 595.99.02. Công suất ở mục 8.2 tính cho cả card GPU.</p>
+  <p class="machine-note">Client và server dùng chung hạn mức CPU. Mức sử dụng trung bình của từng server không vượt quá 4.7 lõi. Tải từ người dùng khác có thể ảnh hưởng đến độ trễ.</p>
+</div>
+
+<h2 id="challenge">3. Từ lúc mở micro đến khi thấy chữ đầu tiên</h2>
+<p>Với <a href="../zipformer-asr-offline/">Zipformer</a>, server nhận đủ file rồi mới xử lý. Với Nemotron, âm thanh đến từng chút một. Server phải chọn những luồng đã có đủ dữ liệu cho lượt xử lý tiếp theo.</p>
+<p>Dùng thanh trượt bên dưới để nghe lại bản ghi 6.6 giây trong bài Zipformer. Ở mốc 0.8 giây, server đã xử lý một phần âm thanh. Phải đến khi xử lý xong đoạn thứ ba, mô hình mới trả về từ đầu tiên.</p>
+<figure class="fig"><div class="fig-box"><canvas id="stream-anim" style="aspect-ratio: 760 / 316" role="img" aria-label="Hình động: audio đến theo gói 100 ms, chunk đầu tiên cần 256 ms audio, các chunk sau dùng 320 ms với tối đa 4.48 s ngữ cảnh trong cache, và bản chép lời dài ra sau mỗi chunk."></canvas></div><div class="anim-controls"><button type="button" id="stream-anim-play">Tạm dừng</button><input type="range" id="stream-anim-frame" min="0" value="0" aria-label="Vị trí"><span id="stream-anim-label"></span></div><figcaption><b>Hình 1.</b> <b>Một luồng theo thời gian</b> (hình động, tốc độ thật). Các sự kiện văn bản được ghi lại trên server khi đang mở 256 phiên.</figcaption></figure>
+
+<p id="packets">Cứ 100 ms, ứng dụng gửi một gói âm thanh (packet). Mô hình lại xử lý theo đoạn (chunk). Nhờ có phần đệm ở đầu, đoạn đầu tiên chỉ cần 256 ms âm thanh thật, nên sau 3 gói là đủ. Mỗi đoạn tiếp theo cần thêm 320 ms.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 166" role="img" aria-label="Các chunk cần 256, 576, 896 và 1,216 ms audio. Gói 3, 6, 9 và 13 làm chúng đủ.">
+<text x="8" y="21" class="b" text-anchor="start">Audio cần có</text>
+<text x="8" y="37" class="s" text-anchor="start">cho mô hình</text>
+<text x="8" y="95" class="b" text-anchor="start">Gói</text>
+<text x="8" y="111" class="s" text-anchor="start">mỗi gói 100 ms</text>
+<rect x="124.0" y="8" width="112.63999999999999" height="39" class="ip"/>
+<text x="180.32" y="24" class="b" text-anchor="middle">Chunk 1</text>
+<text x="180.32" y="39" class="s" text-anchor="middle">256 ms</text>
+<path class="st" d="M236.64 47V62H256.0V83"/>
+<text x="253.0" y="130" class="s" text-anchor="end">300 ms</text>
+<rect x="236.64" y="8" width="140.8" height="39" class="ip"/>
+<text x="307.03999999999996" y="24" class="b" text-anchor="middle">Chunk 2</text>
+<text x="307.03999999999996" y="39" class="s" text-anchor="middle">576 ms</text>
+<path class="st" d="M377.44 47V62H388.0V83"/>
+<text x="385.0" y="130" class="s" text-anchor="end">600 ms</text>
+<rect x="377.44" y="8" width="140.8" height="39" class="hl"/>
+<text x="447.84000000000003" y="24" class="b" text-anchor="middle">Chunk 3</text>
+<text x="447.84000000000003" y="39" class="s" text-anchor="middle">896 ms</text>
+<path class="st" d="M518.24 47V62H520.0V83"/>
+<text x="517.0" y="130" class="s" text-anchor="end">900 ms</text>
+<rect x="518.24" y="8" width="140.79999999999995" height="39" class="ip"/>
+<text x="588.64" y="24" class="b" text-anchor="middle">Chunk 4</text>
+<text x="588.64" y="39" class="s" text-anchor="middle">1216 ms</text>
+<path class="st" d="M659.04 47V62H696.0V83"/>
+<text x="693.0" y="130" class="s" text-anchor="end">1300 ms</text>
+<rect x="124" y="84" width="42" height="27" class="ip"/><text x="145" y="102" class="m" text-anchor="middle">1</text>
+<rect x="168" y="84" width="42" height="27" class="ip"/><text x="189" y="102" class="m" text-anchor="middle">2</text>
+<rect x="212" y="84" width="42" height="27" class="hl"/><text x="233" y="102" class="m" text-anchor="middle">3</text>
+<rect x="256" y="84" width="42" height="27" class="ip"/><text x="277" y="102" class="m" text-anchor="middle">4</text>
+<rect x="300" y="84" width="42" height="27" class="ip"/><text x="321" y="102" class="m" text-anchor="middle">5</text>
+<rect x="344" y="84" width="42" height="27" class="hl"/><text x="365" y="102" class="m" text-anchor="middle">6</text>
+<rect x="388" y="84" width="42" height="27" class="ip"/><text x="409" y="102" class="m" text-anchor="middle">7</text>
+<rect x="432" y="84" width="42" height="27" class="ip"/><text x="453" y="102" class="m" text-anchor="middle">8</text>
+<rect x="476" y="84" width="42" height="27" class="hl"/><text x="497" y="102" class="m" text-anchor="middle">9</text>
+<rect x="520" y="84" width="42" height="27" class="ip"/><text x="541" y="102" class="m" text-anchor="middle">10</text>
+<rect x="564" y="84" width="42" height="27" class="ip"/><text x="585" y="102" class="m" text-anchor="middle">11</text>
+<rect x="608" y="84" width="42" height="27" class="ip"/><text x="629" y="102" class="m" text-anchor="middle">12</text>
+<rect x="652" y="84" width="42" height="27" class="hl"/><text x="673" y="102" class="m" text-anchor="middle">13</text>
+<text x="124" y="150" class="s" text-anchor="middle">0</text><path class="ln" d="M124 138H696"/><text x="695" y="155" class="s" text-anchor="end">Thời gian audio đã qua</text>
+</svg></div><figcaption><b>Hình 2.</b> <b>Gói nào mở khóa từng chunk?</b> Theo mỗi đường nét đứt đến gói chứa mẫu cuối cùng còn thiếu. Ba chunk đầu nằm gọn trong chín gói.</figcaption></figure>
+<p>Ở mốc 800 ms, server có tám gói. Nó cần 896 ms audio cho chunk thứ ba. Gói thứ chín đưa con số lên 900 ms. Trong bản ghi này, từ “After” đến ở 910 ms. Một người nói khác có thể ngừng một chút trước khi nói, hoặc mô hình cần thêm một chunk nữa mới phát ra chữ.</p>
+<p>Sự phân biệt này quan trọng khi đọc biểu đồ độ trễ. Từ đầu tiên ở 910 ms cho biết người nghe đã chờ bao lâu. Nó không có nghĩa là GPU mất 910 ms để tính ra từ đó.</p>
+
+<h2 id="pipeline">4. Ba bước nhận dạng giọng nói</h2>
+<p>Một từ có thể nằm vắt qua hai gói âm thanh. Để nhận ra cả từ, mỗi bước xử lý cần giữ lại một phần thông tin từ lượt trước.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 316" role="img" aria-label="Gói PCM vào stage features, frame mel sang stage encoder, frame encoder sang stage decoder và văn bản quay về. Mỗi stage có luồng, scheduler và trạng thái theo từng luồng audio"><defs><marker id="n-pipe-a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0.6 L7.4 4 L0 7.4 z" class="ah"/></marker></defs><text x="4" y="118" class="b" text-anchor="start">gói</text><path d="M4 130 L59 130" class="ln" marker-end="url(#n-pipe-a)"/><rect x="60" y="10" width="206" height="262" class="st"/><text x="72" y="32" class="b" text-anchor="start">Stage features</text><text x="254" y="32" class="s" text-anchor="end">CPU</text><rect x="72" y="46" width="182" height="44" class="bx"/><text x="163" y="65" class="b" text-anchor="middle">SessionScheduler</text><text x="163" y="81" class="s" text-anchor="middle">luồng và hàng đợi riêng</text><path d="M163 90 L163 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="72" y="108" width="182" height="44" class="hl"/><text x="163" y="127" class="b" text-anchor="middle">PCM → frame mel</text><text x="163" y="143" class="s" text-anchor="middle">mỗi lần một batch</text><path d="M163 176 L163 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M163 152 L163 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="72" y="176" width="182" height="80" class="ip"/><text x="163" y="196" class="b" text-anchor="middle">trạng thái mỗi luồng (slot)</text><text x="163" y="216" class="s" text-anchor="middle">các mẫu audio chưa dùng</text><rect x="286" y="10" width="206" height="262" class="st"/><text x="298" y="32" class="b" text-anchor="start">Stage encoder</text><text x="480" y="32" class="s" text-anchor="end">GPU</text><rect x="298" y="46" width="182" height="44" class="bx"/><text x="389" y="65" class="b" text-anchor="middle">StreamingSimpleScheduler</text><text x="389" y="81" class="s" text-anchor="middle">luồng và hàng đợi riêng</text><path d="M389 90 L389 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="298" y="108" width="182" height="44" class="hl"/><text x="389" y="127" class="b" text-anchor="middle">mel → frame encoder</text><text x="389" y="143" class="s" text-anchor="middle">mỗi lần một batch</text><path d="M389 176 L389 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M389 152 L389 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="298" y="176" width="182" height="80" class="ip"/><text x="389" y="196" class="b" text-anchor="middle">trạng thái mỗi luồng (slot)</text><rect x="308" y="203" width="162" height="24" fill="#ffc28a"/><text x="389" y="219" class="b" text-anchor="middle">KV cache · 4.48 s</text><text x="389" y="244" class="s" text-anchor="middle">cache tích chập</text><path d="M254 130 L297 130" class="ln" marker-end="url(#n-pipe-a)"/><rect x="512" y="10" width="206" height="262" class="st"/><text x="524" y="32" class="b" text-anchor="start">Stage decoder</text><text x="706" y="32" class="s" text-anchor="end">CPU + GPU</text><rect x="524" y="46" width="182" height="44" class="bx"/><text x="615" y="65" class="b" text-anchor="middle">StreamingSimpleScheduler</text><text x="615" y="81" class="s" text-anchor="middle">luồng và hàng đợi riêng</text><path d="M615 90 L615 107" class="ln" marker-end="url(#n-pipe-a)"/><rect x="524" y="108" width="182" height="44" class="hl"/><text x="615" y="127" class="b" text-anchor="middle">frame encoder → văn bản</text><text x="615" y="143" class="s" text-anchor="middle">mỗi lần một batch</text><path d="M615 176 L615 153" class="ln" marker-end="url(#n-pipe-a)"/><path d="M615 152 L615 175" class="ln" marker-end="url(#n-pipe-a)"/><rect x="524" y="176" width="182" height="80" class="ip"/><text x="615" y="196" class="b" text-anchor="middle">trạng thái mỗi luồng (slot)</text><text x="615" y="216" class="s" text-anchor="middle">token cuối</text><text x="615" y="233" class="s" text-anchor="middle">trạng thái LSTM</text><path d="M480 130 L523 130" class="ln" marker-end="url(#n-pipe-a)"/><path d="M615 272 L615 298 L30 298 L30 140" class="ln" marker-end="url(#n-pipe-a)"/><text x="322" y="292" class="s" text-anchor="middle">văn bản tạm và cuối cùng</text></svg></div><figcaption><b>Hình 3.</b> <b>Pipeline streaming.</b> Một luồng giữ một slot ở mọi stage cho đến khi kết thúc.</figcaption></figure>
+<ol>
+<li><strong>Features.</strong> CPU đo năng lượng trong 128 dải tần, mỗi 10 ms một lần. Nó giữ lại các mẫu chồng lấn với cửa sổ phân tích tiếp theo, kể cả khi cửa sổ đó vắt qua ranh giới giữa hai gói.</li>
+<li><strong>Encoder.</strong> Một chunk đầy đủ tạo ra bốn frame âm học. Mỗi lớp giữ dữ liệu attention và tích chập gần đây trên GPU. Cache attention bao phủ tối đa 56 frame trước đó, tức 4.48 giây ngữ cảnh <a class="cite" href="#ref-3">[3]</a>. Encoder dùng được lịch sử đó mà không phải xử lý lại đoạn tiếng nói cũ.</li>
+<li><strong>Decoder.</strong> Mô hình kết hợp âm thanh hiện tại với phần văn bản đã nhận dạng để dự đoán token tiếp theo. Nếu kết quả là <em>blank</em>, decoder chuyển sang frame kế tiếp. Nếu có token mới, decoder cập nhật trạng thái và server gửi thêm văn bản cho ứng dụng.</li>
+</ol>
+<p>Mỗi phiên có một chỗ lưu trạng thái gọi là <em>slot</em>. Một nhóm các phiên được xử lý cùng lượt gọi là <em>batch</em>. Chẳng hạn, 1,000 micro đang mở cần 1,000 slot, dù tại một thời điểm chỉ vài chục micro gửi đủ âm thanh để vào batch.</p>
+
+<h2 id="optimization">5. Cách chọn các luồng để xử lý cùng lúc</h2>
+
+<h3 id="batching">5.1 Chỉ đưa vào batch những luồng đã đủ dữ liệu</h3>
+<p>Khi đo với 512 luồng, chúng tôi ghi nhận 161,831 lượt một luồng được chọn vào batch của encoder. Chỉ <strong>53%</strong> số lượt có đủ một đoạn âm thanh. Nguyên nhân là cứ nhận thêm một gói, bộ lập lịch (scheduler) đã có thể chọn luồng đó.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 224" role="img" aria-label="Chỉ A và C có đủ audio mới cho chunk tiếp theo. B và D giữ lại phần audio chưa đủ.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="ip"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="10" y="96" class="b" text-anchor="start">A · 320 ms</text><rect x="115" y="79" width="320" height="24" class="ip"/><rect x="115" y="79" width="320" height="24" class="hl"/>
+<path class="ln" d="M435 91H544"/><path class="ah" d="M543 88l7 3 -7 3Z"/><rect x="550" y="79" width="155" height="24" class="hl"/><text x="627" y="96" class="b" text-anchor="middle">Luồng A</text>
+<text x="10" y="132" class="b" text-anchor="start">B · 100 ms</text><rect x="115" y="115" width="320" height="24" class="ip"/><rect x="115" y="115" width="100" height="24" class="bx"/>
+<text x="445" y="132" class="s" text-anchor="start">chờ thêm 220 ms</text>
+<text x="10" y="168" class="b" text-anchor="start">C · 320 ms</text><rect x="115" y="151" width="320" height="24" class="ip"/><rect x="115" y="151" width="320" height="24" class="hl"/>
+<path class="ln" d="M435 163H544"/><path class="ah" d="M543 160l7 3 -7 3Z"/><rect x="550" y="151" width="155" height="24" class="hl"/><text x="627" y="168" class="b" text-anchor="middle">Luồng C</text>
+<text x="10" y="204" class="b" text-anchor="start">D · 200 ms</text><rect x="115" y="187" width="320" height="24" class="ip"/><rect x="115" y="187" width="200" height="24" class="bx"/>
+<text x="445" y="204" class="s" text-anchor="start">chờ thêm 120 ms</text>
+<text x="115" y="65" class="s" text-anchor="start">Audio kể từ chunk trước</text>
+<text x="627" y="65" class="b" text-anchor="middle">Batch encoder tiếp theo</text>
+<path class="st" d="M435 66V220"/>
+</svg></div><figcaption><b>Hình 4.</b> <b>Bốn luồng mở, hai chunk sẵn sàng.</b> A và C chạy cùng nhau. B và D giữ chỗ trong bộ nhớ và chờ thêm audio.</figcaption></figure>
+<p>Chúng tôi cho scheduler kiểm tra số frame còn thiếu trước khi chọn luồng. Nếu luồng B mới có 100 ms âm thanh, server giữ lại dữ liệu đó và dành chỗ trong batch cho một luồng đã sẵn sàng.</p>
+<p>Riêng khi người dùng nói xong, server xử lý luôn phần còn lại, dù chưa đủ 320 ms. Bỏ qua đoạn ngắn này có thể làm mất âm cuối.</p>
+
+<h3 id="order">5.2 Giữ đúng thứ tự khi mạng chậm</h3>
+<p>Giả sử kết nối của C bị nghẽn rồi ba đoạn C1, C2 và C3 cùng đến. Encoder phải xử lý C1 trước vì C2 cần kết quả của C1. Tương tự, C3 phải đợi C2. Trong lúc đó, A và B vẫn có thể chạy cùng C1.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 223" role="img" aria-label="Batch thứ hai gồm A2, B2 và C1. Mỗi luồng tiến tối đa một chunk mỗi lượt.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="hl"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="6" y="109" class="b" text-anchor="start">Luồng A</text>
+<rect x="133" y="88" width="115" height="29" class="bx"/><text x="190" y="107" class="b" text-anchor="middle">A1</text>
+<rect x="281" y="88" width="115" height="29" class="hl"/><text x="338" y="107" class="b" text-anchor="middle">A2</text>
+<path class="ln" d="M248 102H275"/><path class="ah" d="M274 99l7 3 -7 3Z"/>
+<rect x="429" y="88" width="115" height="29" class="bx"/><text x="486" y="107" class="b" text-anchor="middle">A3</text>
+<path class="ln" d="M396 102H423"/><path class="ah" d="M422 99l7 3 -7 3Z"/>
+<text x="6" y="152" class="b" text-anchor="start">Luồng B</text>
+<rect x="133" y="131" width="115" height="29" class="bx"/><text x="190" y="150" class="b" text-anchor="middle">B1</text>
+<rect x="281" y="131" width="115" height="29" class="hl"/><text x="338" y="150" class="b" text-anchor="middle">B2</text>
+<path class="ln" d="M248 145H275"/><path class="ah" d="M274 142l7 3 -7 3Z"/>
+<rect x="577" y="131" width="115" height="29" class="bx"/><text x="634" y="150" class="b" text-anchor="middle">B3</text>
+<path class="ln" d="M396 145H571"/><path class="ah" d="M570 142l7 3 -7 3Z"/>
+<text x="6" y="195" class="b" text-anchor="start">Luồng C</text>
+<rect x="281" y="174" width="115" height="29" class="hl"/><text x="338" y="193" class="b" text-anchor="middle">C1</text>
+<rect x="429" y="174" width="115" height="29" class="bx"/><text x="486" y="193" class="b" text-anchor="middle">C2</text>
+<path class="ln" d="M396 188H423"/><path class="ah" d="M422 185l7 3 -7 3Z"/>
+<rect x="577" y="174" width="115" height="29" class="bx"/><text x="634" y="193" class="b" text-anchor="middle">C3</text>
+<path class="ln" d="M544 188H571"/><path class="ah" d="M570 185l7 3 -7 3Z"/>
+<text x="190" y="66" class="b" text-anchor="middle">Lượt 1</text>
+<text x="338" y="66" class="b" text-anchor="middle">Lượt 2</text>
+<text x="486" y="66" class="b" text-anchor="middle">Lượt 3</text>
+<text x="634" y="66" class="b" text-anchor="middle">Lượt 4</text>
+<rect x="271" y="73" width="135" height="142" class="st"/>
+</svg></div><figcaption><b>Hình 5.</b> <b>Mỗi luồng một chunk mỗi lượt.</b> Mũi tên đi theo trạng thái của một luồng. Cột được tô là một batch. C vào muộn và bắt đầu từ chunk đầu tiên của chính nó.</figcaption></figure>
+<p>Trong mỗi lượt, cả encoder và decoder đều chỉ lấy tối đa một đoạn từ mỗi luồng. Nhờ vậy C xử lý lần lượt ba đoạn mà A và B vẫn tiến lên. Cùng lúc, CPU có thể chuẩn bị âm thanh mới cho lượt tiếp theo.</p>
+
+<h3 id="graphs">5.3 Dùng lại chuỗi lệnh GPU khi số luồng thay đổi</h3>
+<p>Nếu lượt trước có 11 micro sẵn sàng và lượt sau có 12, GPU vẫn thực hiện gần như cùng các phép tính. Nhưng chỉ cần kích thước dữ liệu thay đổi, ggml <a class="cite" href="#ref-1">[1]</a> có thể phải dựng lại chuỗi phép tính (graph). Khi đo với 512 luồng, encoder phải dựng lại graph 1,369 lần trong 4,093 lượt chạy.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 240" role="img" aria-label="Các batch có chín, mười một và mười hai luồng dùng lại một graph mười hai hàng. Mười ba luồng dùng graph mười sáu hàng.">
+<rect x="4" y="5" width="208" height="32" class="ip"/><text x="108" y="25" class="b" text-anchor="middle">Features</text>
+<path class="ln" d="M212 21H250"/><path class="ah" d="M249 18l7 3 -7 3Z"/>
+<rect x="256" y="5" width="208" height="32" class="hl"/><text x="360" y="25" class="b" text-anchor="middle">Encoder</text>
+<path class="ln" d="M464 21H502"/><path class="ah" d="M501 18l7 3 -7 3Z"/>
+<rect x="508" y="5" width="208" height="32" class="hl"/><text x="612" y="25" class="b" text-anchor="middle">Decoder</text>
+<text x="12" y="67" class="b" text-anchor="start">Luồng sẵn sàng</text>
+<text x="295" y="67" class="b" text-anchor="start">Batch trên GPU</text>
+<text x="658" y="67" class="b" text-anchor="middle">Graph</text>
+<text x="63" y="99" class="b" text-anchor="middle">9</text><path class="ln" d="M130 94H184"/><path class="ah" d="M183 91l7 3 -7 3Z"/>
+<rect x="194" y="81" width="20" height="25" class="hl"/>
+<rect x="217" y="81" width="20" height="25" class="hl"/>
+<rect x="240" y="81" width="20" height="25" class="hl"/>
+<rect x="263" y="81" width="20" height="25" class="hl"/>
+<rect x="286" y="81" width="20" height="25" class="hl"/>
+<rect x="309" y="81" width="20" height="25" class="hl"/>
+<rect x="332" y="81" width="20" height="25" class="hl"/>
+<rect x="355" y="81" width="20" height="25" class="hl"/>
+<rect x="378" y="81" width="20" height="25" class="hl"/>
+<rect x="401" y="81" width="20" height="25" class="pd"/>
+<rect x="424" y="81" width="20" height="25" class="pd"/>
+<rect x="447" y="81" width="20" height="25" class="pd"/>
+<text x="658" y="99" class="b" text-anchor="middle">12 hàng</text>
+<text x="63" y="136" class="b" text-anchor="middle">11</text><path class="ln" d="M130 131H184"/><path class="ah" d="M183 128l7 3 -7 3Z"/>
+<rect x="194" y="118" width="20" height="25" class="hl"/>
+<rect x="217" y="118" width="20" height="25" class="hl"/>
+<rect x="240" y="118" width="20" height="25" class="hl"/>
+<rect x="263" y="118" width="20" height="25" class="hl"/>
+<rect x="286" y="118" width="20" height="25" class="hl"/>
+<rect x="309" y="118" width="20" height="25" class="hl"/>
+<rect x="332" y="118" width="20" height="25" class="hl"/>
+<rect x="355" y="118" width="20" height="25" class="hl"/>
+<rect x="378" y="118" width="20" height="25" class="hl"/>
+<rect x="401" y="118" width="20" height="25" class="hl"/>
+<rect x="424" y="118" width="20" height="25" class="hl"/>
+<rect x="447" y="118" width="20" height="25" class="pd"/>
+<text x="658" y="136" class="b" text-anchor="middle">12 hàng</text>
+<text x="63" y="173" class="b" text-anchor="middle">12</text><path class="ln" d="M130 168H184"/><path class="ah" d="M183 165l7 3 -7 3Z"/>
+<rect x="194" y="155" width="20" height="25" class="hl"/>
+<rect x="217" y="155" width="20" height="25" class="hl"/>
+<rect x="240" y="155" width="20" height="25" class="hl"/>
+<rect x="263" y="155" width="20" height="25" class="hl"/>
+<rect x="286" y="155" width="20" height="25" class="hl"/>
+<rect x="309" y="155" width="20" height="25" class="hl"/>
+<rect x="332" y="155" width="20" height="25" class="hl"/>
+<rect x="355" y="155" width="20" height="25" class="hl"/>
+<rect x="378" y="155" width="20" height="25" class="hl"/>
+<rect x="401" y="155" width="20" height="25" class="hl"/>
+<rect x="424" y="155" width="20" height="25" class="hl"/>
+<rect x="447" y="155" width="20" height="25" class="hl"/>
+<text x="658" y="173" class="b" text-anchor="middle">12 hàng</text>
+<text x="63" y="210" class="b" text-anchor="middle">13</text><path class="ln" d="M130 205H184"/><path class="ah" d="M183 202l7 3 -7 3Z"/>
+<rect x="194" y="192" width="20" height="25" class="hl"/>
+<rect x="217" y="192" width="20" height="25" class="hl"/>
+<rect x="240" y="192" width="20" height="25" class="hl"/>
+<rect x="263" y="192" width="20" height="25" class="hl"/>
+<rect x="286" y="192" width="20" height="25" class="hl"/>
+<rect x="309" y="192" width="20" height="25" class="hl"/>
+<rect x="332" y="192" width="20" height="25" class="hl"/>
+<rect x="355" y="192" width="20" height="25" class="hl"/>
+<rect x="378" y="192" width="20" height="25" class="hl"/>
+<rect x="401" y="192" width="20" height="25" class="hl"/>
+<rect x="424" y="192" width="20" height="25" class="hl"/>
+<rect x="447" y="192" width="20" height="25" class="hl"/>
+<rect x="470" y="192" width="20" height="25" class="hl"/>
+<rect x="493" y="192" width="20" height="25" class="pd"/>
+<rect x="516" y="192" width="20" height="25" class="pd"/>
+<rect x="539" y="192" width="20" height="25" class="pd"/>
+<text x="658" y="210" class="b" text-anchor="middle">16 hàng</text>
+<rect x="597" y="76" width="117" height="111" class="st"/><rect x="597" y="191" width="117" height="38" class="st"/>
+</svg></div><figcaption><b>Hình 6.</b> <b>Bốn lượt đến, hai kích thước graph.</b> Hàng màu vàng mang chunk thật. Hàng gạch chéo lấp cho đủ kích thước. Server bỏ qua kết quả của chúng.</figcaption></figure>
+<p>Chúng tôi chỉ tạo graph cho một số kích thước batch cố định. Chẳng hạn, khi có 9 luồng, GPU dùng graph dành cho 12 luồng, điền khoảng lặng vào 3 hàng còn lại rồi bỏ kết quả của chúng. Cả 9 luồng được xử lý ngay.</p>
+<p>GPU phải tính thêm vài hàng, nhưng có thể dùng lại graph và vùng nhớ đã cấp phát. Cách này đặc biệt hữu ích ở decoder vì số luồng tạo ra chữ mới thay đổi sau mỗi lượt.</p>
+
+<h2 id="impact">6. Hiệu quả và độ chính xác</h2>
+
+<p>Với 1,024 luồng, sau khi áp dụng cách chọn kích thước batch ở mục 5.3 cho decoder, mức dùng VRAM cao nhất giảm từ <strong>20.4 xuống 16.3 GiB</strong>. Thời gian chờ kết quả cuối ở P95 gần như giữ nguyên, từ 134 lên 135 ms.</p>
+<p>Chúng tôi chưa đo riêng tác động của hai thay đổi ở mục 5.1 và 5.2.</p>
+<p>Để kiểm tra văn bản khi có tải, chúng tôi dùng tỷ lệ lỗi từ (WER), tức đếm số từ bị thêm, thiếu hoặc thay. Với Q8, nó nằm giữa 3.38% và 3.41% từ 640 đến 1,024 luồng. Ở cùng mức tải trong mục 8.3 và 8.4, vwedjat và hai server còn lại chênh nhau không quá 0.12 điểm phần trăm.</p>
+
+<h2 id="benchmark">7. Cách đo hiệu năng</h2>
+<p>Mỗi kết nối WebSocket mô phỏng một micro, gửi 100 ms âm thanh sau mỗi 100 ms kể cả khi chưa nhận được văn bản. Các câu trong LibriSpeech test-clean <a class="cite" href="#ref-4">[4]</a> được phát liên tiếp trong cùng phiên.</p>
+<p>Chúng tôi chạy từng server trên cùng máy với công cụ tạo tải, mỗi lần nạp một bản mô hình. Đầu vào là âm thanh mono 16 kHz. Mỗi bước xử lý 320 ms âm thanh với <code>right context = 3</code>.</p>
+<ul>
+  <li><strong>Đo tải trên vwedjat (8.1–8.2).</strong> Mỗi luồng gửi 60 giây âm thanh. Bản GGUF Q8 dùng 1,024 slot mỗi stage và tối đa 128 luồng mỗi batch.</li>
+  <li><strong>So sánh các server (8.3–8.4).</strong> Mỗi luồng gửi 40 giây âm thanh.</li>
+</ul>
+<p id="sla">Để đạt yêu cầu, P95 của cả hai khoảng chờ đều phải dưới hoặc bằng một giây. Chúng tôi cũng kiểm tra từng luồng có gửi đúng nhịp và được xử lý kịp hay không.</p>
+<ul>
+  <li><strong>Chữ đầu tiên.</strong> Tính từ lúc bắt đầu gửi âm thanh, kể cả khoảng lặng ở đầu và thời gian khởi động, đến khi nhận được chữ đầu tiên.</li>
+  <li><strong>Kết quả cuối.</strong> Tính từ lúc báo đã gửi hết âm thanh đến khi nhận đủ văn bản.</li>
+</ul>
+
+<h2 id="results">8. Kết quả theo số luồng</h2>
+
+<h3 id="continuous">8.1 Một RTX 4090, tới 1,024 luồng trực tiếp</h3>
+<p>Chúng tôi thử 4 mức tải từ 640 đến 1,024 luồng, mỗi mức chạy một lần sau 15 giây khởi động.</p>
+<figure class="fig"><div class="fig-box"><svg viewBox="0 0 720 239" role="img" aria-label="P95 chữ đầu tăng từ 1,321 lên 1,368 ms và P95 kết quả cuối tăng từ 43 lên 135 ms khi đi từ 640 đến 1,024 luồng.">
+<text x="46" y="18" class="b" text-anchor="start">Chữ đầu tiên · P95</text>
+<path class="gd" d="M46 190h292"/><text x="40" y="194" class="s" text-anchor="end">0</text>
+<path class="gd" d="M46 140h292"/><text x="40" y="144" class="s" text-anchor="end">500</text>
+<path class="gd" d="M46 90h292"/><text x="40" y="94" class="s" text-anchor="end">1,000</text>
+<path class="gd" d="M46 40h292"/><text x="40" y="44" class="s" text-anchor="end">1,500</text>
+<path class="st" d="M46 90h292"/>
+<rect x="62" y="57.900000000000006" width="43" height="132.1" class="ip"/><text x="83" y="51.900000000000006" class="b" text-anchor="middle">1,321</text><text x="83" y="209" class="s" text-anchor="middle">640</text>
+<rect x="134" y="57.5" width="43" height="132.5" class="ip"/><text x="155" y="51.5" class="b" text-anchor="middle">1,325</text><text x="155" y="209" class="s" text-anchor="middle">768</text>
+<rect x="206" y="56.0" width="43" height="134.0" class="ip"/><text x="227" y="50.0" class="b" text-anchor="middle">1,340</text><text x="227" y="209" class="s" text-anchor="middle">896</text>
+<rect x="278" y="53.19999999999999" width="43" height="136.8" class="ip"/><text x="299" y="47.19999999999999" class="b" text-anchor="middle">1,368</text><text x="299" y="209" class="s" text-anchor="middle">1,024</text>
+<text x="192" y="230" class="s" text-anchor="middle">Số luồng trực tiếp</text><text x="337" y="18" class="s" text-anchor="end">ms</text>
+<text x="406" y="18" class="b" text-anchor="start">Kết quả cuối · P95</text>
+<path class="gd" d="M406 190h292"/><text x="400" y="194" class="s" text-anchor="end">0</text>
+<path class="gd" d="M406 140h292"/><text x="400" y="144" class="s" text-anchor="end">50</text>
+<path class="gd" d="M406 90h292"/><text x="400" y="94" class="s" text-anchor="end">100</text>
+<path class="gd" d="M406 40h292"/><text x="400" y="44" class="s" text-anchor="end">150</text>
+<rect x="422" y="147.0" width="43" height="43.0" class="hl"/><text x="443" y="141.0" class="b" text-anchor="middle">43</text><text x="443" y="209" class="s" text-anchor="middle">640</text>
+<rect x="494" y="136.0" width="43" height="54.0" class="hl"/><text x="515" y="130.0" class="b" text-anchor="middle">54</text><text x="515" y="209" class="s" text-anchor="middle">768</text>
+<rect x="566" y="102.0" width="43" height="88.0" class="hl"/><text x="587" y="96.0" class="b" text-anchor="middle">88</text><text x="587" y="209" class="s" text-anchor="middle">896</text>
+<rect x="638" y="55.0" width="43" height="135.0" class="hl"/><text x="659" y="49.0" class="b" text-anchor="middle">135</text><text x="659" y="209" class="s" text-anchor="middle">1,024</text>
+<text x="552" y="230" class="s" text-anchor="middle">Số luồng trực tiếp</text><text x="697" y="18" class="s" text-anchor="end">ms</text>
+</svg></div><figcaption><b>Hình 7.</b> <b>Hai đồng hồ, đều tính bằng mili giây.</b> Trục trái lên đến 1,500 ms và trục phải đến 150 ms. Đường nét đứt đánh dấu mục tiêu một giây cho chữ đầu tiên.</figcaption></figure>
+<div class="table-scroll"><table>
+<thead><tr><th>Số luồng</th><th class="num">P50 chữ đầu</th><th class="num">P95 chữ đầu ↓</th><th class="num">P95 cuối ↓</th><th class="num">P99 cuối ↓</th><th class="num">WER</th></tr></thead>
+<tbody>
+<tr><td>640</td><td class="num">910 ms</td><td class="num">1,321 ms</td><td class="num">43 ms</td><td class="num">52 ms</td><td class="num">3.39%</td></tr>
+<tr><td>768</td><td class="num">920 ms</td><td class="num">1,325 ms</td><td class="num">54 ms</td><td class="num">69 ms</td><td class="num">3.41%</td></tr>
+<tr><td>896</td><td class="num">920 ms</td><td class="num">1,340 ms</td><td class="num">88 ms</td><td class="num">120 ms</td><td class="num">3.41%</td></tr>
+<tr><td>1,024</td><td class="num">920 ms</td><td class="num">1,368 ms</td><td class="num">135 ms</td><td class="num">175 ms</td><td class="num">3.38%</td></tr>
+</tbody></table></div>
+<p>Ở 1,024 luồng, server nhận hơn 17 phút audio mỗi giây. Mọi luồng đều theo kịp trong lần chạy này và không có request lỗi. Nhưng <strong>mọi hàng đều trượt mục tiêu chữ đầu tiên</strong>. Ở 640 luồng, nó đã vượt giới hạn 321 ms. Thêm 384 luồng nữa chỉ làm tăng 47 ms.</p>
+<p>Trong Hình 2, chunk thứ tư có vào khoảng 1.3 giây. Kết quả chữ đầu tập trung quanh mốc đó. Để biết bao nhiêu phần của độ trễ đến từ khoảng lặng, độ dài từ hay từ server, chúng tôi cần căn thời điểm bắt đầu nói của mỗi bản ghi với token đầu tiên được phát ra.</p>
+
+<h3 id="resources">8.2 CPU, bộ nhớ và công suất GPU</h3>
+<div class="table-scroll"><table>
+<thead><tr><th>Số luồng</th><th class="num">Lõi CPU<br>trung bình</th><th class="num">RAM đỉnh<br>GiB</th><th class="num">VRAM đỉnh<br>GiB</th><th class="num">Mức dùng GPU</th><th class="num">Công suất<br>trung bình / đỉnh</th></tr></thead>
+<tbody>
+<tr><td>640</td><td class="num">3.8</td><td class="num">1.36</td><td class="num">14.96</td><td class="num">96%</td><td class="num">208 / 209 W</td></tr>
+<tr><td>768</td><td class="num">4.2</td><td class="num">1.64</td><td class="num">16.26</td><td class="num">95%</td><td class="num">223 / 228 W</td></tr>
+<tr><td>896</td><td class="num">4.0</td><td class="num">1.71</td><td class="num">16.26</td><td class="num">95%</td><td class="num">248 / 266 W</td></tr>
+<tr><td>1,024</td><td class="num">4.3</td><td class="num">1.79</td><td class="num">16.26</td><td class="num">94%</td><td class="num">267 / 269 W</td></tr>
+</tbody></table></div>
+<p>Vì sao VRAM hầu như không đổi ở ba hàng cuối? Chúng tôi dành sẵn 1,024 slot ngay cả khi ít người nói hơn. Mỗi slot cần chỗ cho lịch sử của encoder. Q8 nén trọng số, nhưng cache attention và cache tích chập vẫn giữ giá trị 32-bit. Với triển khai nhỏ hơn, hãy đặt số slot theo số phiên mở bạn dự kiến.</p>
+
+<h3 id="comparison">8.3 vwedjat và nemo.cpp ở cùng số luồng</h3>
+<p>Chúng tôi chạy riêng từng server trên một RTX 4090, mỗi server một instance mô hình và tám slot dự phòng. Cả hai nhận cùng audio LibriSpeech theo gói 100 ms ở tốc độ nói, với chunk mô hình 320 ms. Các lần chạy này ngắn hơn ở trên: <strong>40 giây audio mỗi luồng</strong> sau 15 giây khởi động, mỗi mức tải một lần. Chúng tôi giữ chúng ngắn để thử được nhiều cấu hình cho mỗi server.</p>
+<p>Cả hai server dùng Nemotron 3.5 ASR 0.6B ở Q8. vwedjat dùng GGUF chuẩn của NVIDIA trong mọi lần chạy. NeMo-Speech.cpp (nemo.cpp) <a class="cite" href="#ref-5">[5]</a> dùng cùng file đó tới 128 luồng, và dùng bản chuyển đổi Q8 dạng planar của cùng checkpoint ở 256, 384 và 512 luồng.</p>
+<p>Mỗi hàng là một lần chạy tinh chỉnh cho mỗi server. Chữ đậm là độ trễ hoặc mức dùng tài nguyên thấp hơn. Chúng tôi báo cáo tỷ lệ lỗi từ (WER) để kiểm tra độ chính xác khi có tải. Chữ đầu tính từ lúc audio bắt đầu. Kết quả cuối tính từ lúc audio kết thúc.</p>
+<figure class="fig" id="fig-8"><div class="fig-box"><svg viewBox="0 0 820 294" role="img" aria-label="P95 kết quả cuối và VRAM đỉnh ở Q8. nemo.cpp dưới một giây tới 384 luồng và mất 1,073 ms ở 512. vwedjat mất 31 ms ở 512 và 143 ms ở 1,024 luồng."><rect x="54" y="6" width="16" height="4" fill="#c8102e"/><text x="76" y="12" class="s" text-anchor="start">vwedjat</text><rect x="154" y="6" width="16" height="4" fill="#1f5fa8"/><text x="176" y="12" class="s" text-anchor="start">nemo.cpp</text><circle cx="290" cy="8" r="3.6" fill="white" stroke="#1f5fa8" stroke-width="1.8"/><text x="300" y="12" class="s" text-anchor="start">các luồng bị tụt lại</text><path d="M428 8h22" class="st"/><text x="458" y="12" class="s" text-anchor="start">mục tiêu 1 s</text><text x="54" y="34" class="b" text-anchor="start">Kết quả cuối, P95</text><path class="gd" d="M54 250.0h330"/><text x="47" y="254.0" class="s" text-anchor="end">0 s</text><path class="gd" d="M54 216.0h330"/><text x="47" y="220.0" class="s" text-anchor="end">0.2 s</text><path class="gd" d="M54 182.0h330"/><text x="47" y="186.0" class="s" text-anchor="end">0.4 s</text><path class="gd" d="M54 148.0h330"/><text x="47" y="152.0" class="s" text-anchor="end">0.6 s</text><path class="gd" d="M54 114.0h330"/><text x="47" y="118.0" class="s" text-anchor="end">0.8 s</text><path class="st" d="M54 80.0h330"/><text x="47" y="84.0" class="s" text-anchor="end">1 s</text><path class="gd" d="M54 46.0h330"/><text x="47" y="50.0" class="s" text-anchor="end">1.2 s</text><text x="66.0" y="268" class="s" text-anchor="middle">1</text><text x="104.25" y="268" class="s" text-anchor="middle">16</text><text x="142.5" y="268" class="s" text-anchor="middle">64</text><text x="180.75" y="268" class="s" text-anchor="middle">128</text><text x="219.0" y="268" class="s" text-anchor="middle">256</text><text x="257.25" y="268" class="s" text-anchor="middle">384</text><text x="295.5" y="268" class="s" text-anchor="middle">512</text><text x="333.75" y="268" class="s" text-anchor="middle">768</text><text x="372.0" y="268" class="s" text-anchor="middle">1,024</text><text x="219" y="287" class="s" text-anchor="middle">Số luồng mở</text><polyline points="66.0,248.77 104.25,247.69 142.5,247.35 180.75,247.16 219.0,246.32 257.25,245.58 295.5,244.65 333.75,241.02 372.0,225.71" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="248.77" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 luồng · 7 ms</title></circle><circle cx="104.25" cy="247.69" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 luồng · 14 ms</title></circle><circle cx="142.5" cy="247.35" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 luồng · 16 ms</title></circle><circle cx="180.75" cy="247.16" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 luồng · 17 ms</title></circle><circle cx="219.0" cy="246.32" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 luồng · 22 ms</title></circle><circle cx="257.25" cy="245.58" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 luồng · 26 ms</title></circle><circle cx="295.5" cy="244.65" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 luồng · 31 ms</title></circle><circle cx="333.75" cy="241.02" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 luồng · 53 ms</title></circle><circle cx="372.0" cy="225.71" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 luồng · 143 ms</title></circle><polyline points="66.0,247.7 104.25,247.47 142.5,241.74 180.75,240.18 219.0,240.0 257.25,221.97 295.5,67.59" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="247.7" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 1 luồng · 14 ms</title></circle><circle cx="104.25" cy="247.47" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 16 luồng · 15 ms</title></circle><circle cx="142.5" cy="241.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 64 luồng · 49 ms</title></circle><circle cx="180.75" cy="240.18" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 128 luồng · 58 ms</title></circle><circle cx="219.0" cy="240.0" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 256 luồng · 59 ms</title></circle><circle cx="257.25" cy="221.97" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 384 luồng · 165 ms</title></circle><circle cx="295.5" cy="67.59" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>nemo.cpp · 512 luồng · 1,073 ms</title></circle><text x="466" y="34" class="b" text-anchor="start">VRAM đỉnh, GiB</text><path class="gd" d="M466 250.0h330"/><text x="459" y="254.0" class="s" text-anchor="end">0</text><path class="gd" d="M466 209.2h330"/><text x="459" y="213.2" class="s" text-anchor="end">4</text><path class="gd" d="M466 168.4h330"/><text x="459" y="172.4" class="s" text-anchor="end">8</text><path class="gd" d="M466 127.6h330"/><text x="459" y="131.6" class="s" text-anchor="end">12</text><path class="gd" d="M466 86.8h330"/><text x="459" y="90.8" class="s" text-anchor="end">16</text><path class="gd" d="M466 46.0h330"/><text x="459" y="50.0" class="s" text-anchor="end">20</text><text x="478.0" y="268" class="s" text-anchor="middle">1</text><text x="516.25" y="268" class="s" text-anchor="middle">16</text><text x="554.5" y="268" class="s" text-anchor="middle">64</text><text x="592.75" y="268" class="s" text-anchor="middle">128</text><text x="631.0" y="268" class="s" text-anchor="middle">256</text><text x="669.25" y="268" class="s" text-anchor="middle">384</text><text x="707.5" y="268" class="s" text-anchor="middle">512</text><text x="745.75" y="268" class="s" text-anchor="middle">768</text><text x="784.0" y="268" class="s" text-anchor="middle">1,024</text><text x="631" y="287" class="s" text-anchor="middle">Số luồng mở</text><polyline points="478.0,232.05 516.25,229.94 554.5,221.59 592.75,213.7 631.0,195.45 669.25,180.47 707.5,151.47 745.75,114.23 784.0,95.61" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="232.05" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 luồng · 1.8 GiB</title></circle><circle cx="516.25" cy="229.94" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 luồng · 2.0 GiB</title></circle><circle cx="554.5" cy="221.59" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 luồng · 2.8 GiB</title></circle><circle cx="592.75" cy="213.7" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 luồng · 3.6 GiB</title></circle><circle cx="631.0" cy="195.45" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 luồng · 5.3 GiB</title></circle><circle cx="669.25" cy="180.47" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 luồng · 6.8 GiB</title></circle><circle cx="707.5" cy="151.47" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 luồng · 9.7 GiB</title></circle><circle cx="745.75" cy="114.23" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 luồng · 13.3 GiB</title></circle><circle cx="784.0" cy="95.61" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 luồng · 15.1 GiB</title></circle><polyline points="478.0,231.31 516.25,228.05 554.5,219.74 592.75,210.61 631.0,190.39 669.25,160.77 707.5,165.97" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="231.31" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 1 luồng · 1.8 GiB</title></circle><circle cx="516.25" cy="228.05" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 16 luồng · 2.2 GiB</title></circle><circle cx="554.5" cy="219.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 64 luồng · 3.0 GiB</title></circle><circle cx="592.75" cy="210.61" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 128 luồng · 3.9 GiB</title></circle><circle cx="631.0" cy="190.39" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 256 luồng · 5.8 GiB</title></circle><circle cx="669.25" cy="160.77" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>nemo.cpp · 384 luồng · 8.7 GiB</title></circle><circle cx="707.5" cy="165.97" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>nemo.cpp · 512 luồng · 8.2 GiB</title></circle></svg></div><figcaption><b>Hình 8.</b> <b>vwedjat và nemo.cpp, Q8.</b> Thấp hơn là tốt hơn ở cả hai khung. Số luồng là các mức chúng tôi đã thử, đặt cách đều nhau. nemo.cpp không có điểm nào sau 512 vì nó bị tụt lại ở đó.</figcaption></figure>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">P95 chữ đầu (s)</th><th colspan="2" scope="colgroup">P95 cuối (ms)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.91</td><td class="num">0.91</td><td class="num"><strong>7</strong></td><td class="num">14</td></tr>
+<tr><td>16</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>14</strong></td><td class="num">15</td></tr>
+<tr><td>64</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>16</strong></td><td class="num">49</td></tr>
+<tr><td>128</td><td class="num">1.31</td><td class="num">1.31</td><td class="num"><strong>17</strong></td><td class="num">58</td></tr>
+<tr><td>256</td><td class="num">1.32</td><td class="num">1.32</td><td class="num"><strong>22</strong></td><td class="num">59</td></tr>
+<tr><td>384</td><td class="num"><strong>1.31</strong></td><td class="num">1.62</td><td class="num"><strong>26</strong></td><td class="num">165</td></tr>
+<tr><td>512</td><td class="num"><strong>1.32</strong></td><td class="num">1.50</td><td class="num"><strong>31</strong></td><td class="num">1,073</td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">P99 cuối (ms)</th><th colspan="2" scope="colgroup">Tỷ lệ lỗi từ (%)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>7</strong></td><td class="num">14</td><td class="num">4.79</td><td class="num">4.79</td></tr>
+<tr><td>16</td><td class="num"><strong>14</strong></td><td class="num">19</td><td class="num">4.20</td><td class="num">4.32</td></tr>
+<tr><td>64</td><td class="num"><strong>17</strong></td><td class="num">71</td><td class="num">3.69</td><td class="num">3.72</td></tr>
+<tr><td>128</td><td class="num"><strong>19</strong></td><td class="num">72</td><td class="num">3.44</td><td class="num">3.45</td></tr>
+<tr><td>256</td><td class="num"><strong>27</strong></td><td class="num">65</td><td class="num">3.44</td><td class="num">3.45</td></tr>
+<tr><td>384</td><td class="num"><strong>32</strong></td><td class="num">273</td><td class="num">3.39</td><td class="num">3.40</td></tr>
+<tr><td>512</td><td class="num"><strong>38</strong></td><td class="num">1,410</td><td class="num">3.41</td><td class="num">3.44</td></tr>
+</tbody></table></div>
+<h4>Mức dùng tài nguyên ở cùng mức tải</h4>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">Lõi CPU trung bình</th><th colspan="2" scope="colgroup">Công suất GPU trung bình (W)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.0</td><td class="num">0.0</td><td class="num">67</td><td class="num">67</td></tr>
+<tr><td>16</td><td class="num">0.2</td><td class="num">0.2</td><td class="num">83</td><td class="num"><strong>80</strong></td></tr>
+<tr><td>64</td><td class="num">0.9</td><td class="num"><strong>0.7</strong></td><td class="num"><strong>132</strong></td><td class="num">133</td></tr>
+<tr><td>128</td><td class="num">1.3</td><td class="num"><strong>0.9</strong></td><td class="num">161</td><td class="num"><strong>151</strong></td></tr>
+<tr><td>256</td><td class="num">1.8</td><td class="num">1.8</td><td class="num"><strong>173</strong></td><td class="num">182</td></tr>
+<tr><td>384</td><td class="num">2.5</td><td class="num">2.5</td><td class="num">179</td><td class="num"><strong>142</strong></td></tr>
+<tr><td>512</td><td class="num">3.0</td><td class="num"><strong>2.7</strong></td><td class="num">192</td><td class="num"><strong>185</strong></td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">RAM đỉnh (MiB)</th><th colspan="2" scope="colgroup">VRAM đỉnh (MiB)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">nemo.cpp</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>638</strong></td><td class="num">710</td><td class="num"><strong>1,802</strong></td><td class="num">1,876</td></tr>
+<tr><td>16</td><td class="num"><strong>675</strong></td><td class="num">791</td><td class="num"><strong>2,014</strong></td><td class="num">2,204</td></tr>
+<tr><td>64</td><td class="num"><strong>825</strong></td><td class="num">963</td><td class="num"><strong>2,852</strong></td><td class="num">3,038</td></tr>
+<tr><td>128</td><td class="num"><strong>876</strong></td><td class="num">886</td><td class="num"><strong>3,644</strong></td><td class="num">3,954</td></tr>
+<tr><td>256</td><td class="num"><strong>1,015</strong></td><td class="num">1,026</td><td class="num"><strong>5,476</strong></td><td class="num">5,984</td></tr>
+<tr><td>384</td><td class="num"><strong>1,103</strong></td><td class="num">2,278</td><td class="num"><strong>6,980</strong></td><td class="num">8,958</td></tr>
+<tr><td>512</td><td class="num"><strong>1,364</strong></td><td class="num">1,529</td><td class="num">9,892</td><td class="num"><strong>8,436</strong></td></tr>
+</tbody></table></div>
+<p>Với mỗi server, chúng tôi chọn cấu hình không có luồng lỗi, không có luồng nào được báo là tụt lại và P95 kết quả cuối trong một giây. Trong các cấu hình có P95 cuối chênh không quá 5 ms hoặc 10% so với mức nhanh nhất, lấy khoảng lớn hơn, chúng tôi chọn cấu hình có công suất GPU trung bình thấp nhất. Ở 512 luồng, không cấu hình nemo.cpp nào đã thử đạt các điều kiện đó, nên bảng ghi P95 cuối thấp nhất của nó. Chỉ vwedjat báo tiến độ xử lý theo từng luồng.</p>
+<p>Giới hạn batch của vwedjat theo thứ tự các hàng là 16, 16, 64, 32, 32, 64 và 128. Với nemo.cpp, giới hạn là 1,024 tới 384 luồng và 64 ở 512 luồng. Độ trễ đầu vào và độ trễ hàng đợi của nó đều bằng không tới 64 luồng, là 5 và 1 ms ở 128 và 256, và 20 và 5 ms ở 384 và 512.</p>
+<p>Ở mọi mức tải chung từ 16 luồng trở lên, P95 chữ đầu của cả hai server đều vượt một giây. Một lần chạy 40 giây so sánh hai server ở cùng mức tải. Nó không chứng minh server nào giữ được mức tải đó lâu hơn.</p>
+
+<h3 id="fp32">8.4 vwedjat và SGLang-Omni ở FP32</h3>
+<p>Chúng tôi chạy riêng một instance của từng server trên cùng RTX 4090 với trọng số FP32. Client gửi cùng audio theo gói 100 ms qua giao thức WebSocket gốc của từng server. Thời lượng các lần chạy giống mục 8.3.</p>
+<p>Ở 64 luồng, P95 chữ đầu là 1.31 s trên vwedjat và 1.43 s trên SGLang-Omni <a class="cite" href="#ref-5">[5]</a>. Sau khi audio kết thúc, P95 kết quả cuối lần lượt là 25 ms và 719 ms. Cả hai đều vượt mục tiêu một giây cho chữ đầu tiên.</p>
+<figure class="fig" id="fig-9"><div class="fig-box"><svg viewBox="0 0 820 294" role="img" aria-label="P95 kết quả cuối và VRAM đỉnh ở FP32. SGLang-Omni mất 719 ms ở 64 luồng và 37.9 giây ở 128. vwedjat mất 29 ms ở 128 và 252 ms ở 1,024 luồng."><rect x="54" y="6" width="16" height="4" fill="#c8102e"/><text x="76" y="12" class="s" text-anchor="start">vwedjat</text><rect x="154" y="6" width="16" height="4" fill="#1f5fa8"/><text x="176" y="12" class="s" text-anchor="start">SGLang-Omni</text><circle cx="290" cy="8" r="3.6" fill="white" stroke="#1f5fa8" stroke-width="1.8"/><text x="300" y="12" class="s" text-anchor="start">các luồng bị tụt lại</text><path d="M428 8h22" class="st"/><text x="458" y="12" class="s" text-anchor="start">mục tiêu 1 s</text><text x="54" y="34" class="b" text-anchor="start">Kết quả cuối, P95</text><path class="gd" d="M54 250.0h330"/><text x="47" y="254.0" class="s" text-anchor="end">0 s</text><path class="gd" d="M54 216.0h330"/><text x="47" y="220.0" class="s" text-anchor="end">0.2 s</text><path class="gd" d="M54 182.0h330"/><text x="47" y="186.0" class="s" text-anchor="end">0.4 s</text><path class="gd" d="M54 148.0h330"/><text x="47" y="152.0" class="s" text-anchor="end">0.6 s</text><path class="gd" d="M54 114.0h330"/><text x="47" y="118.0" class="s" text-anchor="end">0.8 s</text><path class="st" d="M54 80.0h330"/><text x="47" y="84.0" class="s" text-anchor="end">1 s</text><path class="gd" d="M54 46.0h330"/><text x="47" y="50.0" class="s" text-anchor="end">1.2 s</text><text x="66.0" y="268" class="s" text-anchor="middle">1</text><text x="104.25" y="268" class="s" text-anchor="middle">16</text><text x="142.5" y="268" class="s" text-anchor="middle">64</text><text x="180.75" y="268" class="s" text-anchor="middle">128</text><text x="219.0" y="268" class="s" text-anchor="middle">256</text><text x="257.25" y="268" class="s" text-anchor="middle">384</text><text x="295.5" y="268" class="s" text-anchor="middle">512</text><text x="333.75" y="268" class="s" text-anchor="middle">768</text><text x="372.0" y="268" class="s" text-anchor="middle">1,024</text><text x="219" y="287" class="s" text-anchor="middle">Số luồng mở</text><polyline points="66.0,248.13 104.25,246.31 142.5,245.82 180.75,245.07 219.0,243.53 257.25,242.79 295.5,241.92 333.75,235.88 372.0,207.25" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="248.13" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 luồng · 11 ms</title></circle><circle cx="104.25" cy="246.31" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 luồng · 22 ms</title></circle><circle cx="142.5" cy="245.82" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 luồng · 25 ms</title></circle><circle cx="180.75" cy="245.07" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 luồng · 29 ms</title></circle><circle cx="219.0" cy="243.53" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 luồng · 38 ms</title></circle><circle cx="257.25" cy="242.79" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 luồng · 42 ms</title></circle><circle cx="295.5" cy="241.92" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 luồng · 48 ms</title></circle><circle cx="333.75" cy="235.88" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 luồng · 83 ms</title></circle><circle cx="372.0" cy="207.25" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 luồng · 252 ms</title></circle><polyline points="66.0,246.29 104.25,241.24 142.5,127.74 180.75,46.0" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="66.0" cy="246.29" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 1 luồng · 22 ms</title></circle><circle cx="104.25" cy="241.24" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 16 luồng · 52 ms</title></circle><circle cx="142.5" cy="127.74" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 64 luồng · 719 ms</title></circle><circle cx="180.75" cy="46.0" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>SGLang-Omni · 128 luồng · 37.9 s</title></circle><text x="189.75" y="63.0" class="s" text-anchor="start">37.9 s, ngoài thang đo</text><text x="466" y="34" class="b" text-anchor="start">VRAM đỉnh, GiB</text><path class="gd" d="M466 250.0h330"/><text x="459" y="254.0" class="s" text-anchor="end">0</text><path class="gd" d="M466 209.2h330"/><text x="459" y="213.2" class="s" text-anchor="end">4</text><path class="gd" d="M466 168.4h330"/><text x="459" y="172.4" class="s" text-anchor="end">8</text><path class="gd" d="M466 127.6h330"/><text x="459" y="131.6" class="s" text-anchor="end">12</text><path class="gd" d="M466 86.8h330"/><text x="459" y="90.8" class="s" text-anchor="end">16</text><path class="gd" d="M466 46.0h330"/><text x="459" y="50.0" class="s" text-anchor="end">20</text><text x="478.0" y="268" class="s" text-anchor="middle">1</text><text x="516.25" y="268" class="s" text-anchor="middle">16</text><text x="554.5" y="268" class="s" text-anchor="middle">64</text><text x="592.75" y="268" class="s" text-anchor="middle">128</text><text x="631.0" y="268" class="s" text-anchor="middle">256</text><text x="669.25" y="268" class="s" text-anchor="middle">384</text><text x="707.5" y="268" class="s" text-anchor="middle">512</text><text x="745.75" y="268" class="s" text-anchor="middle">768</text><text x="784.0" y="268" class="s" text-anchor="middle">1,024</text><text x="631" y="287" class="s" text-anchor="middle">Số luồng mở</text><polyline points="478.0,214.58 516.25,212.55 554.5,204.98 592.75,195.77 631.0,179.93 669.25,163.14 707.5,128.28 745.75,96.8 784.0,66.52" fill="none" stroke="#c8102e" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="214.58" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1 luồng · 3.5 GiB</title></circle><circle cx="516.25" cy="212.55" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 16 luồng · 3.7 GiB</title></circle><circle cx="554.5" cy="204.98" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 64 luồng · 4.4 GiB</title></circle><circle cx="592.75" cy="195.77" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 128 luồng · 5.3 GiB</title></circle><circle cx="631.0" cy="179.93" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 256 luồng · 6.9 GiB</title></circle><circle cx="669.25" cy="163.14" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 384 luồng · 8.5 GiB</title></circle><circle cx="707.5" cy="128.28" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 512 luồng · 11.9 GiB</title></circle><circle cx="745.75" cy="96.8" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 768 luồng · 15.0 GiB</title></circle><circle cx="784.0" cy="66.52" r="2.9" stroke="white" stroke-width="0.7" fill="#c8102e"><title>vwedjat · 1,024 luồng · 18.0 GiB</title></circle><polyline points="478.0,212.81 516.25,209.92 554.5,195.41 592.75,187.9" fill="none" stroke="#1f5fa8" stroke-width="2" stroke-linejoin="round"/><circle cx="478.0" cy="212.81" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 1 luồng · 3.6 GiB</title></circle><circle cx="516.25" cy="209.92" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 16 luồng · 3.9 GiB</title></circle><circle cx="554.5" cy="195.41" r="2.9" stroke="white" stroke-width="0.7" fill="#1f5fa8"><title>SGLang-Omni · 64 luồng · 5.4 GiB</title></circle><circle cx="592.75" cy="187.9" r="3.6" stroke="#1f5fa8" stroke-width="1.8" fill="white"><title>SGLang-Omni · 128 luồng · 6.1 GiB</title></circle></svg></div><figcaption><b>Hình 9.</b> <b>vwedjat và SGLang-Omni, FP32.</b> Cùng trục với Hình 8. SGLang-Omni không có điểm nào sau 128 vì nó bị tụt lại ở đó.</figcaption></figure>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">P95 chữ đầu (s)</th><th colspan="2" scope="colgroup">P95 cuối (ms)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num">0.92</td><td class="num">0.92</td><td class="num"><strong>11</strong></td><td class="num">22</td></tr>
+<tr><td>16</td><td class="num"><strong>1.31</strong></td><td class="num">1.33</td><td class="num"><strong>22</strong></td><td class="num">52</td></tr>
+<tr><td>64</td><td class="num"><strong>1.31</strong></td><td class="num">1.43</td><td class="num"><strong>25</strong></td><td class="num">719</td></tr>
+<tr><td>128</td><td class="num"><strong>1.31</strong></td><td class="num">2.38</td><td class="num"><strong>29</strong></td><td class="num">37,882</td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">P99 cuối (ms)</th><th colspan="2" scope="colgroup">Tỷ lệ lỗi từ (%)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>11</strong></td><td class="num">22</td><td class="num">4.79</td><td class="num">4.79</td></tr>
+<tr><td>16</td><td class="num"><strong>22</strong></td><td class="num">59</td><td class="num">4.24</td><td class="num">4.28</td></tr>
+<tr><td>64</td><td class="num"><strong>25</strong></td><td class="num">843</td><td class="num">3.65</td><td class="num">3.68</td></tr>
+<tr><td>128</td><td class="num"><strong>35</strong></td><td class="num">38,184</td><td class="num">3.41</td><td class="num">3.43</td></tr>
+</tbody></table></div>
+<h4>Mức dùng tài nguyên ở cùng mức tải</h4>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">Lõi CPU trung bình</th><th colspan="2" scope="colgroup">Công suất GPU trung bình (W)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>0.0</strong></td><td class="num">0.1</td><td class="num"><strong>69</strong></td><td class="num">70</td></tr>
+<tr><td>16</td><td class="num"><strong>0.3</strong></td><td class="num">1.0</td><td class="num"><strong>97</strong></td><td class="num">107</td></tr>
+<tr><td>64</td><td class="num"><strong>1.1</strong></td><td class="num">2.4</td><td class="num">171</td><td class="num"><strong>115</strong></td></tr>
+<tr><td>128</td><td class="num"><strong>1.7</strong></td><td class="num">2.6</td><td class="num">202</td><td class="num"><strong>111</strong></td></tr>
+</tbody></table></div>
+<div class="table-scroll"><table class="zip-capacity">
+<thead><tr><th rowspan="2" scope="col">Số luồng</th><th colspan="2" scope="colgroup">RAM đỉnh (MiB)</th><th colspan="2" scope="colgroup">VRAM đỉnh (MiB)</th></tr>
+<tr><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th><th class="num" scope="col">vwedjat</th><th class="num" scope="col">SGLang-Omni</th></tr></thead>
+<tbody>
+<tr><td>1</td><td class="num"><strong>649</strong></td><td class="num">2,784</td><td class="num"><strong>3,556</strong></td><td class="num">3,734</td></tr>
+<tr><td>16</td><td class="num"><strong>688</strong></td><td class="num">2,874</td><td class="num"><strong>3,760</strong></td><td class="num">4,024</td></tr>
+<tr><td>64</td><td class="num"><strong>795</strong></td><td class="num">3,392</td><td class="num"><strong>4,520</strong></td><td class="num">5,480</td></tr>
+<tr><td>128</td><td class="num"><strong>866</strong></td><td class="num">3,494</td><td class="num"><strong>5,444</strong></td><td class="num">6,234</td></tr>
+</tbody></table></div>
+<p>Mỗi server có tám slot dự phòng. Ở 1, 16, 64 và 128 luồng, vwedjat dùng giới hạn batch 16, 16, 64 và 64. SGLang-Omni dùng 8, 16, 64 và 64. Đơn vị audio đầu vào nội bộ của nó là 100 ms với một luồng và 320 ms với các mức tải khác. Mặc định là 20 ms, và với giá trị đó server bị tụt lại ở 16 luồng. Chúng tôi cũng nâng giới hạn 64 kết nối realtime của nó.</p>
+<p>Một instance không phải cấu hình mà SGLang-Omni khuyến nghị cho loại GPU này. <a href="https://github.com/sgl-project/sglang-omni/blob/main/docs/basic_usage/mps_dp.md">Tài liệu của họ</a> mặc định chạy hai bản sao của mô hình này trên một RTX 4090 D. Chúng tôi cho mọi server trong bài viết này một instance, nên các số liệu này không cho thấy SGLang-Omni đạt được gì khi chạy nhiều bản sao.</p>
+<p>SGLang-Omni dùng độ trễ gom batch 2 ms tới 64 luồng. Ở 128 luồng, không cấu hình nào đã thử đạt mục tiêu một giây cho kết quả cuối. Bảng ghi P95 cuối thấp nhất chúng tôi đo được ở đó, 37.882 s với độ trễ gom 10 ms. Với cùng giới hạn batch và độ trễ gom 2 ms, P95 cuối là 43.378 s.</p>
+
+<h4>vwedjat ở hơn 128 luồng</h4>
+<p>Chúng tôi dừng SGLang-Omni ở 128 luồng vì không cấu hình nào của nó theo kịp ở đó. Chúng tôi không đo các mức giữa 64 và 128, nên giới hạn của nó với một instance nằm đâu đó trong khoảng này. vwedjat chạy tiếp ở FP32 với các lần chạy cùng thời lượng, và mọi luồng đều theo kịp tới 1,024, mức cao nhất chúng tôi thử.</p>
+<div class="table-scroll"><table>
+<thead><tr><th>Số luồng</th><th class="num">P95 chữ đầu<br>s</th><th class="num">P95 cuối<br>ms</th><th class="num">WER<br>%</th><th class="num">Lõi CPU<br>trung bình</th><th class="num">RAM đỉnh<br>MiB</th><th class="num">VRAM đỉnh<br>MiB</th><th class="num">Công suất trung bình<br>W</th></tr></thead>
+<tbody>
+<tr><td>256</td><td class="num">1.32</td><td class="num">38</td><td class="num">3.44</td><td class="num">2.3</td><td class="num">989</td><td class="num">7,034</td><td class="num">230</td></tr>
+<tr><td>384</td><td class="num">1.32</td><td class="num">42</td><td class="num">3.40</td><td class="num">2.5</td><td class="num">1,096</td><td class="num">8,720</td><td class="num">243</td></tr>
+<tr><td>512</td><td class="num">1.32</td><td class="num">48</td><td class="num">3.42</td><td class="num">3.4</td><td class="num">1,352</td><td class="num">12,218</td><td class="num">253</td></tr>
+<tr><td>768</td><td class="num">1.34</td><td class="num">83</td><td class="num">3.39</td><td class="num">3.8</td><td class="num">1,570</td><td class="num">15,380</td><td class="num">281</td></tr>
+<tr><td>1,024</td><td class="num">1.38</td><td class="num">252</td><td class="num">3.38</td><td class="num">4.7</td><td class="num">1,703</td><td class="num">18,418</td><td class="num">298</td></tr>
+</tbody></table></div>
+<p>Giới hạn batch là 64 ở 256 luồng và 128 ở các mức cao hơn. P95 chữ đầu vẫn trên một giây ở mọi mức tải, giống như Q8. FP32 cần nhiều bộ nhớ và điện hơn Q8: ở 1,024 luồng, nó dùng 18.0 GiB VRAM và 298 W, so với 15.1 GiB và 251 W của Q8 với giới hạn batch 64.</p>
+
+<h2 id="conclusion">9. Hạn chế và kết luận</h2>
+<p>Một RTX 4090 xử lý kịp 1,024 luồng trong 60 giây. Tuy nhiên, ngay ở mức 16 luồng, P95 của thời gian chờ chữ đầu tiên đã vượt một giây. Với ứng dụng hiển thị chữ trong lúc nói, đây là phần cần cải thiện trước.</p>
+
+<p>Bài đo dùng giọng đọc tiếng Anh trên cùng máy, chưa tính độ trễ Internet hoặc thời gian phát hiện người dùng đã nói xong. <strong>Chưa có mức tải nào được xác nhận đạt cả hai ngưỡng một giây trong 5 phút.</strong></p>
+
+<h2 id="reproduce">10. Tự chạy thử</h2>
+<p>Để chạy lại bài đo, dùng mã nguồn <strong>vwedjat <a href="https://github.com/dotieuthien/vwedjat/releases/tag/v0.0.2">v0.0.2</a></strong> cho cả server và công cụ tạo tải. Các phiên bản sau có thể thay đổi tùy chọn dòng lệnh, cấu hình mặc định và hiệu năng.</p>
+<p>Các lệnh này chạy lại phép đo Q8 ở mục 8.1 và 8.2. Biên dịch và khởi động vwedjat trong terminal thứ nhất.</p>
+<pre><code class="language-bash">cmake --preset cuda-release -DCMAKE_CUDA_ARCHITECTURES=native
+cmake --build --preset cuda-release
+build/cuda-release/bin/vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
+    --served-model-name nemotron --device CUDA0 --port 8090 --max-running-requests 1024 \
+    --asr.engine.max_slots 1024 --asr.engine.max_batch_size 128 --enable-metrics</code></pre>
+<p>Ở một terminal khác, làm theo <a href="../../docs/benchmarking/">hướng dẫn cài đặt benchmark</a> để cài các thư viện cho client, rồi bắt đầu loạt test.</p>
+<pre><code class="language-bash">python -m benchmarks --base-url http://127.0.0.1:8090 --model nemotron \
+  --mode realtime --dataset librispeech-clean --shuffle 17 --seed 17 \
+  --concurrency 640,768,896,1024 --duration 60 --warmup 15 --refine 0 --stop 1000</code></pre>
+<p>Để kiểm tra tải liên tục trong 5 phút, đặt <code>--duration 300</code>. Xem <a href="../../docs/models/nemotron/">cấu hình Nemotron</a> để chọn số slot và kích thước batch phù hợp với bộ nhớ GPU.</p>
+
+<h2 id="references">Tài liệu tham khảo</h2>
+<ol class="refs">
+  <li id="ref-1">ggml contributors. <a href="https://github.com/ggml-org/ggml">ggml: Tensor library for machine learning</a>.</li>
+  <li id="ref-2">NVIDIA. <a href="https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b">nemotron-3.5-asr-streaming-0.6b</a>. Model card, 2026.</li>
+  <li id="ref-3">V. Noroozi et al. <a href="https://arxiv.org/abs/2312.17279">Stateful Conformer with Cache-based Inference for Streaming Automatic Speech Recognition</a>. ICASSP 2024.</li>
+  <li id="ref-4">V. Panayotov et al. <a href="https://www.openslr.org/12">LibriSpeech: An ASR corpus based on public domain audio books</a>. ICASSP 2015.</li>
+  <li id="ref-5">Các bản cài đặt server dùng trong so sánh. <a href="https://github.com/NVIDIA/NeMo-Speech.cpp/tree/v0.4.0">NeMo-Speech.cpp v0.4.0</a> và <a href="https://github.com/sgl-project/sglang-omni">SGLang-Omni</a>.</li>
+</ol>
+      </article>
+    </div>
+
+    <aside class="toc">
+      <div class="toc-title">Trong trang này</div>
+      <nav data-toc></nav>
+    </aside>
+  </div>
+</main>
+
+<footer data-site-footer></footer>
+</body>
+</html>

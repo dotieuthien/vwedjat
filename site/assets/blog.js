@@ -3,6 +3,7 @@
 // <button id="X-play">, <input id="X-frame"> and <span id="X-label">.
 const VwBlog = (function () {
   const FONT = "Montserrat, Helvetica, Arial, sans-serif";
+  const VI = document.documentElement.lang === "vi";
   const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
   // o: { id, w, h, frames, ms, still, draw(ctx, frame, font), label(frame) }: draws frame
@@ -18,7 +19,7 @@ const VwBlog = (function () {
     const show = () => {
       ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, o.w, o.h);
       o.draw(ctx, frame, font);
-      slider.value = frame; label.textContent = o.label(frame); play.textContent = playing ? "Pause" : "Play";
+      slider.value = frame; label.textContent = o.label(frame); play.textContent = playing ? (VI ? "Tạm dừng" : "Pause") : (VI ? "Phát" : "Play");
     };
     play.addEventListener("click", () => { playing = !playing; show(); });
     slider.addEventListener("input", () => { frame = +slider.value; playing = false; show(); });
@@ -36,7 +37,7 @@ const VwBlog = (function () {
     const bytes = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
     audio = audio || Promise.all([
       fetch((document.body.dataset.root || "") + "assets/blog-example.json").then((r) => r.json()),
-      document.fonts ? document.fonts.load("15px Montserrat").catch(() => {}) : null,
+      document.fonts ? document.fonts.load("15px Montserrat", VI ? "aắđ" : "a").catch(() => {}) : null,
     ]).then(([d]) => {
       d.wave = new Int8Array(bytes(d.wave).buffer); d.fbank = bytes(d.fbank); d.lut = bytes(d.lut);
       d.image = document.createElement("canvas"); d.image.width = d.T; d.image.height = d.mels;
@@ -62,5 +63,5 @@ const VwBlog = (function () {
     }
     ctx.stroke();
   }
-  return { animate, example, wave, INK: "#141414", MUTED: "#6b6b6b", RED: "#c8102e", BLUE: "#1f5fa8", GRID: "#e4e0d8", YELLOW: "rgba(245,196,0,0.28)" };
+  return { VI, animate, example, wave, INK: "#141414", MUTED: "#6b6b6b", RED: "#c8102e", BLUE: "#1f5fa8", GRID: "#e4e0d8", YELLOW: "rgba(245,196,0,0.28)" };
 })();

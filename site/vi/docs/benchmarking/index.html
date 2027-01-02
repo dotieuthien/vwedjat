@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Đo hiệu năng · vwedjat</title>
+  <meta name="description" content="Đo độ trễ, độ chính xác và khả năng xử lý đồng thời cùng nhau.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="benchmarking">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Đo hiệu năng</h1>
+      <p class="lead">Dùng <code>python -m benchmarks</code> để đo thời gian phản hồi của server qua HTTP hoặc WebSocket. Để đo trực tiếp trên máy, xem <a href="../cli/#bench">vwedjat bench</a>.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Cách gửi âm thanh</th><th scope="col">Chế độ</th><th scope="col">Cách tính <code>--concurrency</code></th></tr></thead>
+        <tbody>
+          <tr><td><a href="#live">Nói vào micro</a></td><td><code>realtime</code></td><td>Số kết nối đang mở</td></tr>
+          <tr><td><a href="#files">Gửi nhiều file cùng lúc</a></td><td><code>burst</code></td><td>Số file gửi cùng lúc</td></tr>
+          <tr><td><a href="#users">Gửi file sau mỗi lượt nói</a></td><td><code>sustain</code></td><td>Số người dùng mô phỏng</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="setup">Chuẩn bị</h2>
+      <p>Mở hai terminal tại thư mục gốc của <a href="https://github.com/dotieuthien/vwedjat">repo vwedjat</a>. Trong terminal thứ nhất, cài công cụ tạo tải bằng <code>uv</code>.</p>
+      <pre><code class="language-bash">uv venv
+uv pip install -r benchmarks/requirements.txt
+source .venv/bin/activate</code></pre>
+      <p>Chạy các lệnh <code>python -m benchmarks</code> trong terminal này. Công cụ tự tải LibriSpeech test-clean lần đầu và kết nối đến <code>http://127.0.0.1:8080</code>. Dùng <code>--base-url</code> để đổi địa chỉ.</p>
+
+      <h2 id="live">Realtime với Nemotron</h2>
+      <strong>Terminal 2.</strong> Chạy <a href="../models/nemotron/">Nemotron</a> và bật metrics để kiểm tra tiến độ xử lý.
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
+  --port 8080 --enable-metrics</code></pre>
+      <strong>Terminal 1.</strong> Thử lần lượt 1, 16 và 64 luồng. Mỗi luồng gửi 10 gói mỗi giây, mỗi gói chứa 100 ms âm thanh, kể cả khi đang đợi kết quả.
+      <pre><code class="language-bash">python -m benchmarks --mode realtime --concurrency 1,16,64 \
+  --duration 300 --warmup 15</code></pre>
+      <p>Mỗi mức tải có 15 giây khởi động và 5 phút đo. Thêm <code>--refine 0</code> nếu chỉ muốn chạy đúng các mức đã chọn.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Chỉ số cần đọc</th><th scope="col">Khi nào bắt đầu tính giờ</th><th scope="col">Khi nào dừng</th></tr></thead>
+        <tbody>
+          <tr><td>Chữ đầu tiên</td><td>Audio bắt đầu, tính cả khoảng lặng ở đầu</td><td>Nhận được chữ đầu tiên</td></tr>
+          <tr><td>Kết quả cuối</td><td>Gửi hết âm thanh</td><td>Nhận đủ văn bản</td></tr>
+
+        </tbody>
+      </table></div>
+      <p>Nếu chênh lệch giữa thời lượng âm thanh đã gửi và đã xử lý tăng liên tục, server đang xử lý chậm hơn tốc độ gửi.</p>
+      <div class="callout"><div class="callout-title">Đọc riêng hai chỉ số độ trễ</div>
+      <p>Trong <a href="../../blog/nemotron-asr-streaming/#continuous">lần đo 60 giây với 1,024 luồng</a>, P95 sau khi nói xong chỉ là 135 ms. Tuy nhiên, P95 để thấy chữ đầu tiên là 1.37 giây, vượt mục tiêu một giây.</p></div>
+      <p>Nếu ứng dụng mở kết nối mới sau mỗi câu, thêm <code>--realtime-workload sessions</code>. Khi tăng số luồng, kiểm tra <a href="../models/nemotron/#cuda-slots-and-batch-size">số slot và VRAM</a>.</p>
+
+      <h2 id="offline">Gửi file với Zipformer</h2>
+      <strong>Terminal 2.</strong> Dừng Nemotron nếu đang dùng cổng 8080 rồi chạy Zipformer. Giữ server này cho cả hai bài đo bên dưới.
+      <pre><code class="language-bash">vwedjat serve --model dotieuthien/zipformer-en --load-format safetensors --port 8080 --enable-metrics</code></pre>
+      <h3 id="files">Burst · nhiều file cùng lúc</h3>
+      <strong>Terminal 1.</strong> Mỗi vòng gửi một nhóm file cùng lúc rồi đợi đủ kết quả. Lặp lại 5 vòng ở mỗi mức tải.
+      <pre><code class="language-bash">python -m benchmarks --mode burst --concurrency 1,16,64,128 \
+  --lengths 10,mixed --repeats 5 --seed 17</code></pre>
+      <code>10</code> ghép các câu thành bản ghi dài khoảng 10 giây. <code>mixed</code> giữ nguyên độ dài từng bản ghi. So sánh P95 của từng nhóm riêng.
+
+      <h3 id="users">Sustain · gửi file sau mỗi lượt nói</h3>
+      <p>Ví dụ này mô phỏng mỗi người dùng nói trong 50% thời gian. Client gửi bản ghi mới theo lịch, kể cả khi chưa nhận được kết quả trước đó.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode sustain --concurrency 16,64,128 \
+  --speech-ratio 0.5 --duration 300 --warmup 15</code></pre>
+      <code>delay</code> tính từ khi nói xong đến khi nhận đủ văn bản. Nếu chỉ số này tăng nhưng thời gian xử lý từng yêu cầu vẫn ổn định, hãy kiểm tra hàng chờ phía client.
+      <details><summary>Đặt số yêu cầu mỗi giây</summary>
+      <p>Thử lần lượt 2, 4, 8 và 16 yêu cầu mỗi giây. Client chọn ngẫu nhiên thời điểm gửi và giới hạn ở 256 yêu cầu đồng thời.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode sustain --request-rate 2,4,8,16 \
+  --max-concurrency 256</code></pre>
+      </details>
+
+      <h2 id="results">Đọc kết quả</h2>
+      <p>Mỗi lần chạy tạo một thư mục trong <code>bench-results/</code>. Xem tổng hợp ở <code>results.json</code> và tra từng yêu cầu trong <code>requests.jsonl</code>.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Trạng thái</th><th scope="col">Ý nghĩa</th><th scope="col">Bước tiếp theo</th></tr></thead>
+        <tbody>
+          <tr><td><strong>PASS</strong></td><td>Mức tải đạt các kiểm tra áp dụng.</td><td>Thử mức cao hơn để tìm giới hạn.</td></tr>
+          <tr><td><strong>FAIL</strong></td><td>Ít nhất một tiêu chí không đạt.</td><td>Đọc lý do in dưới dòng đó. Kiểm tra <a href="../monitoring/">metrics của server</a> ở mức tải ấy.</td></tr>
+          <tr><td><strong>INVALID</strong></td><td>Client không tạo ra được phép đo đáng tin.</td><td>Kiểm tra CPU, số file mở và nhịp gửi gói của client. Chạy lại mức đó trước khi tính vào kết quả.</td></tr>
+        </tbody>
+      </table></div>
+      <p>P95 bằng một giây nghĩa là 95% mẫu có độ trễ không quá một giây. RTFx cho biết số giây âm thanh xử lý được trong một giây thực.</p>
+      <h3>Đọc kết quả gửi file</h3>
+      <p>Xem <code>capacity</code>. Với burst, ghi số file lớn nhất đạt yêu cầu cho từng nhóm độ dài. Với sustain, ghi số người dùng và tỷ lệ thời gian nói hoặc số yêu cầu mỗi giây. Ghi kèm P95 và thời lượng đo.</p>
+      <h3>Đọc kết quả realtime</h3>
+      <p>Trong <code>capacity_bounds</code>, xem <code>verified_processing_capacity</code> để biết số luồng vừa đạt tiêu chí phía client vừa có dữ liệu xác nhận server xử lý kịp. Nếu thiếu giá trị này, hãy kiểm tra tiến độ trước khi công bố kết quả.</p>
+      <ul>
+      <li><code>client_sla_capacity</code> chỉ xét các tiêu chí đo từ client.</li>
+      <li><code>processing_capacity</code> tính cả các mức tải xử lý kịp âm thanh nhưng vượt ngưỡng độ trễ.</li>
+      </ul>
+      <p>Khi so sánh các lần chạy, ghi lại thời lượng, P95 chữ đầu, P95 kết quả cuối và tỷ lệ lỗi từ (WER).</p>
+
+      <h2 id="checks">Xử lý kết quả bất thường</h2>
+      <details><summary>Thiếu dữ liệu xác nhận tiến độ</summary>
+      <p>Với <code>--progress auto</code>, client đối chiếu tiến độ từng luồng với bộ đếm của server. Kết quả cuối không cho biết server có từng xử lý chậm hơn tốc độ gửi hay không.</p>
+      <p>Chạy riêng một mô hình và kiểm tra <a href="../monitoring/#diagnose">lượng âm thanh tồn đọng</a>. Hai mô hình có cùng nhãn kiến trúc sẽ dùng chung số liệu. Dùng <code>--metrics-model</code> để chỉ định nhãn khi cần.</p>
+      <p>Mặc định, khi xác minh bằng sự kiện, ít nhất 99% số luồng phải báo tiến độ và tốc độ xử lý phải đạt ít nhất 99% tốc độ yêu cầu. Dữ liệu mâu thuẫn sẽ khiến client không thể xác minh.</p>
+      </details>
+      <details><summary>Chỉ vài luồng bị chậm</summary>
+      <p>Kiểm tra luồng chậm nhất trước khi đổi <code>--sla-lag</code>. Với Nemotron, một gói 100 ms và một đoạn xử lý 320 ms đã có thể tạo ra chênh lệch 420 ms.</p>
+      <p>Nếu client gửi trễ hơn 50 ms ở trên 1% số gói, phép đo có thể bị đánh dấu INVALID. Kiểm tra cả tải CPU phía client và tốc độ nhận của server.</p>
+      </details>
+      <details><summary>Độ chính xác thay đổi khi có tải</summary>
+      <p>Client chọn tối đa 16 mẫu để so sánh với kết quả khi gửi riêng. Mặc định, WER tăng hơn một điểm phần trăm là không đạt. Nếu thiếu kết quả đối chiếu, chưa thể kết luận về độ chính xác.</p>
+      <p>Sau khi đổi trọng số, dùng <code>--wer-baseline-refresh</code> hoặc đặt <code>--checkpoint-id</code> mới. Dùng <code>--wer-baseline-pace 1</code> nếu việc nhận dạng phụ thuộc vào nhịp gửi gói.</p>
+      </details>
+      <details><summary>Request nhận HTTP 503</summary>
+      <p>Kiểm tra <a href="../server/#load-control">giới hạn của server</a>. Nếu đang mô phỏng môi trường triển khai, giữ nguyên giới hạn thực tế.</p>
+      </details>
+      <details><summary>So sánh các kiểu tải</summary>
+      <p>Dùng <code>closed</code> để giữ số yêu cầu đang xử lý ở mức cố định. Dùng <code>suite</code> trên server streaming để so sánh gửi file, nói trực tiếp và kết hợp cả hai.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode closed --concurrency 1,8,32</code></pre>
+      <pre><code class="language-bash">python -m benchmarks --mode suite --quick</code></pre>
+      </details>
+      <p>Xem <a href="../monitoring/#resources">cách đo CPU, RAM, VRAM và công suất GPU</a>. Dùng <code>python -m benchmarks --help</code> để tra các tùy chọn còn lại.</p>
+      <h2 id="s2s">Thử nghiệm hội thoại hai chiều</h2>
+      <p>vwedjat chưa hỗ trợ S2S. Để kiểm tra công cụ tạo tải bằng âm thanh giả lập, kích hoạt cùng môi trường Python trong terminal thứ hai rồi chạy lệnh sau.</p>
+      <pre><code class="language-bash">python -m benchmarks.s2s.mock_server --port 8000 --max-sessions 2</code></pre>
+      <p>Trong terminal thứ nhất, thử lần lượt hai chế độ.</p>
+      <pre><code class="language-bash">python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode realtime --scenario tone --concurrency 1,2 --warmup 1 --duration 2 --repeats 1
+python -m benchmarks --task s2s --model mock --base-url http://127.0.0.1:8000 \
+  --mode burst --scenario silence --lengths 1,2 --concurrency 1,2 --repeats 1</code></pre>
+      <p>Kết quả chỉ phản ánh server giả lập. Xem thêm <a href="https://github.com/dotieuthien/vwedjat/tree/main/benchmarks/s2s">hướng dẫn đo S2S</a>.</p>
+
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Metrics và trace · vwedjat</title>
+  <meta name="description" content="Xem độ trễ ASR, lượng audio tồn, hàng chờ của stage, CPU, RAM và GPU. Mở trace trên máy bằng Perfetto.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="monitoring">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Metrics và trace</h1>
+      <p class="lead">Dùng Prometheus để theo dõi tải trên server. Khi cần xem thời gian chạy từng bước của mô hình, <a href="#tracing">ghi trace</a> với một file WAV.</p>
+
+      <h2 id="setup">Xem metrics trực tiếp</h2>
+      <p>Thêm <code>--enable-metrics</code> khi khởi động server. Nếu đã bật tùy chọn này, bạn có thể bỏ qua bước khởi động.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
+  --port 8080 --enable-metrics</code></pre>
+      <p>Mở terminal khác để xem số slot mỗi stage.</p>
+      <pre><code class="language-bash">curl -fsS http://127.0.0.1:8080/metrics | grep &quot;^vwedjat_stage_max_slots&quot;</code></pre>
+      <p>Ví dụ với encoder của Nemotron, bạn sẽ thấy dòng sau.</p>
+      <pre><code class="language-plaintext">vwedjat_stage_max_slots{model=&quot;nemotron-3.5-asr-streaming&quot;,stage=&quot;encoder&quot;} 64</code></pre>
+      <p>Giá trị 64 cho biết encoder có chỗ lưu trạng thái của 64 phiên. Để biết bao nhiêu phiên đáp ứng yêu cầu độ trễ, chạy <a href="../benchmarking/#live">bài đo realtime</a>.</p>
+
+      <h2 id="dashboard">Mở dashboard</h2>
+      <p>Từ thư mục gốc của repo, khởi động các container Prometheus và Grafana có sẵn.</p>
+      <pre><code class="language-bash">docker compose -f examples/monitoring/docker-compose.yaml up -d</code></pre>
+      <p>Mở <a href="http://localhost:3000">Grafana</a>, chọn mô hình và gửi vài yêu cầu. Prometheus lấy mẫu 5 giây một lần. Chạy các truy vấn bên dưới trong <a href="http://localhost:9090">Prometheus</a>.</p>
+      <details><summary>Dashboard trống</summary>
+      <p>Mở <a href="http://localhost:9090/targets">trang Targets</a>. Nếu <code>host.docker.internal:8080</code> báo DOWN, kiểm tra xem container có kết nối được đến server không. Server mặc định chỉ nhận kết nối trên máy. Dùng <code>--host</code> với địa chỉ nội bộ mà Docker truy cập được, cập nhật <code>examples/monitoring/prometheus.yaml</code> rồi khởi động lại Prometheus.</p>
+      <p>Một số biểu đồ chỉ có dữ liệu sau khi yêu cầu đầu tiên hoàn tất. Kiểm tra bộ lọc <code>model</code> theo tên kiến trúc tại <code>/v1/models</code>.</p>
+      </details>
+      <details><summary>Tắt dashboard</summary>
+      <pre><code class="language-bash">docker compose -f examples/monitoring/docker-compose.yaml down</code></pre>
+      </details>
+
+      <h2 id="diagnose">Tìm nguyên nhân gây chậm</h2>
+      <ul>
+        <li>Nếu văn bản ngày càng chậm so với giọng nói, so sánh lượng âm thanh nhận vào và xử lý xong.</li>
+        <li>Nếu chỉ chậm khi nhiều người cùng gửi file, kiểm tra hàng chờ và số slot đang dùng ở từng stage.</li>
+        <li>Nếu chữ đầu tiên xuất hiện muộn ngay cả với một phiên, kiểm tra khoảng lặng đầu bản ghi.</li>
+      </ul>
+      <h3>Lượng âm thanh chưa xử lý</h3>
+      <pre><code class="language-plaintext">vwedjat_audio_backlog_seconds</code></pre>
+      <p>Chỉ số này cộng dồn thời lượng âm thanh còn chờ trên tất cả các phiên. Ví dụ, 64 phiên còn 0.25 giây mỗi phiên sẽ hiển thị 16 giây.</p>
+      <p>Sau một đợt gửi file, giá trị này thường tăng rồi giảm. Nếu nó tăng liên tục dù số phiên không đổi, hãy so sánh hai tốc độ sau.</p>
+      <pre><code class="language-plaintext">rate(vwedjat_audio_input_seconds_total[1m])</code></pre>
+      <pre><code class="language-plaintext">rate(vwedjat_audio_processed_seconds_total[1m])</code></pre>
+      <p>Ví dụ, nếu mỗi giây server nhận 64 giây âm thanh và xử lý xong 60 giây, lượng tồn tăng thêm 4 giây. Kiểm tra <code>vwedjat_audio_dropped_seconds_total</code> để biết có âm thanh bị bỏ qua do lỗi hoặc hủy yêu cầu hay không.</p>
+      <h3>Hàng chờ và thời gian chạy của từng stage</h3>
+      <pre><code class="language-plaintext">vwedjat_stage_queue_reqs</code></pre>
+      <pre><code class="language-plaintext">rate(vwedjat_stage_busy_seconds_total[1m])</code></pre>
+      <p>Giá trị 0.95 ở truy vấn thứ hai nghĩa là stage dành 95% thời gian trong phút vừa qua để chạy batch. Nếu hàng chờ của stage đó cũng tăng, kiểm tra kích thước và thời gian chạy mỗi batch. Mức sử dụng GPU được đo riêng.</p>
+      <h3>Độ trễ phía server</h3>
+      <p>Truy vấn sau ước tính P95 theo giây cho các phiên kết thúc trong 5 phút gần nhất. Dùng <a href="../benchmarking/">client benchmark</a> nếu cần tính cả độ trễ mạng.</p>
+      <pre><code class="language-plaintext">histogram_quantile(0.95,
+  sum by (le, model) (
+    rate(vwedjat_final_latency_seconds_bucket[5m])
+  )
+)</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Câu hỏi về ASR</th><th scope="col">Histogram của server</th><th scope="col">Khoảng thời gian</th></tr></thead>
+        <tbody>
+          <tr><td>Streaming · chữ đầu tiên</td><td><code>vwedjat_time_to_first_output_seconds</code></td><td>Từ lúc gửi đến kết quả đầu tiên</td></tr>
+          <tr><td>Streaming · kết quả cuối</td><td><code>vwedjat_final_latency_seconds</code></td><td>Từ lúc hết đầu vào đến kết quả cuối</td></tr>
+          <tr><td>Offline · toàn bộ request</td><td><code>vwedjat_e2e_request_latency_seconds</code></td><td>Từ lúc gửi đến kết quả cuối</td></tr>
+        </tbody>
+      </table></div>
+      <p>Để đổi truy vấn, thay tên histogram và giữ hậu tố <code>_bucket</code>. Thời lượng đầy đủ của một phiên trực tiếp bao gồm cả thời gian người dùng đang nói.</p>
+
+      <h2 id="resources">Đo mức dùng tài nguyên</h2>
+      <p>Chạy công cụ đo trên cùng máy với server. Trong <a href="../benchmarking/#setup">môi trường Python đã cài</a>, thêm hai thư viện sau rồi tìm mã tiến trình (PID) của server.</p>
+      <pre><code class="language-bash">uv pip install psutil nvidia-ml-py
+pgrep -fl vwedjat</code></pre>
+      <p>Thay <code>12345</code> bằng PID vừa tìm được. Ví dụ này dùng file WAV. Nếu đo luồng trực tiếp, thêm <code>--server-pid</code> vào lệnh <code>realtime</code>.</p>
+      <pre><code class="language-bash">python -m benchmarks --mode burst --lengths 10,mixed \
+  --concurrency 16,64 --server-pid 12345</code></pre>
+      <code>psutil</code> đo số lõi CPU đang dùng và mức RAM cao nhất (RSS, MiB) của tiến trình. <code>nvidia-ml-py</code> đo mức sử dụng, VRAM và công suất của toàn bộ GPU 0, kể cả tải từ tiến trình khác. Chu kỳ lấy mẫu 100 ms có thể bỏ sót các đỉnh ngắn. Ô trống nghĩa là thiếu dữ liệu.
+
+      <h2 id="metrics">Bảng tra metrics</h2>
+      <p>Counter ghi tổng tích lũy, gauge ghi giá trị hiện tại, histogram nhóm các mẫu theo khoảng. Dùng <code>rate()</code> để tính tốc độ tăng của counter.</p>
+      <details><summary>Request và lỗi</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Ý nghĩa</th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat_num_requests_total</code></td><td>Số request đã nhận</td></tr>
+          <tr><td><code>vwedjat_num_active_requests</code></td><td>Số request đang trong pipeline</td></tr>
+          <tr><td><code>vwedjat_num_failed_requests_total</code></td><td>Số request kết thúc bằng lỗi</td></tr>
+          <tr><td><code>vwedjat_num_aborted_requests_total</code></td><td>Số request bị client hủy</td></tr>
+        </tbody>
+      </table></div>
+      </details>
+      <details><summary>Slot, batch và các bước của mô hình</summary>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">Metric</th><th scope="col">Ý nghĩa</th></tr></thead>
+        <tbody>
+          <tr><td><code>vwedjat_stage_running_reqs</code></td><td>Số request đang giữ slot</td></tr>
+          <tr><td><code>vwedjat_stage_max_slots</code></td><td>Số slot cấu hình cho stage này</td></tr>
+          <tr><td><code>vwedjat_stage_queue_reqs</code></td><td>Số request đang chờ slot</td></tr>
+          <tr><td><code>vwedjat_stage_batch_size</code></td><td>Số request trong mỗi batch</td></tr>
+          <tr><td><code>vwedjat_stage_batch_latency_seconds</code></td><td>Thời gian mỗi batch</td></tr>
+          <tr><td><code>vwedjat_stage_busy_seconds_total</code></td><td>Tổng thời gian chạy batch</td></tr>
+          <tr><td><code>vwedjat_model_span_seconds</code></td><td>Thời lượng của một bước có tên trong mô hình, nhận biết qua nhãn span</td></tr>
+        </tbody>
+      </table></div>
+      </details>
+
+      <h2 id="tracing">Ghi trace cho một file WAV</h2>
+      <p>Thay <code>speech.wav</code> bằng một bản ghi ngắn trên máy.</p>
+      <pre><code class="language-bash">vwedjat bench --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
+  --trace out.json speech.wav</code></pre>
+      <p>Mở <code>out.json</code> trong <a href="https://ui.perfetto.dev">Perfetto</a> và phóng to batch cần kiểm tra. Trace chỉ ghi các vòng đo trong tiến trình <code>vwedjat bench</code>.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cohere Transcribe 2.0 · vwedjat</title>
+  <meta name="description" content="Chạy Cohere Transcribe 2.0 để nhận dạng tiếng nói offline bằng 14 ngôn ngữ, từ safetensors hoặc GGUF, và ước lượng số file đến cùng lúc.">
+  <link rel="icon" href="../../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../../assets/site.js"></script>
+</head>
+<body data-root="../../../../" data-doc="cohere-transcribe-2">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <a href="../">Danh sách mô hình</a>
+      <h1>Cohere Transcribe 2.0</h1>
+      <p class="lead">Cohere Transcribe 2.0 chuyển bản ghi thành văn bản có dấu câu, hỗ trợ 14 ngôn ngữ. Mô hình chỉ nhận file âm thanh.</p>
+      <h2 id="start">Khởi động server</h2>
+      <p>Dùng vwedjat từ phiên bản 0.0.3. Chọn một trong hai lệnh dưới đây.</p>
+      <h3 id="gguf">GGUF (Q8_0)</h3>
+      <p>vwedjat tự tải cả encoder và decoder từ <a href="https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF">repo GGUF</a>.</p>
+      <pre><code class="language-bash">vwedjat serve --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 --load-format gguf</code></pre>
+      <p>Để dùng GGUF 16-bit, thay <code>:Q8_0</code> bằng <code>:BF16</code>. Bản Q4_K_M thiếu encoder nên chưa dùng được.</p>
+      <h3 id="safetensors">Safetensors (BF16)</h3>
+      <pre><code class="language-bash">vwedjat serve --model CohereLabs/cohere-transcribe-2.0 --load-format safetensors</code></pre>
+      <details id="device"><summary>Chọn thiết bị hoặc dùng file có sẵn</summary>
+      <p>Dùng <a href="../../cli/#devices">vwedjat devices</a> để xem tên thiết bị. Thêm <code id="cuda">--device CUDA0</code>, <code id="metal">--device MTL0</code> hoặc <code id="cpu">--device CPU</code> vào cuối lệnh.</p>
+      <p id="local">Với file trên máy, bỏ <code>--load-format</code> và dùng đường dẫn như sau.</p>
+      <p>Đặt <code>mmproj-cohere-transcribe-2.0-Q8_0.gguf</code> cạnh file decoder. Với GGUF F32 hoặc F16 do llama.cpp chuyển đổi, cũng trỏ <code>--model</code> đến decoder.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/cohere-transcribe-2.0-Q8_0.gguf</code></pre>
+      <pre><code class="language-bash">vwedjat serve --model models/cohere-transcribe-2.0/</code></pre>
+      </details>
+      <h2 id="check">Thử với file WAV</h2>
+      <p>Ví dụ này dùng bản ghi tiếng Anh. Thay <code>en</code> bằng mã ngôn ngữ phù hợp, chẳng hạn <code>ja</code> cho tiếng Nhật. Nếu bỏ qua <code>language</code> hoặc gửi mã không được hỗ trợ, mô hình tự nhận diện ngôn ngữ.</p>
+      <pre><code class="language-bash">curl http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F response_format=text</code></pre>
+      <h2 id="configuration">Cấu hình</h2>
+      <p>Nếu máy thiếu bộ nhớ, thử thêm <code>--asr.engine.max_slots 32</code>. Mỗi yêu cầu giữ một slot decoder cho đến khi tạo xong văn bản.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Tùy chọn</th><th>Mặc định</th><th>Tác dụng</th></tr></thead>
+        <tbody>
+          <tr><td><code>--asr.engine.max_slots</code></td><td>256 slot decoder</td><td>Mỗi slot chiếm 24 MiB bộ nhớ thiết bị khi server khởi động, khoảng 6 GiB cho 256 slot. Với 32 slot thì dưới 1 GiB. Tùy chọn này cũng đặt giới hạn của encoder, vốn là 1,024 nếu không chỉnh.</td></tr>
+          <tr><td><code>--asr.engine.max_batch_size</code></td><td>256</td><td>Số request trong một batch của một stage. Encoder chia batch thành các nhóm tối đa 32.</td></tr>
+          <tr><td><code>--max-running-requests</code></td><td>256</td><td>Số request được nhận cùng lúc. Các request khác chờ slot trống.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Mỗi file dài tối đa một giờ. Server tự chia bản ghi dài thành các đoạn tối đa 35 giây. Khi chia đoạn, server ưu tiên các khoảng lặng.</p>
+      <h2 id="sizing">Hiệu năng trên CUDA</h2>
+      <p>Mỗi mức tải gồm hai lần đo, mỗi lần gửi 5 đợt file trên một RTX 4090 và CPU AMD EPYC 7551. P95 tính từ khi gửi từng file đến khi nhận kết quả. VRAM là mức cao nhất của hai bộ dữ liệu.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Số file</th><th>BF16, đoạn 10 s, P95</th><th>BF16, độ dài hỗn hợp, P95</th><th>BF16, VRAM đỉnh</th><th>Q8_0, đoạn 10 s, P95</th><th>Q8_0, độ dài hỗn hợp, P95</th><th>Q8_0, VRAM đỉnh</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16</th><td>193 ms</td><td>248 ms</td><td>14.7 GiB</td><td>186 ms</td><td>271 ms</td><td>12.4 GiB</td></tr>
+          <tr><th scope="row">64</th><td>462 ms</td><td>496 ms</td><td>14.9 GiB</td><td>517 ms</td><td>575 ms</td><td>12.8 GiB</td></tr>
+          <tr><th scope="row">128</th><td>852 ms</td><td>788 ms</td><td>15.1 GiB</td><td>934 ms</td><td>944 ms</td><td>13.0 GiB</td></tr>
+          <tr><th scope="row">144</th><td>944 ms</td><td>896 ms</td><td>15.1 GiB</td><td>1034 ms</td><td>1134 ms</td><td>13.1 GiB</td></tr>
+          <tr><th scope="row">160</th><td>1029 ms</td><td>977 ms</td><td>15.2 GiB</td><td>1142 ms</td><td>1191 ms</td><td>13.1 GiB</td></tr>
+          <tr><th scope="row">256</th><td>1556 ms</td><td>1416 ms</td><td>15.4 GiB</td><td>1692 ms</td><td>1680 ms</td><td>13.3 GiB</td></tr>
+        </tbody>
+      </table></div>
+      <p>Nếu cần P95 dưới một giây, hãy <a href="../../benchmarking/#files">thử với 128 file</a> trước. Bài đo cho phép 4,096 yêu cầu cùng lúc và chỉ đo từng đợt. Chỉ bản BF16 dùng bản vá CUDA nên không thể quy chênh lệch hiệu năng cho định dạng trọng số.</p>
+      <h2 id="cuda-patch">Bản vá CUDA</h2>
+      <p>Bản vá ggml 1.2.0 giúp encoder bỏ qua phần đệm khi tính attention, gộp một số phép tính BF16 và kiểm tra trạng thái GPU mà không cần chờ. CPU và Metal dùng ggml gốc. Xem <a href="../../installation/#build">cách tắt bản vá</a> hoặc <a href="../../../blog/cohere-transcribe-2/#optimization">chi tiết tối ưu CUDA</a>.</p>
+      <h2 id="accuracy">Độ chính xác</h2>
+      <p>Chúng tôi đối chiếu từng ký tự với kết quả FP32 của mô hình gốc trên 28 bản ghi đi kèm. Ba dòng đầu đều chỉ định ngôn ngữ và thử cả từng file riêng lẫn batch 8 file.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Cấu hình</th><th>Số bản khớp</th></tr></thead>
+        <tbody>
+          <tr><td>BF16, CUDA có bản vá</td><td>28/28</td></tr>
+          <tr><td>BF16, Metal</td><td>28/28</td></tr>
+          <tr><td>BF16, CUDA gốc</td><td>27/28 khi chạy riêng (thiếu một dấu phẩy tiếng Nhật), 28/28 khi chạy theo batch</td></tr>
+          <tr><td>BF16 và Q8_0, Metal, qua HTTP có <code>language</code></td><td>28/28</td></tr>
+          <tr><td>BF16 và Q8_0, Metal, HTTP không chỉ định ngôn ngữ</td><td>26/28. Một bản tiếng Ả Rập thừa hai dấu phẩy. Một bản tiếng Nhật sai một ký tự và thiếu một dấu phẩy.</td></tr>
+        </tbody>
+      </table></div>
+      <h2 id="limitations">Hạn chế đã biết</h2>
+      <p>Cohere chưa hỗ trợ WebSocket, mốc thời gian cho từng từ hay chế độ <code>clean</code>. Với <code>stream=true</code>, server chỉ gửi văn bản sau khi xử lý xong từng đoạn.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

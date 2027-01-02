@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mô hình · vwedjat</title>
+  <meta name="description" content="Chọn mô hình tiếng nói và cấu hình một server cho tải của bạn.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="models">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Mô hình</h1>
+      <p class="lead">Chọn mô hình để xem lệnh chạy và số liệu hiệu năng trên RTX 4090.</p>
+      <h2 id="speech-recognition">Nhận dạng tiếng nói</h2>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Mô hình</th><th>Đầu vào</th><th>Kết quả</th></tr></thead>
+        <tbody>
+          <tr><td><a href="nemotron/">Nemotron 3.5 ASR Streaming 0.6B</a></td><td>Micro hoặc file WAV</td><td>Hiển thị chữ trong lúc nói</td></tr>
+          <tr><td><a href="zipformer/">Zipformer</a></td><td>File tiếng Anh</td><td>Chữ in hoa, không có dấu câu</td></tr>
+          <tr><td><a href="cohere-transcribe-2/">Cohere Transcribe 2.0</a></td><td>File thuộc một trong 14 ngôn ngữ</td><td>Văn bản có dấu câu</td></tr>
+        </tbody>
+      </table></div>
+      <h2 id="text-to-speech">Chuyển văn bản thành tiếng nói</h2>
+      <p><a href="cosyvoice3/">CosyVoice3</a> · Đang phát triển</p>
+      <p><a href="zerotts/">ZeroTTS</a> · Chưa hỗ trợ</p>
+      <h2 id="full-duplex-speech">Hội thoại hai chiều</h2>
+      <p><a href="moshi/">Moshi</a> · Chưa hỗ trợ</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

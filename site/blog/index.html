@@ -8,7 +8,7 @@
   <link rel="icon" href="../images/logo-light.svg" type="image/svg+xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Oswald:wght@400;500;600;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Martian+Mono:wdth,wght@75..112.5,300..800&family=Oswald:wght@600&display=swap">
   <link rel="stylesheet" href="../assets/style.css">
   <script src="../assets/site.js"></script>
 </head>
@@ -16,12 +16,9 @@
 <header data-site-header></header>
 
 <main class="wrap">
-  <section class="hero2" style="grid-template-columns: 1fr; padding-bottom: 3rem;">
-    <div>
-      <span class="eyebrow" data-i18n="nav.blog">Blog</span>
-      <h1 data-i18n="blogpage.title">Notes from building vwedjat</h1>
-      <p class="lead" data-i18n="blogpage.lead">How the engine is built and measured, with the code and the commands behind it.</p>
-    </div>
+  <section class="page-head">
+    <h1>Notes from building vwedjat</h1>
+    <p class="lead">How the engine is built and measured, with the code and the commands behind it.</p>
   </section>
 
   <!-- Newest first. A post is a folder with an index.html (copy zipformer-asr-offline/), an
@@ -31,27 +28,27 @@
       <img src="cohere-transcribe-2/cover.svg" alt="">
       <div>
         <div class="chips"><span class="chip">Cohere Transcribe</span><span class="chip">Offline</span></div>
-        <h3 data-i18n="post.cohere.title">Optimizing Cohere Transcribe 2.0 in vwedjat</h3>
-        <p data-i18n="post.cohere.text">On one RTX 4090, vwedjat returned 95% of transcripts within a second for bursts of 144 ten-second clips or 160 clips of mixed lengths. We show how batching and GPU memory use affected the results.</p>
-        <div class="meta" data-i18n="post.cohere.meta">Dec 31, 2026 · 7 min read</div>
+        <h3>Optimizing Cohere Transcribe 2.0 in vwedjat</h3>
+        <p>On one RTX 4090, vwedjat returned 95% of transcripts within a second for 144 ten-second clips per burst. We measured how much each change helped.</p>
+        <div class="meta">Dec 31, 2026 · 7 min read</div>
       </div>
     </a>
     <a class="feature-post" href="nemotron-asr-streaming/">
       <img src="nemotron-asr-streaming/cover.svg" alt="">
       <div>
         <div class="chips"><span class="chip">Nemotron</span><span class="chip">Streaming</span></div>
-        <h3 data-i18n="post.nemotron.title">Optimizing Streaming Nemotron ASR in vwedjat</h3>
-        <p data-i18n="post.nemotron.text">Follow a voice from its first audio packet to the final transcript, then see how one RTX 4090 handled 1,024 live streams for 60 seconds and where listeners still had to wait.</p>
-        <div class="meta" data-i18n="post.nemotron.meta">Dec 26, 2026 · 9 min read</div>
+        <h3>Optimizing Streaming Nemotron ASR in vwedjat</h3>
+        <p>One RTX 4090 kept up with 1,024 audio streams for 60 seconds. The P95 wait for the first word still exceeded one second.</p>
+        <div class="meta">Dec 26, 2026 · 9 min read</div>
       </div>
     </a>
     <a class="feature-post" href="zipformer-asr-offline/">
       <img src="zipformer-asr-offline/cover.svg" alt="">
       <div>
         <div class="chips"><span class="chip">Zipformer</span><span class="chip">Offline</span></div>
-        <h3 data-i18n="post.zipformer.title">Optimizing Offline Zipformer ASR in vwedjat</h3>
-        <p data-i18n="post.zipformer.text">How we serve Zipformer offline speech recognition: a two-stage pipeline, length-aware batching, a GPU that no longer waits for the CPU, and a comparison with sherpa-onnx on an RTX 4090.</p>
-        <div class="meta" data-i18n="post.zipformer.meta">Dec 14, 2026 · 11 min read</div>
+        <h3>Optimizing Offline Zipformer ASR in vwedjat</h3>
+        <p>In our first test with 512 mixed-length files, P95 latency was 2.8 seconds. We changed how we grouped files and found that the decoder was sending the same data to the GPU 16 times.</p>
+        <div class="meta">Dec 14, 2026 · 11 min read</div>
       </div>
     </a>
   </section>

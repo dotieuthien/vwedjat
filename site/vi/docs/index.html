@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Giới thiệu · vwedjat</title>
+  <meta name="description" content="vwedjat là gì và nên bắt đầu từ đâu.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-doc="intro">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Giới thiệu</h1>
+      <p class="lead">vwedjat chạy các mô hình nhận dạng giọng nói trên CPU, GPU NVIDIA và Apple silicon. Bạn có thể xử lý file ngay trên máy hoặc chạy server để nhiều ứng dụng cùng sử dụng.</p>
+
+      <h2 id="where-to-start">Bắt đầu</h2>
+      <ol>
+        <li><a href="installation/">Cài vwedjat</a> rồi chạy <code>vwedjat devices</code> để kiểm tra thiết bị.</li>
+        <li><a href="models/">Chọn mô hình</a> theo ngôn ngữ và nguồn âm thanh.</li>
+        <li>Dùng <a href="cli/#transcribe">dòng lệnh</a> để thử với một file WAV hoặc <a href="server/">mở server</a> để dùng micro, giao diện web và OpenAI SDK.</li>
+      </ol>
+
+      <h2 id="what-it-does">Khi chạy nhiều phiên cùng lúc</h2>
+      <ul>
+        <li><a href="benchmarking/">Đo hiệu năng</a> với số kết nối hoặc số file bạn dự kiến xử lý.</li>
+        <li><a href="monitoring/">Theo dõi server</a> để tìm nguyên nhân khi kết quả trả về chậm.</li>
+        <li><a href="architecture/">Tìm hiểu kiến trúc</a> qua ví dụ Nemotron xử lý hai luồng âm thanh.</li>
+      </ul>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

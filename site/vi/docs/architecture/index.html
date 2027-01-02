@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiến trúc · vwedjat</title>
+  <meta name="description" content="Cách vwedjat chạy một mô hình: một pipeline gồm nhiều stage, mỗi stage có luồng, scheduler và cách gom batch riêng.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;family=JetBrains+Mono:wght@400;600&amp;family=Montserrat:ital,wght@0,400;0,500;0,600;0,700;1,400&amp;display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <link rel="stylesheet" href="../../../assets/blog.css">
+  <script src="../../../assets/site.js"></script>
+  <script src="../../../assets/kv-pool.js"></script>
+  <link rel="stylesheet" href="../../../assets/architecture.css">
+</head>
+<body data-root="../../../" data-doc="architecture">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Kiến trúc</h1>
+      <p class="lead">Nemotron xử lý âm thanh qua ba bước (stage). <code>features</code> trích xuất đặc trưng, <code>encoder</code> mã hóa chúng và <code>decoder</code> tạo văn bản. Mỗi bước chạy trên một luồng xử lý riêng.</p>
+      <p>Server nhận âm thanh qua WebSocket. Coordinator chuyển từng gói đến <code>features</code> và trả kết quả từ <code>decoder</code> về đúng phiên.</p>
+
+      <figure class="fig">
+        <div class="fig-box">
+          <div class="pipeline">
+            <div class="stage">
+              <b>Stage features</b>
+              <div class="inbox">Gói audio</div>
+              <div class="policy">SessionScheduler<small>Lấy các mẫu đang có</small></div>
+              <div class="runner">Model runner<small>Audio → frame mel</small></div>
+              <div class="state">Mỗi luồng<small>Các mẫu chồng lấn</small></div>
+            </div>
+            <div class="stage">
+              <b>Stage encoder</b>
+              <div class="inbox">Frame mel</div>
+              <div class="policy">StreamingSimpleScheduler<small>Lấy một chunk đã sẵn sàng</small></div>
+              <div class="runner">Model runner<small>Mel → frame đã mã hóa</small></div>
+              <div class="state">Mỗi luồng<small><span class="kv-label">KV cache</span> + trạng thái conv</small></div>
+            </div>
+            <div class="stage">
+              <b>Stage decoder</b>
+              <div class="inbox">Frame đã mã hóa</div>
+              <div class="policy">StreamingSimpleScheduler<small>Lấy một chunk đã sẵn sàng</small></div>
+              <div class="runner">Model runner<small>Frame đã mã hóa → văn bản</small></div>
+              <div class="state">Mỗi luồng<small>Token cuối + trạng thái LSTM</small></div>
+            </div>
+          </div>
+        </div>
+        <figcaption><b>Hình 1. Bên trong Nemotron.</b> Mỗi khung nét đứt là một stage. Scheduler của nó chọn việc từ inbox. Model runner (màu vàng) đọc và cập nhật bộ nhớ của luồng, gồm cả KV cache của encoder (màu cam).</figcaption>
+      </figure>
+
+      <h2 id="schedulers">Gom nhiều phiên vào một batch</h2>
+      <p>Mỗi phiên gửi âm thanh theo từng đoạn (chunk). Phiên A đã có đủ ba đoạn A1, A2 và A3. Phiên B mới có B1 và một phần B2. Encoder có thể xử lý A1 cùng B1 vì hai phiên độc lập.</p>
+      <figure class="fig">
+        <div class="fig-box">
+          <div class="batch-figure">
+            <div></div><b>Inbox của encoder</b><div></div><b>Batch đầu tiên</b> <b>Luồng A</b>
+            <div class="chunks"><span class="picked">A1</span><span>A2</span><span>A3</span></div>
+            <i></i><span class="picked">A1</span> <b>Luồng B</b>
+            <div class="chunks"><span class="picked">B1</span><span class="partial">B2</span></div>
+            <i></i><span class="picked">B1</span>
+          </div>
+        </div>
+        <figcaption><b>Hình 2. Mỗi luồng một chunk.</b> A2 cần phần lịch sử mà A1 sẽ ghi. B2 (nét đứt) vẫn cần thêm audio. Hai chunk màu vàng có thể chạy độc lập.</figcaption>
+      </figure>
+      <p>Mỗi phiên giữ một slot riêng. Nếu B tạm ngừng nói, encoder vẫn tiếp tục xử lý A và giữ nguyên trạng thái của B.</p>
+
+      <h2 id="kv-cache">Bộ nhớ của encoder</h2>
+      <p>Khi xử lý A5, encoder cần ngữ cảnh từ các đoạn trước. Mỗi lớp attention lưu hai loại dữ liệu trong KV cache. Key giúp xác định các frame liên quan, còn value chứa thông tin cần lấy từ các frame đó.</p>
+      <figure class="fig" data-memory>
+        <div class="fig-box">
+          <div class="memory">
+            <div class="memory-head"><b>Luồng A · slot encoder</b><span>cửa sổ 4 chunk</span></div>
+            <div class="memory-input">
+              <div>Lịch sử trong cache<div class="frames" data-old></div></div>
+              <strong>+</strong>
+              <div>Chunk mới<div class="frames" data-new></div></div>
+            </div>
+            <div class="attention">Attention của encoder</div>
+            <div>Lịch sử cho chunk tiếp theo<div class="frames" data-saved></div></div>
+          </div>
+          <div class="reason" data-reason></div>
+        </div>
+        <div class="anim-controls">
+          <button type="button" data-play>Tạm dừng</button>
+          <input type="range" min="1" value="1" data-position aria-label="Chunk audio">
+          <span data-step></span>
+        </div>
+        <figcaption><b>Hình 3. Cửa sổ trượt.</b> Màu cam là lịch sử trong cache. Màu vàng là chunk vừa đến. Ví dụ này giữ bốn chunk trước đó. Các từ giúp nhận ra âm trong mỗi chunk. Audio thật có thể cắt ngang một từ, và cache lưu các con số chứ không lưu văn bản.</figcaption>
+      </figure>
+      <p>Ở cấu hình 320 ms mỗi đoạn, Nemotron giữ tối đa 4.48 giây ngữ cảnh. Encoder cấp phát bộ nhớ cho từng slot khi khởi động. Khi cache đầy, frame mới thay thế frame cũ nên dung lượng cache không tăng theo thời lượng cuộc gọi.</p>
+      <p>Decoder dùng trạng thái LSTM riêng để dự đoán token tiếp theo. Chỉ encoder đọc KV cache này.</p>
+
+      <h2 id="stages-overlap">Xử lý song song</h2>
+      <p>Sau khi mã hóa A1, encoder có thể bắt đầu A2. Cùng lúc đó, decoder tạo văn bản từ A1 và <code>features</code> chuẩn bị A3.</p>
+      <figure class="fig">
+        <div class="fig-box">
+          <div class="timeline">
+            <div><b>Thời gian →</b><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span></div>
+            <div><b>Features</b><span>A1</span><span>A2</span><span>A3</span><span></span><span></span></div>
+            <div><b>Encoder</b><span></span><span>A1</span><span>A2</span><span>A3</span><span></span></div>
+            <div><b>Decoder</b><span></span><span></span><span>A1</span><span>A2</span><span>A3</span></div>
+          </div>
+        </div>
+        <figcaption><b>Hình 4. Ba stage cùng làm việc.</b> Đọc dọc cột màu vàng để thấy những gì chạy cùng lúc. Theo A1 đường chéo để thấy một chunk đi qua pipeline.</figcaption>
+      </figure>
+
+      <h2 id="scheduler-reference">Bảng tra scheduler</h2>
+      <p>Scheduler chọn dữ liệu để xử lý trong lượt tiếp theo. Nemotron chọn các phiên đã có đủ âm thanh. Zipformer gom các bản ghi có độ dài gần nhau để giảm phần đệm (padding).</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Scheduler lõi</th><th>Điều kiện xử lý</th></tr></thead>
+        <tbody>
+          <tr><td><code>SimpleScheduler</code></td><td>Toàn bộ đầu vào đã đến.</td></tr>
+          <tr><td><code>SessionScheduler</code></td><td>Client gửi thêm dữ liệu hoặc đóng luồng.</td></tr>
+          <tr><td><code>StreamingSimpleScheduler</code></td><td>Stage phía trước đã tạo ra đầu vào dùng được. Nemotron còn xử lý nốt chunk cuối chưa đủ độ dài.</td></tr>
+          <tr><td><code>StreamingVocoderScheduler</code></td><td>Đã có đủ token tiếng nói để phát thêm một đoạn audio.</td></tr>
+          <tr><td><code>OmniScheduler</code></td><td>Ưu tiên giải mã các chuỗi đang chạy rồi xử lý prompt mới nếu batch còn chỗ.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Xem các lựa chọn này ảnh hưởng thế nào đến <a href="../../blog/nemotron-asr-streaming/">luồng Nemotron trực tiếp</a> và <a href="../../blog/zipformer-asr-offline/">các batch file tải lên của Zipformer</a>.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>
