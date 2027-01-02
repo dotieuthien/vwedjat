@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blog · vwedjat</title>
+  <meta name="description" content="vwedjat được xây và đo như thế nào: mô hình, kernel, số liệu.">
+  <link rel="icon" href="../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&family=Oswald:wght@600&display=swap">
+  <link rel="stylesheet" href="../../assets/style.css">
+  <script src="../../assets/site.js"></script>
+</head>
+<body data-root="../../" data-section="blog">
+<header data-site-header></header>
+
+<main class="wrap">
+  <section class="page-head">
+    <h1>Ghi chép khi xây vwedjat</h1>
+    <p class="lead">Cách chúng tôi đo hiệu năng, tìm nguyên nhân gây chậm và kiểm tra từng thay đổi.</p>
+  </section>
+
+  <!-- Newest first. A post is a folder with an index.html (copy zipformer-asr-offline/), an
+       entry in POSTS in assets/site.js, and an item here. -->
+  <section class="block">
+    <a class="feature-post" href="cohere-transcribe-2/">
+      <img src="../../blog/cohere-transcribe-2/cover.svg" alt="">
+      <div>
+        <div class="chips"><span class="chip">Cohere Transcribe</span><span class="chip">Offline</span></div>
+        <h3>Tối ưu Cohere Transcribe 2.0 trong vwedjat</h3>
+        <p>Trên một RTX 4090, vwedjat trả 95% kết quả trong một giây với 144 file dài 10 giây mỗi đợt. Bài viết phân tích tác động của từng thay đổi trên CPU và GPU.</p>
+        <div class="meta">31/12/2026 · 7 phút đọc</div>
+      </div>
+    </a>
+    <a class="feature-post" href="nemotron-asr-streaming/">
+      <img src="../../blog/nemotron-asr-streaming/cover.svg" alt="">
+      <div>
+        <div class="chips"><span class="chip">Nemotron</span><span class="chip">Streaming</span></div>
+        <h3>Tối ưu Nemotron ASR streaming trong vwedjat</h3>
+        <p>Một RTX 4090 xử lý kịp 1,024 luồng trong 60 giây, nhưng người dùng vẫn phải đợi hơn một giây để thấy chữ đầu tiên ở P95.</p>
+        <div class="meta">26/12/2026 · 9 phút đọc</div>
+      </div>
+    </a>
+    <a class="feature-post" href="zipformer-asr-offline/">
+      <img src="../../blog/zipformer-asr-offline/cover.svg" alt="">
+      <div>
+        <div class="chips"><span class="chip">Zipformer</span><span class="chip">Offline</span></div>
+        <h3>Tối ưu Zipformer ASR offline trong vwedjat</h3>
+        <p>Khi gửi 512 file dài ngắn khác nhau, P95 ban đầu là 2.8 giây. Chúng tôi xem lại cách gom file và phát hiện decoder gửi cùng dữ liệu lên GPU tới 16 lần.</p>
+        <div class="meta">14/12/2026 · 11 phút đọc</div>
+      </div>
+    </a>
+  </section>
+</main>
+
+<footer data-site-footer></footer>
+</body>
+</html>

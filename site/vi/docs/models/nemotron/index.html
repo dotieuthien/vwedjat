@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nemotron · vwedjat</title>
+  <meta name="description" content="Chạy Nemotron ASR streaming và chọn số slot, kích thước batch cho nhiều luồng đồng thời.">
+  <link rel="icon" href="../../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../../assets/site.js"></script>
+</head>
+<body data-root="../../../../" data-doc="nemotron">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <a href="../">Danh sách mô hình</a>
+      <h1>Nemotron 3.5 ASR Streaming 0.6B</h1>
+      <p class="lead">Nemotron nhận dạng giọng nói ngay khi bạn đang nói. Bạn cũng có thể gửi file WAV để lấy toàn bộ văn bản.</p>
+      <h2 id="start">Khởi động server</h2>
+      <p>Chọn Q8_0 để giảm dung lượng tải về hoặc FP32 để dùng trọng số gốc của NVIDIA.</p>
+      <h3 id="gguf">GGUF (Q8_0)</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf</code></pre>
+      <h3 id="safetensors">Safetensors (FP32)</h3>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b --load-format safetensors</code></pre>
+      <details id="device"><summary>Chọn thiết bị hoặc dùng file có sẵn</summary>
+      <p>Dùng <a href="../../cli/#devices">vwedjat devices</a> để xem tên thiết bị. Thêm <code id="cuda">--device CUDA0</code>, <code id="metal">--device MTL0</code> hoặc <code id="cpu">--device CPU</code> vào cuối lệnh.</p>
+      <p id="local">Với file trên máy, bỏ <code>--load-format</code> và dùng đường dẫn như sau.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron-3.5-asr-streaming-0.6b.q8_0.gguf</code></pre>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron-3.5-asr-streaming-0.6b/</code></pre>
+      </details>
+      <h2 id="check">Thử với micro</h2>
+      <p>Mở <a href="http://127.0.0.1:8080/">giao diện web</a>, cho phép trình duyệt dùng micro rồi nói thử.</p>
+      <h2 id="cuda-slots-and-batch-size">Số slot và kích thước batch trên CUDA</h2>
+      <p>Mỗi phiên micro giữ một slot ngay cả khi người dùng tạm ngừng nói. Tính cả các phiên này khi chọn số slot.</p>
+      <h3>Ví dụ cho 256 luồng trực tiếp</h3>
+      <p>Với 256 phiên và 8 chỗ dự phòng, đặt cả hai giới hạn ở mức 264. Mỗi lượt, GPU xử lý tối đa 64 luồng đã có đủ dữ liệu.</p>
+      <pre><code class="language-bash">vwedjat serve --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 --load-format gguf \
+  --device CUDA0 --port 8080 \
+  --max-running-requests 264 \
+  --asr.engine.max_slots 264 --asr.engine.max_batch_size 64</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Tùy chọn</th><th>Mặc định</th><th>Ý nghĩa</th></tr></thead>
+        <tbody>
+          <tr><td><code>--max-running-requests</code></td><td>256</td><td>Số yêu cầu được nhận vào xử lý cùng lúc.</td></tr>
+          <tr><td><code>--asr.engine.max_slots</code></td><td>64</td><td>Số phiên mỗi stage có thể lưu trong bộ nhớ.</td></tr>
+          <tr><td><code>--asr.engine.max_batch_size</code></td><td>16</td><td>Số luồng tối đa mỗi batch.</td></tr>
+        </tbody>
+      </table></div>
+      <h3>VRAM đỉnh và độ trễ với Q8</h3>
+      <p>Mỗi mức tải chạy 40 giây trên một RTX 4090 sau 15 giây khởi động. Cột Slot bao gồm 8 chỗ dự phòng và cũng là giá trị của <code>--max-running-requests</code>.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Số luồng</th><th>Slot</th><th>Giới hạn batch</th><th>VRAM đỉnh</th><th>P95 chữ đầu</th><th>P95 kết quả cuối</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">16</th><td>24</td><td>16</td><td>1.97 GiB</td><td>1.31 s</td><td>14 ms</td></tr>
+          <tr><th scope="row">64</th><td>72</td><td>64</td><td>2.79 GiB</td><td>1.31 s</td><td>16 ms</td></tr>
+          <tr><th scope="row">128</th><td>136</td><td>64</td><td>3.54 GiB</td><td>1.31 s</td><td>18 ms</td></tr>
+          <tr><th scope="row">256</th><td>264</td><td>64</td><td>5.32 GiB</td><td>1.33 s</td><td>22 ms</td></tr>
+          <tr><th scope="row">384</th><td>392</td><td>64</td><td>6.82 GiB</td><td>1.31 s</td><td>26 ms</td></tr>
+          <tr><th scope="row">512</th><td>520</td><td>64</td><td>9.13 GiB</td><td>1.32 s</td><td>31 ms</td></tr>
+          <tr><th scope="row">768</th><td>776</td><td>64</td><td>12.13 GiB</td><td>1.33 s</td><td>52 ms</td></tr>
+          <tr><th scope="row">1,024</th><td>1,032</td><td>64</td><td>15.14 GiB</td><td>1.34 s</td><td>143 ms</td></tr>
+        </tbody>
+      </table></div>
+      <p>Ở mọi mức tải, P95 từ lúc bắt đầu nói đến khi có chữ đầu tiên đều vượt một giây. Cột cuối chỉ tính từ khi nói xong. Trước khi chọn cấu hình, hãy <a href="../../benchmarking/#live">đo trong 5 phút</a> trên máy của bạn.</p>
+      <h3>Khi nào cần chỉnh cấu hình</h3>
+      <ul>
+        <li><strong>VRAM eo hẹp.</strong> Giảm số slot dự phòng trước. Ở 1,024 luồng, batch 64 dùng 15.14 GiB với P95 kết quả cuối là 143 ms. Batch 128 dùng 16.34 GiB với P95 kết quả cuối là 133 ms.</li>
+        <li><strong>Luồng mới phải chờ.</strong> Kiểm tra <a href="../../monitoring/#diagnose">hàng chờ và mức dùng slot của từng stage</a>. Nếu các slot luôn đầy và GPU vẫn còn tài nguyên, tăng cả số slot lẫn giới hạn yêu cầu.</li>
+      <li>Giảm <code>--max-queued-requests</code> để rút ngắn hàng chờ khi quá tải.</li>
+      </ul>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

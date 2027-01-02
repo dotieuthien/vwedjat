@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dòng lệnh · vwedjat</title>
+  <meta name="description" content="Cách chọn mô hình, chuyển file WAV thành văn bản, chạy server và đo hiệu năng bằng dòng lệnh.">
+  <link rel="icon" href="../../../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&amp;family=Oswald:wght@600&amp;display=swap">
+  <link rel="stylesheet" href="../../../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../../../assets/site.js"></script>
+</head>
+<body data-root="../../../" data-doc="cli">
+<header data-site-header></header>
+<main class="wrap">
+  <div class="docs">
+    <aside class="docs-nav" data-docs-nav></aside>
+    <article class="prose">
+      <h1>Dòng lệnh</h1>
+      <p class="lead">Để chuyển một file WAV thành văn bản ngay trên máy, dùng <a href="#transcribe"><code>transcribe</code></a>. Nếu muốn gọi mô hình từ ứng dụng qua API, dùng <a href="#serve"><code>serve</code></a>.</p>
+      <p>Chạy <code>vwedjat --help</code> để tra cú pháp của cả 5 lệnh.</p>
+
+      <h2 id="transcribe">Chuyển file WAV thành văn bản</h2>
+      <p>Thay <code>speech.wav</code> bằng đường dẫn đến file WAV mono 16 kHz của bạn.</p>
+      <pre><code class="language-bash">vwedjat transcribe \
+  --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 \
+  --load-format gguf speech.wav</code></pre>
+      <p>Lần đầu chạy, vwedjat tải mô hình từ Hugging Face. Những lần sau, vwedjat dùng lại bản đã lưu trên máy.</p>
+
+      <h2 id="serve">Chạy server API</h2>
+      <p>Lệnh này chạy Cohere tại <code>http://127.0.0.1:8080</code>. Xem <a href="../server/#sdk">cách gọi API từ Python và JavaScript</a>.</p>
+      <pre><code class="language-bash">vwedjat serve \
+  --model ggml-org/cohere-transcribe-2.0-GGUF:Q8_0 \
+  --load-format gguf</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Tùy chọn</th><th>Mặc định</th><th>Công dụng</th></tr></thead>
+        <tbody>
+          <tr><td><code>--host HOST</code></td><td>127.0.0.1</td><td>Địa chỉ IP mà server dùng để nhận kết nối.</td></tr>
+          <tr><td><code>--port PORT</code></td><td>8080</td><td>Cổng kết nối.</td></tr>
+          <tr><td><code>--served-model-name NAME</code></td><td>Giá trị của <code>--model</code></td><td>Tên mô hình mà ứng dụng gửi trong trường <code>model</code>.</td></tr>
+          <tr><td><code>--enable-metrics</code></td><td>Tắt</td><td>Cho phép Prometheus đọc số liệu tại <code>GET /metrics</code>.</td></tr>
+          <tr><td><code>--max-running-requests N</code></td><td>256</td><td>Số yêu cầu tối đa được nhận vào xử lý cùng lúc cho mỗi mô hình.</td></tr>
+          <tr><td><code>--max-queued-requests N</code></td><td>256</td><td>Số yêu cầu tối đa được xếp hàng chờ cho mỗi mô hình. Khi hàng chờ đầy, server trả về HTTP 503 cho yêu cầu mới.</td></tr>
+        </tbody>
+      </table></div>
+      <p>Để chạy nhiều mô hình trên cùng một server, lặp lại <code>--model</code>. Đặt <code>--load-format</code> và <code>--served-model-name</code> ngay sau mô hình tương ứng.</p>
+
+      <h2 id="choosing-a-model">Chọn mô hình</h2>
+      <p>Với <code>--model</code>, bạn có thể dùng tên repo trên Hugging Face hoặc đường dẫn trên máy.</p>
+      <h3>Tải từ Hugging Face</h3>
+      <p>Nếu repo có cả GGUF và safetensors, dùng <code>--load-format</code> để chọn định dạng. Với GGUF, thêm <code>:Q8_0</code> vào sau tên repo để chọn bản lượng tử hóa Q8_0.</p>
+      <p>Nếu có nhiều file phù hợp, vwedjat sẽ liệt kê các lựa chọn để bạn chọn lại. Tên bản lượng tử hóa không phân biệt chữ hoa và chữ thường. Ví dụ, <code>:f16</code> chọn bản F16 và bỏ qua BF16.</p>
+      <p>Xem thêm hướng dẫn cho <a href="../models/nemotron/">Nemotron</a>, <a href="../models/cohere-transcribe-2/">Cohere</a> và <a href="../models/zipformer/">Zipformer</a>.</p>
+      <h3>Dùng mô hình có sẵn trên máy</h3>
+      <p>Với GGUF, trỏ đến file <code>.gguf</code>. Với safetensors, trỏ đến thư mục chứa <code>config.json</code> và các file <code>.safetensors</code>. Khi dùng đường dẫn trên máy, hãy bỏ <code>--load-format</code>.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron.q8_0.gguf</code></pre>
+
+      <h2 id="options-of-every-command-that-loads-a-model">Tùy chọn tải mô hình</h2>
+      <p>Các tùy chọn này áp dụng khi <code>--model</code> là tên repo Hugging Face.</p>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Tùy chọn</th><th>Mặc định</th><th>Công dụng</th></tr></thead>
+        <tbody>
+          <tr><td><code>--load-format F</code></td><td>auto</td><td>Chọn <code>gguf</code> hoặc <code>safetensors</code>. Với <code>auto</code>, vwedjat tự chọn khi chỉ có một định dạng phù hợp.</td></tr>
+          <tr><td><code>--revision REV</code></td><td>main</td><td>Chọn phiên bản theo nhánh, tag hoặc mã commit.</td></tr>
+          <tr><td><code>--download-dir DIR</code></td><td>Cache Hugging Face</td><td>Chọn thư mục lưu mô hình tải về.</td></tr>
+        </tbody>
+      </table></div>
+      <p>vwedjat dùng thư mục do biến môi trường <code>HF_HUB_CACHE</code> chỉ định. Nếu bạn chưa đặt biến này, thư mục mặc định là <code>~/.cache/huggingface/hub</code>. Để tải mô hình từ repo riêng tư, đặt <code>HF_TOKEN</code> bằng token có quyền đọc repo đó.</p>
+
+      <h2 id="devices">Chọn CPU hoặc GPU</h2>
+      <pre><code class="language-bash">vwedjat devices</code></pre>
+      <p>Mặc định, vwedjat dùng GPU đầu tiên trong danh sách. Nếu không có GPU, vwedjat dùng CPU. Để chọn thiết bị khác, thêm <code>--device</code> cùng tên thiết bị vào lệnh <code>serve</code>, <code>transcribe</code> hoặc <code>bench</code>. Lệnh sau dùng GPU có tên <code>CUDA0</code>.</p>
+      <pre><code class="language-bash">vwedjat serve --model models/nemotron.q8_0.gguf --device CUDA0</code></pre>
+
+      <h2 id="inspect">Xem cấu hình mô hình</h2>
+      <p>Dùng <code>inspect</code> để xem thông số của mô hình và từng bước xử lý (stage) mà không cần nạp trọng số vào bộ nhớ.</p>
+      <pre><code class="language-bash">vwedjat inspect --model models/nemotron.q8_0.gguf</code></pre>
+      <p>Khi server đang chạy, bạn cũng có thể xem cấu hình từng stage trong log khởi động hoặc qua <code>GET /model_info</code>.</p>
+
+      <h2 id="bench">Đo hiệu năng</h2>
+      <p>Lệnh này đo trực tiếp trên máy với 8 yêu cầu đồng thời mỗi vòng. Để tính cả thời gian gửi và nhận qua mạng, dùng <a href="../benchmarking/">công cụ đo hiệu năng server</a>.</p>
+      <pre><code class="language-bash">vwedjat bench \
+  --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 \
+  --load-format gguf --streams 8 --rounds 3 speech.wav</code></pre>
+      <div class="table-scroll"><table>
+        <thead><tr><th>Tùy chọn</th><th>Mặc định</th><th>Công dụng</th></tr></thead>
+        <tbody>
+          <tr><td><code>--streams N</code></td><td>1</td><td>Số yêu cầu chạy đồng thời trong mỗi vòng.</td></tr>
+          <tr><td><code>--rounds R</code></td><td>3</td><td>Số vòng đo sau một vòng chạy thử.</td></tr>
+          <tr><td><code>--realtime</code></td><td>Tắt</td><td>Mô phỏng micro. Một bản ghi 10 giây mất 10 giây để gửi. Khi tắt, âm thanh được gửi nhanh nhất có thể.</td></tr>
+          <tr><td><code>--no-warmup</code></td><td>Tắt</td><td>Bỏ qua vòng chạy thử và đo ngay từ vòng đầu.</td></tr>
+          <tr><td><code>--text TEXT</code></td><td>—</td><td>Khi đo tổng hợp giọng nói (TTS), nhập văn bản cần đọc thay cho file WAV.</td></tr>
+          <tr><td><code>--trace FILE</code></td><td>—</td><td>Lưu dữ liệu của các vòng đo theo định dạng Chrome Trace để phân tích bằng <a href="https://ui.perfetto.dev">Perfetto</a>.</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="concurrency">Xử lý nhiều yêu cầu cùng lúc</h2>
+      <p>Ví dụ cấu hình Nemotron cho 1,024 phiên trên máy có đủ bộ nhớ.</p>
+      <pre><code class="language-bash">vwedjat serve \
+  --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 \
+  --load-format gguf \
+  --max-running-requests 1024 \
+  --asr.engine.max_slots 1024 \
+  --asr.engine.max_batch_size 64</code></pre>
+      <ul>
+        <li><code>--max-running-requests 1024</code> cho phép server nhận tối đa 1,024 yêu cầu vào xử lý. Các yêu cầu tiếp theo phải xếp hàng theo thứ tự đến.</li>
+        <li><code>--asr.engine.max_slots 1024</code> cho phép mỗi stage lưu trạng thái của tối đa 1,024 phiên. Nếu chỉ có 256 slot, các phiên còn lại phải đợi đến khi có slot trống.</li>
+        <li><code>--asr.engine.max_batch_size 64</code> cho phép mỗi stage gom tối đa 64 phần tử để xử lý trong một lần (một batch).</li>
+      </ul>
+      <p><strong>Tăng số slot sẽ tốn thêm bộ nhớ ngay khi khởi động.</strong> Mỗi stage cấp phát bộ nhớ trước cho tất cả các slot. Kích thước batch thực tế còn phụ thuộc vào lượng dữ liệu mà mô hình cho phép xử lý mỗi lần (<code>max_batch_units</code>). Bạn không thể chỉnh giới hạn này qua dòng lệnh.</p>
+      <p>Mỗi stage có giá trị mặc định riêng. Nếu đặt giới hạn qua dòng lệnh, mọi stage cùng tác vụ sẽ dùng giá trị bạn chỉ định.</p>
+      <p>Tiền tố <code>--asr.engine.</code> dùng cho nhận dạng giọng nói. Với mô hình TTS hoặc S2S, đổi thành <code>--tts.engine.</code> hoặc <code>--s2s.engine.</code> tương ứng. vwedjat sẽ báo lỗi nếu không có mô hình nào hỗ trợ tác vụ bạn chọn.</p>
+      <nav class="pager" data-docs-pager></nav>
+    </article>
+    <aside class="toc"><div class="toc-title">Trong trang này</div><nav data-toc></nav></aside>
+  </div>
+</main>
+<footer data-site-footer></footer>
+</body>
+</html>

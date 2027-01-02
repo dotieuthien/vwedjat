@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vwedjat: chạy mô hình tiếng nói nhẹ và nhanh trên ggml</title>
+  <meta name="description" content="vwedjat là inference engine cho mô hình tiếng nói, xây trên ggml: một binary C++ gọn nhẹ, nhanh, throughput cao, dùng cho ứng dụng trên máy của bạn và cho dịch vụ có nhiều người dùng.">
+  <link rel="icon" href="../images/logo-light.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Mono:wdth,wght@62.5..100,300..800&family=Oswald:wght@600&display=swap">
+  <link rel="stylesheet" href="../assets/style.css">
+  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+  <script src="../assets/site.js"></script>
+  <script defer src="../assets/hero.js"></script>
+</head>
+<body data-root="../" data-section="home">
+<header data-site-header></header>
+
+<main>
+<div class="wrap">
+  <section class="hero">
+    <h1>Ai cũng nói cùng lúc.<br>vwedjat nghe, rồi nói lại.</h1>
+    <canvas id="eye" data-logo="../images/logo-light.svg" role="img" aria-label="Một trường các vạch nhỏ tạo thành con mắt vwedjat."></canvas>
+    <div class="intro">
+      <p><strong>Nhẹ. Dễ cài. Throughput cao.</strong><br>Tải về, chọn mô hình, chạy được ngay.</p>
+      <div class="actions">
+        <a class="btn red" href="https://github.com/dotieuthien/vwedjat/releases">Tải bản phát hành</a>
+        <a class="btn" href="docs/">Hướng dẫn</a>
+        <button class="btn" type="button" data-pause="Tạm dừng" data-play="Phát">Tạm dừng</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<section class="ink-band">
+  <div class="wrap">
+    <div>
+      <h2>Nhẹ. Nhanh.<br>Sẵn sàng phục vụ.</h2>
+      <p>Một binary C++ chạy các mô hình tiếng nói và phục vụ chúng với throughput cao, từ ứng dụng trên máy của bạn đến dịch vụ cho nhiều người dùng.</p>
+    </div>
+<pre><code class="language-bash">vwedjat serve \
+    --model nvidia/nemotron-3.5-asr-streaming-0.6b:Q8_0 \
+    --load-format gguf --port 8080
+
+curl localhost:8080/v1/audio/transcriptions \
+    -F file=@speech.wav</code></pre>
+  </div>
+</section>
+
+<div class="wrap">
+  <section class="block">
+    <div class="facts">
+      <div><h3>Nhẹ</h3><p>Một binary C++. Không cần Python. Chạy trên CPU, CUDA và Metal.</p></div>
+      <div><h3>Dễ cài</h3><p>Giải nén bản phát hành rồi chạy một lệnh. Trọng số tự tải về.</p></div>
+      <div><h3>Throughput cao</h3><p>Gom nhiều luồng thành batch trên một GPU.</p></div>
+    </div>
+  </section>
+
+  <section class="block">
+    <h2 class="block-title">Mô hình</h2>
+    <div>
+      <a class="model-row ready" href="docs/models/nemotron/"><span>Nemotron 3.5 ASR</span><span>Streaming, đa ngôn ngữ</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 1.4V22.6M13 1.4V22.6M22 8.5V15.5M31 8.3V15.7M40 2.3V21.7M49 3.1V20.9M58 3.6V20.4M67 6.5V17.5"/></svg><span>Dùng được</span></a>
+      <a class="model-row ready" href="docs/models/zipformer/"><span>Zipformer</span><span>Offline, tiếng Anh</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 7.1V16.9M13 4.6V19.4M22 6V18M31 4.2V19.8M40 4V20M49 8.5V15.5M58 8.9V15.1M67 2.3V21.7"/></svg><span>Dùng được</span></a>
+      <a class="model-row ready" href="docs/models/cohere-transcribe-2/"><span>Cohere Transcribe 2.0</span><span>Offline, 14 ngôn ngữ</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 7.1V16.9M13 8.2V15.8M22 5.8V18.2M31 7.8V16.2M40 8.5V15.5M49 5.8V18.2M58 1.7V22.3M67 2.6V21.4"/></svg><span>Dùng được</span></a>
+      <a class="model-row" href="docs/models/cosyvoice3/"><span>CosyVoice3</span><span>Chuyển văn bản thành giọng nói</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 10.5V13.5M13 10.5V13.5M22 10.5V13.5M31 10.5V13.5M40 10.5V13.5M49 10.5V13.5M58 10.5V13.5M67 10.5V13.5"/></svg><span>Đang phát triển</span></a>
+      <a class="model-row" href="docs/models/zerotts/"><span>ZeroTTS</span><span>Chuyển văn bản thành giọng nói</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 10.5V13.5M13 10.5V13.5M22 10.5V13.5M31 10.5V13.5M40 10.5V13.5M49 10.5V13.5M58 10.5V13.5M67 10.5V13.5"/></svg><span>Dự kiến</span></a>
+      <a class="model-row" href="docs/models/moshi/"><span>Moshi</span><span>Hội thoại song công</span><svg viewBox="0 0 72 24" aria-hidden="true"><path d="M4 10.5V13.5M13 10.5V13.5M22 10.5V13.5M31 10.5V13.5M40 10.5V13.5M49 10.5V13.5M58 10.5V13.5M67 10.5V13.5"/></svg><span>Dự kiến</span></a>
+    </div>
+  </section>
+
+  <section class="block" data-latest-posts>
+    <h2 class="block-title">Từ blog</h2>
+  </section>
+</div>
+</main>
+
+<footer data-site-footer></footer>
+</body>
+</html>
